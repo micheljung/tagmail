@@ -70,7 +70,11 @@ describe('Api', () => {
 			return new Response(JSON.stringify({}));
 		});
 		await client.calendarEvent(2, '/dav/work/a b.ics');
-		expect(seen).toEqual(['/api/calendar/events/2/%2Fdav%2Fwork%2Fa%20b.ics']);
+		await client.calendarEvent(2, '/dav/work/a.ics', 'TZID=Europe/Zurich:20261201T090000');
+		expect(seen).toEqual([
+			'/api/calendar/events/2/%2Fdav%2Fwork%2Fa%20b.ics',
+			'/api/calendar/events/2/%2Fdav%2Fwork%2Fa.ics?recurrenceId=TZID%3DEurope%2FZurich%3A20261201T090000'
+		]);
 	});
 
 	it('posts a view sync and treats 202 as done', async () => {

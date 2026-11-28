@@ -16,11 +16,11 @@ etag: string | null, uid: string, sequence: number, organizer: InvitationOrganiz
  */
 organizedByMe: boolean, 
 /**
- * The master repeats; an edit changes every instance.
+ * The master repeats; an edit of an occurrence names its `scope`.
  */
 recurring: boolean, 
 /**
- * It repeats with exceptions (EXDATE, UNTIL, overrides), so its
- * times cannot be changed yet.
+ * It repeats with exceptions (EXDATE, UNTIL, overrides), so only one
+ * occurrence can switch to or from all day.
  */
-fixedTimes: boolean, fields: EventFieldsDto, };
+fixedAllDay: boolean, fields: EventFieldsDto, };

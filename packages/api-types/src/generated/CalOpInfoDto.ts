@@ -19,4 +19,9 @@ replyOpId: string | null,
  * `null` while no REPLY is queued. A failed op with `reply: "sent"`
  * is "reply sent, not saved to calendar".
  */
-reply: CalReplyStateDto | null, };
+reply: CalReplyStateDto | null, 
+/**
+ * A split whose earlier occurrences are already shortened: it can be
+ * retried, not discarded.
+ */
+retryOnly: boolean, };

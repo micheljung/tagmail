@@ -19,3 +19,4 @@ time.workspace = true
 [dev-dependencies]
 time = { workspace = true, features = ["macros"] }
 peak_alloc.workspace = true
+proptest.workspace = true

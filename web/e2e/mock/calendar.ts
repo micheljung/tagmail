@@ -560,7 +560,11 @@ export async function calendarApi(
 
 	const one = /^\/api\/calendar\/events\/(\d+)\/([^/]+)$/.exec(url.pathname);
 	if (one && method === 'GET') {
-		const detail = eventDetail(Number(one[1]), decodeURIComponent(one[2]));
+		const detail = eventDetail(
+			Number(one[1]),
+			decodeURIComponent(one[2]),
+			url.searchParams.get('recurrenceId')
+		);
 		if (detail) ctx.send(res, 200, detail);
 		else ctx.error(res, 404, 'not_found', 'no such event');
 		return true;

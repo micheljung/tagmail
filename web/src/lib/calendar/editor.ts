@@ -1,9 +1,10 @@
 import type { EventFieldsDto } from '@tagmail/api-types';
 import { addDays, dayKey } from './views';
 
-/** What the editor opens: a new event at a time, or a stored one. */
+/** What the editor opens: a new event at a time, or a stored one (at an occurrence of a series). */
 export type EditorTarget =
-	{ kind: 'new'; start: Date; allDay: boolean } | { kind: 'edit'; accountId: number; href: string };
+	| { kind: 'new'; start: Date; allDay: boolean }
+	| { kind: 'edit'; accountId: number; href: string; recurrenceId: string | null };
 
 /** What the editor form holds. All-day events show their last day, not the exclusive end. */
 export interface Draft {

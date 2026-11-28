@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tagmail_api_core::calendar_dto::{
-    CalEditDto, CalEditKindDto, EventAttendeeDto, EventFieldsDto, RsvpPartstatDto,
+    CalEditDto, CalEditKindDto, CalScopeDto, EventAttendeeDto, EventFieldsDto, RsvpPartstatDto,
 };
 use tagmail_api_core::compose::Compose;
 use tagmail_api_core::mime::reduce::{CalendarParts, calendar_parts};
@@ -382,6 +382,7 @@ async fn rsvp_server_mode_queues_no_outbox_when_the_server_schedules() {
         &format!("ORGANIZER;CN=Boss;SCHEDULE-STATUS=1.2:mailto:{BOSS}"),
     );
     f.connector.dav.put("meet.ics", "\"s1\"", &stored);
+    f.connector.dav.delivers("1.2");
     let op = created(
         f.engine
             .submit(rsvp("s-1", RsvpPartstatDto::Accepted))
@@ -406,6 +407,7 @@ async fn a_server_mode_revert_sends_nothing_and_a_later_answer_is_scheduled_agai
         &format!("ORGANIZER;CN=Boss;SCHEDULE-STATUS=1.2:mailto:{BOSS}"),
     );
     f.connector.dav.put("meet.ics", "\"s1\"", &stored);
+    f.connector.dav.delivers("1.2");
     let revert = CalRequest {
         action: CalAction::Rsvp {
             partstat: RsvpPartstatDto::NeedsAction,
@@ -480,6 +482,28 @@ async fn server_mode_without_schedule_status_queues_the_reply() {
     let done = f.settled("s-2").await;
     assert_eq!(done.status, OpStatusDto::Done, "{:?}", done.error);
     assert_eq!(f.outbox_ops().await, ["s-2#reply"]);
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_old_schedule_status_on_the_stored_copy_does_not_count() {
+    let f = fixture(server_scheduling()).await;
+    f.connector.dav.put(
+        "meet.ics",
+        "\"s1\"",
+        &vevent(0, "20261101T120000Z", "NEEDS-ACTION", None)
+            .replace("ORGANIZER;", "ORGANIZER;SCHEDULE-STATUS=1.2;"),
+    );
+    created(
+        f.engine
+            .submit(rsvp("s-4", RsvpPartstatDto::Accepted))
+            .await
+            .unwrap(),
+    );
+    let done = f.settled("s-4").await;
+    assert_eq!(done.status, OpStatusDto::Done, "{:?}", done.error);
+    assert_eq!(f.outbox_ops().await, ["s-4#reply"]);
+    assert!(!f.stored().unwrap().contains("SCHEDULE-STATUS"));
     f.engine.shutdown().await;
 }
 
@@ -898,6 +922,8 @@ fn edit(op_id: &str, kind: CalEditKindDto, href: Option<&str>) -> CalEditDto {
         event: None,
         dest_calendar_href: None,
         send_decline: None,
+        recurrence_id: None,
+        scope: None,
     }
 }
 
@@ -1413,14 +1439,14 @@ async fn guests_without_mail_addresses_are_kept() {
 }
 
 #[tokio::test]
-async fn a_repeating_event_with_exceptions_keeps_its_times() {
+async fn a_repeating_event_moves_with_its_exceptions_but_keeps_all_day() {
     let f = fixture(Scheduling::default()).await;
     let series = super::fake::event("series-1", 0, Some("FREQ=WEEKLY"))
         .replace("END:VEVENT", "EXDATE:20261208T090000Z\r\nEND:VEVENT");
     f.connector.dav.put("series.ics", "\"s1\"", &series);
     f.engine.settings_changed(ACCOUNT);
     let href = "/home/work/series.ics";
-    let mut fields = loop {
+    let fields = loop {
         let n = f
             .stores
             .cache
@@ -1438,21 +1464,280 @@ async fn a_repeating_event_with_exceptions_keeps_its_times() {
         }
         tokio::time::sleep(POLL_STEP).await;
     };
-    fields.start = fields.start.replace("T09:", "T10:");
-    fields.end = fields.end.replace("T10:", "T11:");
+    let mut all_day = fields.clone();
+    all_day.all_day = true;
+    all_day.start = "2026-12-01".into();
+    all_day.end = "2026-12-02".into();
+    all_day.tzid = None;
     let refused = f
         .engine
         .edit(CalEditDto {
-            event: Some(fields),
-            ..edit("s-9", CalEditKindDto::Put, Some(href))
+            event: Some(all_day),
+            ..edit("s-8", CalEditKindDto::Put, Some(href))
         })
         .await
         .unwrap_err();
     assert!(
-        matches!(&refused, WriteError::Invalid { field, .. } if field == "start"),
+        matches!(&refused, WriteError::Invalid { field, .. } if field == "allDay"),
         "{refused}"
     );
+    let mut moved = fields;
+    moved.start = moved.start.replace("T09:", "T10:");
+    moved.end = moved.end.replace("T10:", "T11:");
+    f.edited(CalEditDto {
+        event: Some(moved),
+        ..edit("s-9", CalEditKindDto::Put, Some(href))
+    })
+    .await;
+    let (_, stored) = f.connector.dav.resource("/home/work/series.ics").unwrap();
+    assert!(stored.contains("EXDATE:20261208T100000Z"), "{stored}");
     f.engine.shutdown().await;
+}
+
+/// A daily series of mine with a guest, then its split at the third day
+/// as `op_id`, renamed `summary`, after `before` scripts the server.
+async fn split_series(f: &Fixture, op_id: &str, summary: &str, before: impl FnOnce(&Fixture)) {
+    let href = f
+        .put(
+            &format!("{op_id}-0"),
+            None,
+            fields("Plan", "12:00:00", &["ann@example.com"]),
+        )
+        .await;
+    let (_, stored) = f.connector.dav.resource(&href).unwrap();
+    let series = stored.replace("END:VEVENT", "RRULE:FREQ=DAILY;COUNT=5\r\nEND:VEVENT");
+    f.connector
+        .dav
+        .put(href.rsplit('/').next().unwrap(), "\"s2\"", &series);
+    f.engine.settings_changed(ACCOUNT);
+    let (wanted, etag) = loop {
+        let (fields, etag) = cached_fields(f, &href).await;
+        if etag.as_deref() == Some("\"s2\"") {
+            break (fields, etag);
+        }
+        tokio::time::sleep(POLL_STEP).await;
+    };
+    before(f);
+    let request = CalEditDto {
+        event: Some(EventFieldsDto {
+            summary: Some(summary.into()),
+            start: wanted.start.replace("12-01", "12-03"),
+            end: wanted.end.replace("12-01", "12-03"),
+            ..wanted
+        }),
+        etag,
+        recurrence_id: Some("TZID=Europe/Zurich:20991203T120000".into()),
+        scope: Some(CalScopeDto::Following),
+        ..edit(op_id, CalEditKindDto::Put, Some(&href))
+    };
+    created(f.engine.edit(request.clone()).await.unwrap());
+    assert!(
+        matches!(
+            f.engine.edit(request).await.unwrap(),
+            Submitted::Existing(_)
+        ),
+        "a replay is the same op"
+    );
+}
+
+async fn held_of(f: &Fixture, op_id: &str) -> Vec<(String, bool)> {
+    held_outbox(f)
+        .await
+        .into_iter()
+        .filter(|(id, _)| id.starts_with(&format!("{op_id}#")))
+        .collect()
+}
+
+#[tokio::test]
+async fn discarding_a_split_drops_its_new_series_and_invitations() {
+    let f = fixture(Scheduling::default()).await;
+    split_series(&f, "p-2", "Plan", |f| {
+        f.connector
+            .dav
+            .fail_next("put", DavError::PreconditionFailed)
+    })
+    .await;
+    assert_eq!(f.settled("p-2").await.status, OpStatusDto::Failed);
+    assert_eq!(
+        held_of(&f, "p-2").await,
+        [
+            ("p-2#request".to_owned(), true),
+            ("p-2#following#request".to_owned(), true)
+        ]
+    );
+    let waiting = f.op("p-2#following").await;
+    assert_eq!(waiting.status, OpStatusDto::Pending, "it waits for p-2");
+    WriteService::discard_op(&f.engine, "p-2".into())
+        .await
+        .unwrap();
+    assert!(held_of(&f, "p-2").await.is_empty());
+    assert!(
+        WriteService::op(&f.engine, "p-2#following".into())
+            .await
+            .is_err()
+    );
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_split_whose_new_series_fails_sends_nothing_and_shows_it() {
+    let f = fixture(Scheduling::default()).await;
+    split_series(&f, "p-3", "Later", |f| {
+        f.connector.dav.refuse_puts_of("SUMMARY:Later")
+    })
+    .await;
+    let shown = f.settled("p-3").await;
+    assert_eq!(shown.status, OpStatusDto::Failed);
+    assert!(
+        shown
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("following occurrences")),
+        "{shown:?}"
+    );
+    assert_eq!(f.op("p-3#following").await.status, OpStatusDto::Failed);
+    assert!(shown.calendar.as_ref().unwrap().retry_only);
+    let refused = WriteService::discard_op(&f.engine, "p-3".into())
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, WriteError::Conflict(_)), "{refused}");
+    let refused = WriteService::discard_op(&f.engine, "p-3#following".into())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, WriteError::Conflict(_)),
+        "the new series alone neither: {refused}"
+    );
+    let retried = WriteService::retry_op(&f.engine, "p-3".into())
+        .await
+        .unwrap();
+    assert_ne!(
+        retried.status,
+        OpStatusDto::Done,
+        "the retry runs the new series"
+    );
+    assert_eq!(
+        held_of(&f, "p-3").await,
+        [
+            ("p-3#request".to_owned(), true),
+            ("p-3#following#request".to_owned(), true)
+        ],
+        "the shortened series is not announced alone"
+    );
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_split_announces_both_series_once_both_are_written_and_cancels_as_one() {
+    let f = fixture(Scheduling::default()).await;
+    let long = format!("p-{}", "4".repeat(62));
+    split_series(&f, &long, "Later", |_| {}).await;
+    assert_eq!(f.settled(&long).await.status, OpStatusDto::Done);
+    assert_eq!(
+        held_of(&f, &long).await,
+        [
+            (format!("{long}#request"), false),
+            (format!("{long}#following#request"), false)
+        ],
+        "ids up to <64>#following#request are fine"
+    );
+    f.engine.shutdown().await;
+
+    let f = fixture(Scheduling::default()).await;
+    split_series(&f, "p-5", "Later", |f| {
+        f.connector
+            .dav
+            .fail_next("put", DavError::PreconditionFailed)
+    })
+    .await;
+    f.settled("p-5").await;
+    let id = f
+        .engine
+        .outbox()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|o| o.op_id == "p-5#following#request")
+        .unwrap()
+        .id;
+    f.engine.cancel_impl(id).await.unwrap();
+    assert!(
+        held_of(&f, "p-5").await.is_empty(),
+        "the UNTIL REQUEST goes too"
+    );
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn server_mode_occurrence_deletes_mark_or_unmark_and_fall_back_to_a_reply() {
+    let f = fixture(server_scheduling()).await;
+    let series = super::fake::event("inv-1", 0, Some("FREQ=DAILY;COUNT=5"))
+        .replace("ORGANIZER:", "ORGANIZER;SCHEDULE-STATUS=1.2:");
+    f.connector.dav.put("inv.ics", "\"i1\"", &series);
+    f.engine.settings_changed(ACCOUNT);
+    let href = "/home/work/inv.ics";
+    while cached_fields_opt(&f, href).await.is_none() {
+        tokio::time::sleep(POLL_STEP).await;
+    }
+    let occurrence = |op: &str, rid: &str, decline: bool| CalEditDto {
+        recurrence_id: Some(rid.into()),
+        scope: Some(CalScopeDto::This),
+        send_decline: Some(decline),
+        ..edit(op, CalEditKindDto::Delete, Some(href))
+    };
+    f.edited(occurrence("d-1", "20261202T090000Z", false)).await;
+    let (_, stored) = f.connector.dav.resource(href).unwrap();
+    assert!(
+        stored.contains("SCHEDULE-AGENT=CLIENT:mailto:boss@example.com")
+            && stored.contains(&format!("SCHEDULE-AGENT=CLIENT:mailto:{}", super::fake::ME)),
+        "delete only: the server schedules nothing: {stored}"
+    );
+    assert!(f.outbox_ops().await.is_empty());
+
+    f.edited(occurrence("d-2", "20261203T090000Z", true)).await;
+    let (_, stored) = f.connector.dav.resource(href).unwrap();
+    assert!(
+        !stored.contains("SCHEDULE-AGENT") && !stored.contains("SCHEDULE-STATUS"),
+        "the server declines, and its old status does not count: {stored}"
+    );
+    assert_eq!(
+        f.outbox_ops().await,
+        ["d-2#reply"],
+        "no SCHEDULE-STATUS: the REPLY goes by mail"
+    );
+    let raw = f
+        .stores
+        .config
+        .read(|c| {
+            Ok(c.query_row("SELECT mime_file FROM outbox", [], |r| {
+                r.get::<_, String>(0)
+            })?)
+        })
+        .await
+        .unwrap();
+    let mail = std::fs::read_to_string(f.stores.outbox.join(raw)).unwrap();
+    assert!(
+        mail.contains("RECURRENCE-ID:20261203T090000Z") && mail.contains("PARTSTAT=DECLINED"),
+        "{mail}"
+    );
+    f.engine.shutdown().await;
+}
+
+async fn cached_fields_opt(f: &Fixture, href: &str) -> Option<()> {
+    let href = href.to_owned();
+    let n = f
+        .stores
+        .cache
+        .read(move |c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM cal_event WHERE href = ?1",
+                [href],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    (n == 1).then_some(())
 }
 
 #[tokio::test]

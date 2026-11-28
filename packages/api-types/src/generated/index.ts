@@ -20,6 +20,7 @@ export type * from './CalImportDto';
 export type * from './CalOpInfoDto';
 export type * from './CalReplyStateDto';
 export type * from './CalRsvpDto';
+export type * from './CalScopeDto';
 export type * from './CaldavDiscoveryDto';
 export type * from './CaldavSettingsDto';
 export type * from './CaldavSettingsInputDto';

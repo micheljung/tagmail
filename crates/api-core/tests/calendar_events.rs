@@ -406,20 +406,21 @@ async fn an_event_opens_with_its_editable_fields() {
     let ics = vcalendar(
         "BEGIN:VEVENT\r\nUID:lunch\r\nDTSTAMP:20261101T000000Z\r\nSEQUENCE:2\r\n\
          DTSTART;TZID=Europe/Zurich:20261201T120000\r\nDURATION:PT90M\r\nSUMMARY:Lunch\r\n\
+         RRULE:FREQ=WEEKLY;COUNT=3\r\n\
          ORGANIZER;CN=Me:mailto:me@example.org\r\n\
          ATTENDEE;CN=Ann;PARTSTAT=ACCEPTED:mailto:ann@example.com\r\n\
          BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Lunch\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\n\
          END:VEVENT\r\n",
     );
     add(&store, WORK, "lunch.ics", &ics).await;
-    let open = |path: String| {
+    let open = |path: String, query: &'static str| {
         let api = &api;
         async move {
             let resp = api
                 .handle(Request {
                     method: Method::Get,
                     path: &path,
-                    query: "",
+                    query,
                     body: b"",
                 })
                 .await;
@@ -429,7 +430,8 @@ async fn an_event_opens_with_its_editable_fields() {
             )
         }
     };
-    let (status, detail) = open("/api/calendar/events/1/%2Fcal%2Fwork%2Flunch.ics".into()).await;
+    let lunch = || "/api/calendar/events/1/%2Fcal%2Fwork%2Flunch.ics".to_owned();
+    let (status, detail) = open(lunch(), "").await;
     assert_eq!(status, 200, "{detail}");
     assert_eq!(detail["etag"], "\"e1\"");
     assert_eq!(detail["sequence"], 2);
@@ -438,7 +440,7 @@ async fn an_event_opens_with_its_editable_fields() {
         detail["organizedByMe"], false,
         "no identity of mine has that address"
     );
-    assert_eq!(detail["fixedTimes"], false);
+    assert_eq!(detail["fixedAllDay"], false);
     let fields = &detail["fields"];
     assert_eq!(fields["start"], "2026-12-01T12:00:00");
     assert_eq!(fields["end"], "2026-12-01T13:30:00");
@@ -446,6 +448,21 @@ async fn an_event_opens_with_its_editable_fields() {
     assert_eq!(fields["allDay"], false);
     assert_eq!(fields["alarms"], serde_json::json!([10]));
     assert_eq!(fields["attendees"][0]["partstat"], "accepted");
-    let (status, _) = open("/api/calendar/events/1/%2Fcal%2Fwork%2Fnone.ics".into()).await;
+    assert_eq!(detail["recurring"], true);
+    let (status, second) = open(
+        lunch(),
+        "recurrenceId=TZID%3DEurope%2FZurich%3A20261208T120000",
+    )
+    .await;
+    assert_eq!(status, 200, "{second}");
+    assert_eq!(second["fields"]["start"], "2026-12-08T12:00:00");
+    assert_eq!(second["fields"]["end"], "2026-12-08T13:30:00");
+    let (status, _) = open(
+        lunch(),
+        "recurrenceId=TZID%3DEurope%2FZurich%3A20261209T120000",
+    )
+    .await;
+    assert_eq!(status, 404, "no such occurrence");
+    let (status, _) = open("/api/calendar/events/1/%2Fcal%2Fwork%2Fnone.ics".into(), "").await;
     assert_eq!(status, 404);
 }

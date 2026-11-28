@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { CalendarDto, EventDetailDto } from '@tagmail/api-types';
+	import type { CalEditDto, CalScopeDto, CalendarDto, EventDetailDto } from '@tagmail/api-types';
 	import { calendars, ops } from '../stores';
 	import { api } from '../transport';
 	import { errorText } from '../ui/errors';
@@ -31,6 +31,9 @@
 	let busy = $state(false);
 	let error = $state<string | null>(null);
 	let confirmingDelete = $state(false);
+	let deleteScope = $state<CalScopeDto | undefined>();
+	let asking = $state<'save' | 'delete' | null>(null);
+	let firstScope = $state<HTMLButtonElement>();
 	const titleId = $props.id();
 
 	const key = (c: Pick<CalendarDto, 'accountId' | 'href'>) => `${c.accountId}:${c.href}`;
@@ -40,7 +43,18 @@
 	const chosen = $derived(writable.find((c) => key(c) === calendarKey));
 	const organizer = $derived(detail?.organizer?.email ?? null);
 	const invited = $derived(detail !== null && !detail.organizedByMe);
-	const fixed = $derived(detail?.fixedTimes ?? false);
+	const occurrence = $derived(
+		target.kind === 'edit' && detail?.recurring ? target.recurrenceId : null
+	);
+	const allDayFixed = $derived(
+		(detail?.fixedAllDay ?? false) &&
+			draft !== null &&
+			(draft.allDay !== detail?.fields.allDay ||
+				(!draft.allDay && draft.tzid !== detail?.fields.tzid))
+	);
+	const moving = $derived(
+		detail !== null && chosen !== undefined && chosen.href !== detail.calendarHref
+	);
 	const zoneList = $derived(zones(draft?.tzid ?? null));
 
 	$effect(() => {
@@ -49,6 +63,10 @@
 
 	$effect(() => {
 		title?.focus();
+	});
+
+	$effect(() => {
+		firstScope?.focus();
 	});
 
 	$effect(() => {
@@ -68,7 +86,7 @@
 			calendarKey = preferred ? key(preferred) : '';
 		} else {
 			api
-				.calendarEvent(target.accountId, target.href, signal)
+				.calendarEvent(target.accountId, target.href, target.recurrenceId, signal)
 				.then((found) => {
 					detail = found;
 					draft = draftOf(found.fields);
@@ -123,8 +141,14 @@
 			error = why;
 			return;
 		}
+		if (occurrence) asking = 'save';
+		else commit();
+	}
+
+	function commit(scope?: CalScopeDto): void {
 		const wanted = draft;
 		const calendar = chosen;
+		if (!wanted || !calendar) return;
 		void run(async () => {
 			if (!detail) {
 				ops.track(
@@ -149,7 +173,14 @@
 			const etag = detail.etag ?? undefined;
 			if (changed) {
 				ops.track(
-					await api.editEvent({ ...base, opId: ops.newOpId(), kind: 'put', etag, event: fields })
+					await api.editEvent({
+						...base,
+						...scoped(scope),
+						opId: ops.newOpId(),
+						kind: 'put',
+						etag,
+						event: fields
+					})
 				);
 			}
 			if (calendar.href !== detail.calendarHref) {
@@ -166,12 +197,27 @@
 		});
 	}
 
-	function remove(decline?: boolean): void {
+	function scoped(scope?: CalScopeDto): Pick<CalEditDto, 'recurrenceId' | 'scope'> {
+		return occurrence && scope ? { recurrenceId: occurrence, scope } : {};
+	}
+
+	function choose(scope: CalScopeDto): void {
+		const action = asking;
+		asking = null;
+		if (action === 'save') commit(scope);
+		else if (invited) {
+			deleteScope = scope;
+			confirmingDelete = true;
+		} else remove(undefined, scope);
+	}
+
+	function remove(decline?: boolean, scope?: CalScopeDto): void {
 		const event = detail;
 		if (!event) return;
 		void run(async () => {
 			ops.track(
 				await api.editEvent({
+					...scoped(scope),
 					opId: ops.newOpId(),
 					kind: 'delete',
 					accountId: event.accountId,
@@ -205,7 +251,7 @@
 			<p class="note" role="status">{error ?? 'Loading…'}</p>
 		{:else}
 			<div class="body">
-				{#if detail?.recurring}
+				{#if detail?.recurring && !occurrence}
 					<p class="note">This event repeats; changes apply to every occurrence.</p>
 				{/if}
 				{#if invited}
@@ -217,22 +263,22 @@
 					<span>Title</span>
 					<input bind:this={title} bind:value={draft.summary} placeholder="Untitled" />
 				</label>
-				{#if fixed}
-					<p class="note">
-						This repeating event has exceptions, so its time cannot be changed here yet.
-					</p>
-				{/if}
 				<label class="check">
-					<input type="checkbox" bind:checked={draft.allDay} disabled={fixed} />
+					<input type="checkbox" bind:checked={draft.allDay} />
 					All day
 				</label>
+				{#if allDayFixed}
+					<p class="note">
+						This repeating event has exceptions or an end date, so only this occurrence can switch
+						to or from all day or another time zone.
+					</p>
+				{/if}
 				<div class="when">
 					<label class="field">
 						<span>Starts</span>
 						<input
 							type="date"
 							value={draft.startDate}
-							disabled={fixed}
 							required
 							onchange={(e) =>
 								draft && (draft = withStart(draft, e.currentTarget.value, draft.startTime))}
@@ -244,7 +290,6 @@
 							<input
 								type="time"
 								value={draft.startTime}
-								disabled={fixed}
 								required
 								onchange={(e) =>
 									draft && (draft = withStart(draft, draft.startDate, e.currentTarget.value))}
@@ -253,19 +298,19 @@
 					{/if}
 					<label class="field">
 						<span>Ends</span>
-						<input type="date" bind:value={draft.endDate} disabled={fixed} required />
+						<input type="date" bind:value={draft.endDate} required />
 					</label>
 					{#if !draft.allDay}
 						<label class="field">
 							<span>at</span>
-							<input type="time" bind:value={draft.endTime} disabled={fixed} required />
+							<input type="time" bind:value={draft.endTime} required />
 						</label>
 					{/if}
 				</div>
 				{#if !draft.allDay}
 					<label class="field">
 						<span>Time zone</span>
-						<select bind:value={draft.tzid} disabled={fixed}>
+						<select bind:value={draft.tzid}>
 							{#if detail?.fields.tzid === null && !detail.fields.allDay}
 								<option value={null}>Floating (same clock time everywhere)</option>
 							{/if}
@@ -371,33 +416,106 @@
 				{#if error}<p class="error" role="alert">{error}</p>{/if}
 			</div>
 			<footer>
-				{#if detail}
-					{#if confirmingDelete && invited}
-						<button type="button" class="btn danger" onclick={() => remove(true)} disabled={busy}>
-							Delete and send decline
+				{#if asking}
+					<div
+						class="scope"
+						role="group"
+						aria-label={asking === 'save' ? 'Save changes to' : 'Delete'}
+					>
+						<span>{asking === 'save' ? 'Save changes to' : 'Delete'}</span>
+						<button
+							bind:this={firstScope}
+							type="button"
+							class="btn"
+							class:danger={asking === 'delete'}
+							onclick={() => choose('this')}
+							disabled={busy || (asking === 'save' && moving)}
+						>
+							This event
 						</button>
-						<button type="button" class="btn danger" onclick={() => remove(false)} disabled={busy}>
-							Delete only
+						<button
+							type="button"
+							class="btn"
+							class:danger={asking === 'delete'}
+							onclick={() => choose('following')}
+							disabled={busy || (asking === 'save' && (allDayFixed || moving || invited))}
+						>
+							This and following
 						</button>
-						<button type="button" class="btn" onclick={() => (confirmingDelete = false)}>
-							Keep
+						<button
+							type="button"
+							class="btn"
+							class:danger={asking === 'delete'}
+							onclick={() => choose('all')}
+							disabled={busy || (asking === 'save' && allDayFixed)}
+						>
+							All events
 						</button>
-					{:else if confirmingDelete}
-						<button type="button" class="btn danger" onclick={() => remove()} disabled={busy}>
-							Delete event
-						</button>
-						<button type="button" class="btn" onclick={() => (confirmingDelete = false)}>
-							Keep
-						</button>
-					{:else}
-						<button type="button" class="btn danger" onclick={() => (confirmingDelete = true)}>
-							Delete
-						</button>
+						<button type="button" class="btn" onclick={() => (asking = null)}>Back</button>
+					</div>
+				{:else}
+					{#if detail}
+						{#if confirmingDelete && invited}
+							{#if deleteScope === 'following'}
+								<p class="note decline">
+									Some organizers' calendars apply a decline of the following occurrences to this
+									one only.
+								</p>
+							{/if}
+							<button
+								type="button"
+								class="btn danger"
+								onclick={() => remove(true, deleteScope)}
+								disabled={busy}
+							>
+								Delete and send decline
+							</button>
+							<button
+								type="button"
+								class="btn danger"
+								onclick={() => remove(false, deleteScope)}
+								disabled={busy}
+							>
+								Delete only
+							</button>
+							<button
+								type="button"
+								class="btn"
+								onclick={() => {
+									confirmingDelete = false;
+									deleteScope = undefined;
+								}}
+							>
+								Keep
+							</button>
+						{:else if confirmingDelete}
+							<button type="button" class="btn danger" onclick={() => remove()} disabled={busy}>
+								Delete event
+							</button>
+							<button
+								type="button"
+								class="btn"
+								onclick={() => {
+									confirmingDelete = false;
+									deleteScope = undefined;
+								}}
+							>
+								Keep
+							</button>
+						{:else}
+							<button
+								type="button"
+								class="btn danger"
+								onclick={() => (occurrence ? (asking = 'delete') : (confirmingDelete = true))}
+							>
+								Delete
+							</button>
+						{/if}
 					{/if}
+					<span class="grow"></span>
+					<button type="button" class="btn" onclick={close}>Cancel</button>
+					<button type="submit" class="btn primary" disabled={busy}>Save</button>
 				{/if}
-				<span class="grow"></span>
-				<button type="button" class="btn" onclick={close}>Cancel</button>
-				<button type="submit" class="btn primary" disabled={busy}>Save</button>
 			</footer>
 		{/if}
 	</form>
@@ -574,6 +692,25 @@
 		flex: 1;
 	}
 
+	.scope {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 8px;
+		width: 100%;
+	}
+
+	.decline {
+		flex-basis: 100%;
+	}
+
+	.scope span {
+		flex-basis: 100%;
+		color: var(--muted);
+		font-size: 13px;
+		font-weight: 600;
+	}
+
 	@media (max-width: 720px) {
 		dialog {
 			width: 100vw;
@@ -602,6 +739,11 @@
 		.remove {
 			width: 44px;
 			height: 44px;
+		}
+
+		.scope .btn {
+			flex: 1 1 100%;
+			min-height: 44px;
 		}
 	}
 </style>

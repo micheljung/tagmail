@@ -82,10 +82,18 @@ pub fn organized_by(organizer: Option<&str>, mine: &[String]) -> bool {
     organizer.is_none_or(|o| mine.iter().any(|m| m.eq_ignore_ascii_case(o)))
 }
 
-/// The editor's view of a cached event; `None` when it does not parse.
-pub fn detail(event: &CalEventDto, mine: &[String]) -> Option<EventDetailDto> {
+/// The editor's view of a cached event, or of its occurrence
+/// `recurrence_id`; `None` when it does not parse or has no such one.
+pub fn detail(
+    event: &CalEventDto,
+    mine: &[String],
+    recurrence_id: Option<&str>,
+) -> Option<EventDetailDto> {
     let calendar = tagmail_calendar::parse(event.ics.as_bytes()).ok()?;
-    let fields = tagmail_calendar::fields(&calendar)?;
+    let fields = match recurrence_id {
+        Some(rid) => tagmail_calendar::fields_at(&calendar, rid)?,
+        None => tagmail_calendar::fields(&calendar)?,
+    };
     let main = calendar
         .events
         .iter()
@@ -108,7 +116,8 @@ pub fn detail(event: &CalEventDto, mine: &[String]) -> Option<EventDetailDto> {
         }),
         organized_by_me: organized_by(main.organizer.as_ref().map(|o| o.address.as_str()), mine),
         recurring: main.recurrence.is_some(),
-        fixed_times: tagmail_calendar::has_exceptions(&calendar),
+        fixed_all_day: tagmail_calendar::has_exceptions(&calendar)
+            || tagmail_calendar::has_until(&calendar),
         fields: fields_dto(&fields),
     })
 }

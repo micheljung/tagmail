@@ -106,6 +106,7 @@ export function startCalOp(ctx: WriteContext, input: NewCalOp): OpDto {
 		uid: input.uid,
 		conflict: null as CalConflictDto | null,
 		replyOpId: input.reply ? `${input.opId}#reply` : null,
+		retryOnly: false,
 		reply: input.reply
 	};
 	const dto: OpDto = {

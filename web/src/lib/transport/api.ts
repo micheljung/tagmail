@@ -209,9 +209,15 @@ export class Api {
 	}
 
 	/** One event as the editor shows it. */
-	calendarEvent(accountId: number, href: string, signal?: AbortSignal): Promise<EventDetailDto> {
+	calendarEvent(
+		accountId: number,
+		href: string,
+		recurrenceId: string | null = null,
+		signal?: AbortSignal
+	): Promise<EventDetailDto> {
+		const query = recurrenceId ? `?${new URLSearchParams({ recurrenceId })}` : '';
 		return this.#json<EventDetailDto>(
-			`/api/calendar/events/${accountId}/${encodeURIComponent(href)}`,
+			`/api/calendar/events/${accountId}/${encodeURIComponent(href)}${query}`,
 			{ signal }
 		);
 	}
