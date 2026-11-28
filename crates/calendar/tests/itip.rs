@@ -161,6 +161,17 @@ fn set_my_partstat_keeps_unknown_properties() {
 }
 
 #[test]
+fn set_my_partstat_for_the_server_drops_the_organizers_old_schedule_status() {
+    let stored = String::from_utf8(fixture("google_request.ics"))
+        .unwrap()
+        .replace("ORGANIZER;", "ORGANIZER;SCHEDULE-STATUS=1.2;");
+    assert!(stored.contains("SCHEDULE-STATUS=1.2"));
+    let ics =
+        set_my_partstat(stored.as_bytes(), ME, &ParticipationStatus::Accepted, false).unwrap();
+    assert!(!ics.contains("SCHEDULE-STATUS"), "{ics}");
+}
+
+#[test]
 fn set_my_partstat_in_client_mode_marks_organizer_and_me() {
     let ics = set_my_partstat(
         &fixture("google_request.ics"),
@@ -419,7 +430,10 @@ fn round_trips_keep_unknown_parameters_of_a_stored_copy() {
     let stored = fixture("stalwart_scheduled_copy.ics");
     let ics = set_my_partstat(&stored, ME, &ParticipationStatus::Declined, false).unwrap();
     assert!(ics.contains("X-TAGMAIL-UNKNOWN;X-PARAM=kept:value"));
-    assert!(ics.contains("SCHEDULE-STATUS=1.2"));
+    assert!(
+        !ics.contains("SCHEDULE-STATUS=1.2"),
+        "the server sets the ORGANIZER's anew"
+    );
     assert_eq!(
         my_partstat(&calendar(ics.as_bytes()).events[0]),
         &ParticipationStatus::Declined

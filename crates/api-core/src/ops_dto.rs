@@ -210,6 +210,10 @@ pub struct CalOpInfoDto {
     /// `null` while no REPLY is queued. A failed op with `reply: "sent"`
     /// is "reply sent, not saved to calendar".
     pub reply: Option<CalReplyStateDto>,
+    /// A split whose earlier occurrences are already shortened: it can be
+    /// retried, not discarded.
+    #[serde(default)]
+    pub retry_only: bool,
 }
 
 /// One op; also the payload of `op` change events (whose id is the op's

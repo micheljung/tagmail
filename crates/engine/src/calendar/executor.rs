@@ -44,6 +44,14 @@ pub(crate) const CAL_OP: &str = "cal";
 pub(crate) const REPLY_SUFFIX: &str = "#reply";
 /// The outbox op id suffixes of an edit's REQUEST and CANCEL.
 pub(crate) const EDIT_SUFFIXES: [&str; 2] = ["#request", "#cancel"];
+/// The op id suffix of a series split's new series, which waits for the
+/// op that ends the old one.
+pub(crate) const FOLLOWING_SUFFIX: &str = "#following";
+const SHORTENED: &str = "the earlier occurrences are already shortened; retry to save the rest";
+const RUNNING: &str = "the op is being applied right now";
+/// Before a declined occurrence's RECURRENCE-ID in `cal_op.recurrence_id`:
+/// it and the ones after it are declined.
+pub(crate) const RANGE_PREFIX: &str = "RANGE=THISANDFUTURE;";
 /// `outbox.next_at` of an edit's REQUEST or CANCEL until the edit is
 /// written: it is sent only once the calendar has the change.
 pub(crate) const HELD: i64 = i64::MAX;
@@ -363,7 +371,7 @@ fn reply_state(conn: &Connection, op: &CalOp) -> rusqlite::Result<Option<CalRepl
     }))
 }
 
-fn dto(op: &CalOp, reply: Option<CalReplyStateDto>) -> OpDto {
+fn dto(op: &CalOp, reply: Option<CalReplyStateDto>, retry_only: bool) -> OpDto {
     OpDto {
         op_id: op.op_id.clone(),
         seq: op.seq,
@@ -384,18 +392,45 @@ fn dto(op: &CalOp, reply: Option<CalReplyStateDto>) -> OpDto {
             conflict: op.server_won.then_some(CalConflictDto::ServerWon),
             reply_op_id: op.reply_op_id.clone(),
             reply,
+            retry_only,
         }),
     }
 }
 
+/// An op as the client sees it: a done split whose new series is not
+/// written yet reads as that op.
 pub(crate) fn dtos(conn: &Connection, ops: &[CalOp]) -> rusqlite::Result<Vec<OpDto>> {
     ops.iter()
-        .map(|op| Ok(dto(op, reply_state(conn, op)?)))
+        .map(|op| {
+            let mut shown = op.clone();
+            let mut retry_only = false;
+            if op.state == OpState::Done
+                && let Some(next) = follower(conn, &op.op_id)?.filter(|f| f.state != OpState::Done)
+            {
+                retry_only = true;
+                shown.state = next.state;
+                shown.attempts = next.attempts;
+                shown.error = next
+                    .error
+                    .map(|e| format!("the following occurrences are not saved: {e}"));
+            }
+            Ok(dto(&shown, reply_state(conn, &shown)?, retry_only))
+        })
         .collect()
 }
 
-/// Publishes the op's state, or its removal, as a `cal_op` change.
+/// Publishes the op's state as a `cal_op` change; of a split's new series
+/// also its parent's, which shows it.
 pub(crate) async fn emit(stores: &Stores, op_id: &str) {
+    emit_one(stores, op_id).await;
+    let other = match op_id.strip_suffix(FOLLOWING_SUFFIX) {
+        Some(parent) => parent.to_owned(),
+        None => format!("{op_id}{FOLLOWING_SUFFIX}"),
+    };
+    emit_one(stores, &other).await;
+}
+
+async fn emit_one(stores: &Stores, op_id: &str) {
     let id = op_id.to_owned();
     let read = stores
         .config
@@ -1134,10 +1169,31 @@ impl Exec<'_> {
             (None, Some(_)) => PutCondition::Overwrite,
             (None, None) => PutCondition::Create,
         };
+        let declined = self.declined(op).await;
         match self.dav.put(&url, &body, condition).await {
             Ok(_) => {
                 op.href = Some(href(&url));
-                self.refresh(&url).await;
+                let stored = self.refresh(&url).await;
+                if let Some(invite) = declined {
+                    let organizer = invite
+                        .events
+                        .first()
+                        .and_then(|e| e.organizer.as_ref())
+                        .map(|o| o.address.clone())
+                        .unwrap_or_default();
+                    let handled = match &stored {
+                        Refreshed::Found(r) => {
+                            tagmail_calendar::schedule_status(r.data.as_bytes(), &organizer)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|s| delivered(&s))
+                        }
+                        Refreshed::Gone | Refreshed::Unknown => false,
+                    };
+                    if !handled && let Err(e) = self.queue_reply(op, &invite).await {
+                        return Outcome::Failed(e);
+                    }
+                }
                 Outcome::Done
             }
             Err(DavError::PreconditionFailed) => match self.refresh(&url).await {
@@ -1150,6 +1206,44 @@ impl Exec<'_> {
             },
             Err(e) => failure(e),
         }
+    }
+
+    /// For a server-mode decline of occurrences (plan §4 M-G, decision B),
+    /// the declined instance as the cached copy has it before the write, for
+    /// the REPLY if the server does not deliver one (§3.3).
+    async fn declined(&self, op: &CalOp) -> Option<Calendar> {
+        if !self.server_mode() || op.partstat.as_deref() != Some("DECLINED") {
+            return None;
+        }
+        let rid = op.recurrence_id.clone()?;
+        let (rid, range) = match rid.strip_prefix(RANGE_PREFIX) {
+            Some(rid) => (rid.to_owned(), true),
+            None => (rid, false),
+        };
+        let (account, calendar, href) =
+            (self.target.id, op.calendar_href.clone()?, op.href.clone()?);
+        let cached = self
+            .stores
+            .cache
+            .read(move |c| {
+                let id: Option<i64> = c
+                    .query_row(
+                        "SELECT e.id FROM cal_event e JOIN calendar k ON k.id = e.calendar_id \
+                         WHERE k.account_id = ?1 AND k.href = ?2 AND e.href = ?3",
+                        params![account.0, calendar, href],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok(match id {
+                    Some(id) => calendar::event_ics(c, id)?,
+                    None => None,
+                })
+            })
+            .await
+            .ok()
+            .flatten()?;
+        let alone = tagmail_calendar::instance(&cached, &rid, range).ok()?;
+        tagmail_calendar::parse(alone.as_bytes()).ok()
     }
 
     async fn delete(&mut self, op: &mut CalOp) -> Outcome {
@@ -1347,28 +1441,49 @@ pub(crate) async fn run_account(
     replied
 }
 
+/// The outbox op ids of an edit's REQUEST and CANCEL: of a split, the
+/// parent's and its new series', which go or are cancelled together.
+fn unit(op_id: &str) -> Vec<String> {
+    let parent = op_id.strip_suffix(FOLLOWING_SUFFIX).unwrap_or(op_id);
+    [parent.to_owned(), format!("{parent}{FOLLOWING_SUFFIX}")]
+        .iter()
+        .flat_map(|base| EDIT_SUFFIXES.iter().map(move |s| format!("{base}{s}")))
+        .collect()
+}
+
+/// The split's new series of `op_id`, if it has one.
+fn follower(conn: &Connection, op_id: &str) -> rusqlite::Result<Option<CalOp>> {
+    if op_id.ends_with(FOLLOWING_SUFFIX) {
+        return Ok(None);
+    }
+    load_one(conn, &format!("{op_id}{FOLLOWING_SUFFIX}"))
+}
+
 /// Lets the outbox send the REQUEST and CANCEL of `op_id`, now that the
-/// edit is written; how many there were.
+/// edit is written (of a split, once both series are); how many there were.
 fn release(tx: &Connection, op_id: &str) -> rusqlite::Result<usize> {
+    if follower(tx, op_id)?.is_some_and(|f| f.state != OpState::Done) {
+        return Ok(0);
+    }
     let mut released = 0;
-    for suffix in EDIT_SUFFIXES {
+    for id in unit(op_id) {
         released += tx.execute(
             "UPDATE outbox SET next_at = NULL WHERE op_id = ?1 AND next_at = ?2",
-            params![format!("{op_id}{suffix}"), HELD],
+            params![id, HELD],
         )?;
     }
     Ok(released)
 }
 
 /// The outbox rows of an edit's REQUEST and CANCEL that have not gone
-/// out, so cancelling one cancels both.
+/// out, so cancelling one cancels all.
 fn unsent(conn: &Connection, op_id: &str) -> rusqlite::Result<Vec<i64>> {
     let mut ids = Vec::new();
-    for suffix in EDIT_SUFFIXES {
+    for id in unit(op_id) {
         ids.extend(
             conn.query_row(
                 "SELECT id FROM outbox WHERE op_id = ?1 AND state IN ('queued', 'failed')",
-                [format!("{op_id}{suffix}")],
+                [id],
                 |r| r.get::<_, i64>(0),
             )
             .optional()?,
@@ -1380,11 +1495,11 @@ fn unsent(conn: &Connection, op_id: &str) -> rusqlite::Result<Vec<i64>> {
 /// The outbox rows of an edit's REQUEST and CANCEL that still wait.
 fn held(conn: &Connection, op_id: &str) -> rusqlite::Result<Vec<i64>> {
     let mut ids = Vec::new();
-    for suffix in EDIT_SUFFIXES {
+    for id in unit(op_id) {
         ids.extend(
             conn.query_row(
                 "SELECT id FROM outbox WHERE op_id = ?1 AND next_at = ?2",
-                params![format!("{op_id}{suffix}"), HELD],
+                params![id, HELD],
                 |r| r.get::<_, i64>(0),
             )
             .optional()?,
@@ -1414,11 +1529,15 @@ pub(crate) async fn defer(stores: &Stores, ops: Vec<CalOp>, error: &str) {
 
 /// An edit of an event waits while an earlier edit of it is pending or
 /// running, so a put, move and delete keep their order through retries;
-/// a failed one no longer holds the later ones back.
+/// a failed one no longer holds the later ones back. A split's new series
+/// waits until the old one is cut short.
 const IN_TURN: &str = "(c.kind NOT IN ('put', 'delete', 'move') OR NOT EXISTS (\
      SELECT 1 FROM cal_op p WHERE p.target_account_id = c.target_account_id \
      AND p.uid = c.uid AND p.op_seq < c.op_seq AND p.state IN ('pending', 'running') \
-     AND p.kind IN ('put', 'delete', 'move')))";
+     AND p.kind IN ('put', 'delete', 'move'))) AND NOT EXISTS (\
+     SELECT 1 FROM cal_op o WHERE c.op_id LIKE '%#following' \
+     AND o.op_id = substr(c.op_id, 1, length(c.op_id) - length('#following')) \
+     AND o.state != 'done')";
 
 /// Pending ops due now, by target account.
 pub(crate) async fn due(stores: &Stores) -> tagmail_store::Result<Vec<CalOp>> {
@@ -1532,6 +1651,11 @@ impl<F: crate::supervisor::ConnectorFactory> crate::supervisor::Engine<F> {
                 let Some(mut op) = load_one(tx, &id)? else {
                     return Ok(None);
                 };
+                if op.state == OpState::Done
+                    && let Some(next) = follower(tx, &id)?
+                {
+                    op = next;
+                }
                 if op.state != OpState::Failed {
                     return Ok(Some(false));
                 }
@@ -1566,8 +1690,9 @@ impl<F: crate::supervisor::ConnectorFactory> crate::supervisor::Engine<F> {
         self.cal_op_dto(op_id).await
     }
 
-    /// Drops a pending or failed calendar op; its id stays used. `None`
-    /// when no calendar op has this id.
+    /// Drops a pending or failed calendar op, with a split's new series;
+    /// its id stays used. A split whose old series is already shortened
+    /// can only be retried. `None` when no calendar op has this id.
     pub(crate) async fn discard_cal_op(&self, op_id: String) -> WriteResult<Option<()>> {
         let stores = &self.inner.stores;
         let id = op_id.clone();
@@ -1577,36 +1702,55 @@ impl<F: crate::supervisor::ConnectorFactory> crate::supervisor::Engine<F> {
                 let Some(op) = load_one(tx, &id)? else {
                     return Ok(None);
                 };
-                let deleted = tx.execute(
+                let next = follower(tx, &id)?.filter(|f| f.state != OpState::Done);
+                let parent_done = match id.strip_suffix(FOLLOWING_SUFFIX) {
+                    Some(parent) => load_one(tx, parent)?.is_some_and(|p| p.state == OpState::Done),
+                    None => false,
+                };
+                if parent_done || (op.state == OpState::Done && next.is_some()) {
+                    return Ok(Some(Err(SHORTENED)));
+                }
+                if tx.execute(
                     "DELETE FROM cal_op WHERE op_id = ?1 AND state != 'running'",
                     [&id],
-                )?;
-                Ok(Some((deleted > 0).then_some(op)))
+                )? == 0
+                {
+                    return Ok(Some(Err(RUNNING)));
+                }
+                let mut ops = vec![op];
+                if let Some(next) = next
+                    && tx.execute(
+                        "DELETE FROM cal_op WHERE op_id = ?1 AND state IN ('pending', 'failed')",
+                        [&next.op_id],
+                    )? == 1
+                {
+                    ops.push(next);
+                }
+                Ok(Some(Ok(ops)))
             })
             .await
             .map_err(WriteError::internal)?;
-        match removed {
-            None => Ok(None),
-            Some(None) => Err(WriteError::Conflict(
-                "the op is being applied right now".to_owned(),
-            )),
-            Some(Some(op)) => {
-                remove_files(&ics_dir(stores), &op);
-                emit_removed(stores, &op.op_id, op.seq).await;
-                let id = op.op_id.clone();
-                let waiting = stores
-                    .config
-                    .read(move |c| Ok(held(c, &id)?))
-                    .await
-                    .unwrap_or_default();
-                for outbox in waiting {
-                    if let Err(e) = self.cancel_impl(outbox).await {
-                        tracing::warn!(op = %op.op_id, error = %e, "cannot cancel an unsent invitation");
-                    }
-                }
-                Ok(Some(()))
+        let ops = match removed {
+            None => return Ok(None),
+            Some(Err(why)) => return Err(WriteError::Conflict(why.to_owned())),
+            Some(Ok(ops)) => ops,
+        };
+        let id = op_id.clone();
+        let waiting = stores
+            .config
+            .read(move |c| Ok(held(c, &id)?))
+            .await
+            .unwrap_or_default();
+        for outbox in waiting {
+            if let Err(e) = self.cancel_impl(outbox).await {
+                tracing::warn!(op = %op_id, error = %e, "cannot cancel an unsent invitation");
             }
         }
+        for op in ops {
+            remove_files(&ics_dir(stores), &op);
+            emit_removed(stores, &op.op_id, op.seq).await;
+        }
+        Ok(Some(()))
     }
 
     /// The REPLY `<parent>#reply` was cancelled in the outbox (plan

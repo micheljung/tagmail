@@ -54,6 +54,11 @@ struct State {
     released: tokio::sync::Notify,
     etags: AtomicU64,
     scripted: Mutex<VecDeque<(&'static str, DavError)>>,
+    /// PUTs of a body with this text fail with 403.
+    refused: Mutex<Option<String>>,
+    /// Like a scheduling server, PUTs it may schedule get this
+    /// SCHEDULE-STATUS on the ORGANIZER.
+    delivers: Mutex<Option<String>>,
     rewrites: Mutex<VecDeque<(String, String)>>,
 }
 
@@ -130,6 +135,17 @@ impl FakeDav {
         lock(&self.0.rewrites).push_back((path.to_owned(), data.to_owned()));
     }
 
+    /// The server schedules every PUT whose ORGANIZER is not
+    /// SCHEDULE-AGENT=CLIENT, stamping `status` on it.
+    pub(crate) fn delivers(&self, status: &str) {
+        *lock(&self.0.delivers) = Some(status.to_owned());
+    }
+
+    /// Every PUT of a body containing `text` is refused with 403.
+    pub(crate) fn refuse_puts_of(&self, text: &str) {
+        *lock(&self.0.refused) = Some(text.to_owned());
+    }
+
     /// The next `method` request fails with `error`, before any effect.
     pub(crate) fn fail_next(&self, method: &'static str, error: DavError) {
         lock(&self.0.scripted).push_back((method, error));
@@ -194,7 +210,20 @@ impl FakeDav {
             });
         }
         let etag = self.next_etag();
-        resources.insert(path.clone(), (etag.clone(), ics.to_owned()));
+        let ics = match lock(&self.0.delivers).as_deref() {
+            Some(status) => ics
+                .split("\r\n")
+                .map(|line| match line.strip_prefix("ORGANIZER") {
+                    Some(rest) if !line.contains("SCHEDULE-AGENT=CLIENT") => {
+                        format!("ORGANIZER;SCHEDULE-STATUS={status}{rest}")
+                    }
+                    _ => line.to_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join("\r\n"),
+            None => ics.to_owned(),
+        };
+        resources.insert(path.clone(), (etag.clone(), ics));
         Ok(etag)
     }
 
@@ -320,6 +349,16 @@ impl CalDav for FakeDav {
             let etag = self.next_etag();
             lock(&self.0.resources).insert(path, (etag, data));
             return Box::pin(async { Err(DavError::PreconditionFailed) });
+        }
+        let refused = lock(&self.0.refused)
+            .as_ref()
+            .is_some_and(|t| ics.contains(t.as_str()));
+        if refused {
+            let failed = Err(DavError::Status {
+                status: 403,
+                url: href.clone(),
+            });
+            return Box::pin(async move { failed });
         }
         let put = match self.scripted("put") {
             Some(e) => Err(e),

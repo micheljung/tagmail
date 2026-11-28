@@ -150,7 +150,8 @@ pub fn reply(
 /// Sets PARTSTAT on my ATTENDEE in every VEVENT of a stored object that
 /// lists me. With `schedule_agent_client`, also marks my ATTENDEE and the
 /// ORGANIZER `SCHEDULE-AGENT=CLIENT` so the server sends nothing (§3.3);
-/// without, removes their SCHEDULE-AGENT so the server schedules again.
+/// without, removes their SCHEDULE-AGENT so the server schedules again,
+/// and the ORGANIZER's SCHEDULE-STATUS, so only the server's new one counts.
 pub fn set_my_partstat(
     stored_ics: &[u8],
     me: &str,
@@ -178,9 +179,11 @@ pub fn set_my_partstat(
                         ICalendarParameterValue::ScheduleAgent(ICalendarScheduleAgentValue::Client),
                     );
                 } else {
-                    entry
-                        .params
-                        .retain(|param| param.name != ICalendarParameterName::ScheduleAgent);
+                    let organizer = entry.name == ICalendarProperty::Organizer;
+                    entry.params.retain(|param| {
+                        param.name != ICalendarParameterName::ScheduleAgent
+                            && !(organizer && param.name == ICalendarParameterName::ScheduleStatus)
+                    });
                 }
             }
         }

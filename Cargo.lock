@@ -6028,6 +6028,7 @@ dependencies = [
  "calcard",
  "chrono",
  "peak_alloc",
+ "proptest",
  "thiserror 2.0.21",
  "time",
 ]

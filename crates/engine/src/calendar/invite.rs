@@ -297,42 +297,54 @@ fn write_error(e: ComposeError) -> WriteError {
 }
 
 /// Records `op` with its object `ics`, for an RSVP that sends one now its
-/// REPLY, and `generated` messages it sends (a REQUEST or CANCEL); `false`
-/// when the op id was used before.
+/// REPLY, and `generated` messages it sends (a REQUEST or CANCEL); `then`
+/// is an op with its object that runs once `op` is done (a series split's
+/// new series). `false` when the op id was used before.
 pub(crate) async fn record(
     stores: &Stores,
-    mut op: CalOp,
+    op: CalOp,
     ics: Option<&str>,
     reply: Option<Calendar>,
     generated: Vec<compose::GeneratedMessage>,
+    then: Option<(CalOp, &str)>,
 ) -> ComposeResult<bool> {
     let dir = executor::ics_dir(stores);
-    if op.reply_op_id.is_none() && reply.is_none() {
-        op.reply_op_id = generated.first().map(|m| m.op_id.clone());
-    }
-    let keeps_object = op.state != tagmail_core::ops::OpState::Done;
-    let staged = match ics.filter(|_| keeps_object) {
-        Some(ics) => {
+    let replies = reply.is_some();
+    let mut ops = vec![(op, ics)];
+    ops.extend(then.map(|(op, ics)| (op, Some(ics))));
+    let mut staged = Vec::new();
+    for (op, ics) in &mut ops {
+        if op.reply_op_id.is_none() && !replies {
+            op.reply_op_id = generated
+                .iter()
+                .find(|m| {
+                    m.op_id
+                        .strip_prefix(op.op_id.as_str())
+                        .is_some_and(|s| executor::EDIT_SUFFIXES.contains(&s))
+                })
+                .map(|m| m.op_id.clone());
+        }
+        let keeps_object = op.state != tagmail_core::ops::OpState::Done;
+        if let Some(ics) = ics.filter(|_| keeps_object) {
             let (dir, ics) = (dir.clone(), ics.to_owned());
-            let staged = tokio::task::spawn_blocking(move || stage(&dir, &ics))
+            let path = tokio::task::spawn_blocking(move || stage(&dir, &ics))
                 .await
                 .map_err(|e| ComposeError::Internal(Box::new(e)))?
-                .map_err(store_err)?;
-            op.ics_file = Some(format!("{}.ics", op.op_id));
-            Some(staged)
+                .map_err(store_err);
+            match path {
+                Ok(path) => {
+                    op.ics_file = Some(format!("{}.ics", op.op_id));
+                    staged.push((path, op.clone()));
+                }
+                Err(e) => {
+                    discard(&staged, &generated);
+                    return Err(e);
+                }
+            }
         }
-        None => None,
-    };
-    let discard = |staged: &Option<PathBuf>, generated: &[compose::GeneratedMessage]| {
-        if let Some(staged) = staged {
-            let _ = std::fs::remove_file(staged);
-        }
-        for m in generated {
-            m.discard();
-        }
-    };
+    }
     let reply = match &reply {
-        Some(invite) => match executor::write_reply(stores, &op, invite).await {
+        Some(invite) => match executor::write_reply(stores, &ops[0].0, invite).await {
             Ok(reply) => Some(reply),
             Err(e) => {
                 discard(&staged, &generated);
@@ -342,13 +354,16 @@ pub(crate) async fn record(
         None => None,
     };
     let outbox = stores.outbox.clone();
-    let (staged_path, queued, sent) = (staged.clone(), reply.clone(), generated.clone());
+    let rows: Vec<CalOp> = ops.into_iter().map(|(op, _)| op).collect();
+    let (adopted, queued, sent) = (staged.clone(), reply.clone(), generated.clone());
     let fresh = compose::write(stores, move |tx| {
-        if !executor::insert(tx, &op).map_err(|e| store_err(tagmail_store::Error::from(e)))? {
-            return Ok(false);
+        for op in &rows {
+            if !executor::insert(tx, op).map_err(|e| store_err(tagmail_store::Error::from(e)))? {
+                return Ok(false);
+            }
         }
         if let Some(reply) = &queued {
-            executor::queue_reply(tx, &outbox, &op, reply)?;
+            executor::queue_reply(tx, &outbox, &rows[0], reply)?;
         }
         for m in &sent {
             if compose::queue_generated(tx, &outbox, m)?.is_none() {
@@ -361,8 +376,8 @@ pub(crate) async fn record(
             )
             .map_err(|e| store_err(tagmail_store::Error::from(e)))?;
         }
-        if let Some(staged) = &staged_path {
-            adopt(&dir, staged, &op).map_err(store_err)?;
+        for (path, op) in &adopted {
+            adopt(&dir, path, op).map_err(store_err)?;
         }
         Ok(true)
     })
@@ -374,6 +389,15 @@ pub(crate) async fn record(
         }
     }
     fresh
+}
+
+fn discard(staged: &[(PathBuf, CalOp)], generated: &[compose::GeneratedMessage]) {
+    for (path, _) in staged {
+        let _ = std::fs::remove_file(path);
+    }
+    for m in generated {
+        m.discard();
+    }
 }
 
 impl<F: ConnectorFactory> Engine<F> {
@@ -600,7 +624,7 @@ impl<F: ConnectorFactory> Engine<F> {
         };
         let op_id = op.op_id.clone();
         let replies = reply.is_some();
-        let fresh = record(&stores, op, Some(&ics), reply, Vec::new())
+        let fresh = record(&stores, op, Some(&ics), reply, Vec::new(), None)
             .await
             .map_err(write_error)?;
         if !fresh {
@@ -820,7 +844,7 @@ async fn queue_apply(
         op.recurrence_id = recurrence.clone();
     }
     op.attendee = me;
-    let fresh = record(stores, op, Some(text), None, Vec::new())
+    let fresh = record(stores, op, Some(text), None, Vec::new(), None)
         .await
         .map_err(|e| crate::Error::Unavailable(e.to_string()))?;
     if fresh {

@@ -162,7 +162,11 @@ fn time_of(entry: &ICalendarEntry, default_tzid: Option<&str>, zones: &Zones) ->
     event_time(value, tzid, zones)
 }
 
-fn event_time(value: &PartialDateTime, tzid: Option<&str>, zones: &Zones) -> Option<EventTime> {
+pub(crate) fn event_time(
+    value: &PartialDateTime,
+    tzid: Option<&str>,
+    zones: &Zones,
+) -> Option<EventTime> {
     let parsed = value.to_date_time()?;
     let local = parsed.date_time;
     if !value.has_time() {

@@ -367,29 +367,36 @@ async fn decline_tolerates_server_removal() {
     account.stop().await;
 }
 
+/// Radicale schedules nothing: a SCHEDULE-STATUS left on the stored copy
+/// from before is not the server's answer to this write, so the REPLY goes
+/// by mail (server delivery itself: `calendar_stalwart.rs`).
 #[tokio::test]
-async fn rsvp_server_mode_queues_no_outbox() {
-    let test = "rsvp_server_mode_queues_no_outbox";
+async fn rsvp_server_mode_stale_schedule_status_still_replies() {
+    let test = "rsvp_server_mode_stale_schedule_status_still_replies";
     let cal = CalFixture::for_test(test).await;
     let account = CalAccount::start(cal.user, Some(Scheduling::Server)).await;
     let (org, me) = (organizer(test), account.email());
     let uid = common::cal_flow::unique_uid(test);
-    let delivered = invite(&uid, &org, &me).stored().replace(
+    let stale = invite(&uid, &org, &me).stored().replace(
         "ORGANIZER;CN=Organizer:",
         "ORGANIZER;CN=Organizer;SCHEDULE-STATUS=1.2:",
     );
-    put_object(cal.user, "scheduled.ics", &delivered).await;
+    put_object(cal.user, "scheduled.ics", &stale).await;
     let message = account
         .deliver(&invite(&uid, &org, &me).mail("Invite"), "Invite")
         .await;
     rsvp(&account, "s-1", message, "accepted").await;
     let done = account.settled("s-1").await;
     assert_eq!(done.status, OpStatusDto::Done, "{:?}", done.error);
-    assert!(account.outbox_ops().await.is_empty());
-    tokio::time::sleep(common::cal_flow::QUIET).await;
-    assert!(replies(&org, &uid).await.is_empty());
+    assert_eq!(account.outbox_ops().await, ["s-1#reply"]);
+    exactly_replies(&org, &uid, 1).await;
     let stored = object(cal.user, "scheduled.ics").await.unwrap();
-    assert!(stored.contains("PARTSTAT=ACCEPTED") && !stored.contains("SCHEDULE-AGENT=CLIENT"));
+    assert!(
+        stored.contains("PARTSTAT=ACCEPTED")
+            && !stored.contains("SCHEDULE-AGENT=CLIENT")
+            && !stored.contains("SCHEDULE-STATUS"),
+        "{stored}"
+    );
     account.stop().await;
 }
 
@@ -1247,6 +1254,482 @@ async fn invite_server_mode_sends_no_outbox() {
         common::cal_flow::itip_mails(&guest, &uid, "REQUEST")
             .await
             .is_empty()
+    );
+    account.stop().await;
+}
+
+/// A daily series of `count` at 09:00 UTC from 2099-12-01, titled Daily,
+/// with `extra` master lines and `overrides`.
+fn series(uid: &str, count: u32, extra: &str, overrides: &str) -> String {
+    format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//tagmail//test//EN\r\nBEGIN:VEVENT\r\n\
+         UID:{uid}\r\nDTSTAMP:20261101T120000Z\r\nSEQUENCE:1\r\n\
+         DTSTART:20991201T090000Z\r\nDTEND:20991201T100000Z\r\nSUMMARY:Daily\r\n\
+         RRULE:FREQ=DAILY;COUNT={count}\r\n{extra}END:VEVENT\r\n{overrides}END:VCALENDAR\r\n"
+    )
+}
+
+/// An override of day `day` of [`series`], moved to 14:00.
+fn moved_on(uid: &str, day: u8) -> String {
+    format!(
+        "BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20261101T120000Z\r\nSEQUENCE:1\r\n\
+         RECURRENCE-ID:209912{day:02}T090000Z\r\nDTSTART:209912{day:02}T140000Z\r\n\
+         DTEND:209912{day:02}T150000Z\r\nSUMMARY:Daily\r\nEND:VEVENT\r\n"
+    )
+}
+
+/// An edit of the occurrence `rid` of `href` with `scope`.
+fn scoped(
+    op_id: &str,
+    user: &str,
+    href: &str,
+    detail: &serde_json::Value,
+    rid: &str,
+    scope: &str,
+    fields: Option<serde_json::Value>,
+) -> serde_json::Value {
+    let mut body = json!({
+        "opId": op_id,
+        "kind": if fields.is_some() { "put" } else { "delete" },
+        "accountId": CAL.0,
+        "calendarHref": default_href(user),
+        "href": href,
+        "etag": detail["etag"],
+        "recurrenceId": rid,
+        "scope": scope,
+    });
+    if let Some(fields) = fields {
+        body["event"] = fields;
+    }
+    body
+}
+
+#[tokio::test]
+async fn edit_this_occurrence_creates_override() {
+    let test = "edit_this_occurrence_creates_override";
+    let cal = CalFixture::for_test(test).await;
+    let account = CalAccount::start(cal.user, None).await;
+    let uid = common::cal_flow::unique_uid(test);
+    put_object(cal.user, "series.ics", &series(&uid, 6, "", "")).await;
+    account.cached(&uid).await;
+    let href = format!("{}series.ics", default_href(cal.user));
+    let rid = "20991203T090000Z";
+    let detail = account.occurrence(&href, rid).await;
+    assert_eq!(detail["recurring"], true);
+    assert_eq!(detail["fields"]["start"], "2099-12-03T09:00:00");
+    let mut fields = detail["fields"].clone();
+    fields["summary"] = json!("Moved");
+    fields["start"] = json!("2099-12-03T11:00:00");
+    fields["end"] = json!("2099-12-03T12:00:00");
+    account
+        .edit(scoped(
+            "o-1",
+            cal.user,
+            &href,
+            &detail,
+            rid,
+            "this",
+            Some(fields),
+        ))
+        .await;
+    let stored = object(cal.user, "series.ics").await.unwrap();
+    for line in [
+        "RECURRENCE-ID:20991203T090000Z",
+        "DTSTART:20991203T110000Z",
+        "SUMMARY:Moved",
+        "DTSTART:20991201T090000Z",
+        "SUMMARY:Daily",
+        "SEQUENCE:2",
+    ] {
+        assert!(stored.contains(line), "{line} in {stored}");
+    }
+
+    let again = account.occurrence(&href, rid).await;
+    assert_eq!(again["fields"]["start"], "2099-12-03T11:00:00");
+    let mut fields = again["fields"].clone();
+    fields["summary"] = json!("Moved twice");
+    account
+        .edit(scoped(
+            "o-2",
+            cal.user,
+            &href,
+            &again,
+            rid,
+            "this",
+            Some(fields),
+        ))
+        .await;
+    let stored = object(cal.user, "series.ics").await.unwrap();
+    assert_eq!(stored.matches("RECURRENCE-ID").count(), 1, "{stored}");
+    assert!(stored.contains("SUMMARY:Moved twice"), "{stored}");
+
+    let fourth = account.occurrence(&href, "20991204T090000Z").await;
+    account
+        .edit(scoped(
+            "o-3",
+            cal.user,
+            &href,
+            &fourth,
+            "20991204T090000Z",
+            "this",
+            None,
+        ))
+        .await;
+    let stored = object(cal.user, "series.ics").await.unwrap();
+    assert!(stored.contains("EXDATE:20991204T090000Z"), "{stored}");
+    assert!(
+        stored.contains("RECURRENCE-ID:20991203T090000Z"),
+        "{stored}"
+    );
+    assert!(account.outbox_ops().await.is_empty(), "no attendees");
+    account.stop().await;
+}
+
+#[tokio::test]
+async fn edit_following_splits_series() {
+    let test = "edit_following_splits_series";
+    let cal = CalFixture::for_test(test).await;
+    let account = CalAccount::start(cal.user, None).await;
+    let uid = common::cal_flow::unique_uid(test);
+    let overrides = format!("{}{}", moved_on(&uid, 2), moved_on(&uid, 5));
+    put_object(
+        cal.user,
+        "split.ics",
+        &series(&uid, 8, "EXDATE:20991206T090000Z\r\n", &overrides),
+    )
+    .await;
+    account.cached(&uid).await;
+    let href = format!("{}split.ics", default_href(cal.user));
+    let rid = "20991204T090000Z";
+    let detail = account.occurrence(&href, rid).await;
+    let mut fields = detail["fields"].clone();
+    fields["summary"] = json!("Later");
+    account
+        .edit(scoped(
+            "f-1",
+            cal.user,
+            &href,
+            &detail,
+            rid,
+            "following",
+            Some(fields),
+        ))
+        .await;
+    let original = object(cal.user, "split.ics").await.unwrap();
+    assert!(original.contains("UNTIL=20991204T085959Z"), "{original}");
+    assert!(
+        original.contains("RECURRENCE-ID:20991202T090000Z"),
+        "{original}"
+    );
+    for gone in ["COUNT=", "20991205T", "20991206T", "Later"] {
+        assert!(!original.contains(gone), "{gone} in {original}");
+    }
+    let next = account.settled("f-1#following").await;
+    assert_eq!(next.status, OpStatusDto::Done, "{:?}", next.error);
+    let (next_href, next_uid) = account.written("f-1#following").await;
+    assert_ne!(next_uid, uid);
+    let rest = object(cal.user, next_href.rsplit('/').next().unwrap())
+        .await
+        .unwrap();
+    for line in [
+        format!("UID:{next_uid}"),
+        "DTSTART:20991204T090000Z".to_owned(),
+        "COUNT=5".to_owned(),
+        "RECURRENCE-ID:20991205T090000Z".to_owned(),
+        "EXDATE:20991206T090000Z".to_owned(),
+        "SEQUENCE:0".to_owned(),
+    ] {
+        assert!(rest.contains(&line), "{line} in {rest}");
+    }
+    assert_eq!(rest.matches("SUMMARY:Later").count(), 2, "{rest}");
+    assert!(!rest.contains("20991202T"), "{rest}");
+    account.cached(&next_uid).await;
+    assert!(account.outbox_ops().await.is_empty(), "no attendees");
+    account.stop().await;
+}
+
+#[tokio::test]
+async fn edit_all_shifts_overrides() {
+    let test = "edit_all_shifts_overrides";
+    let cal = CalFixture::for_test(test).await;
+    let account = CalAccount::start(cal.user, None).await;
+    let uid = common::cal_flow::unique_uid(test);
+    let overrides = format!(
+        "{}{}",
+        moved_on(&uid, 3),
+        moved_on(&uid, 5)
+            .replace("20991205T140000Z", "20991205T090000Z")
+            .replace("20991205T150000Z", "20991205T100000Z")
+    );
+    put_object(
+        cal.user,
+        "all.ics",
+        &series(&uid, 6, "EXDATE:20991204T090000Z\r\n", &overrides),
+    )
+    .await;
+    account.cached(&uid).await;
+    let href = format!("{}all.ics", default_href(cal.user));
+    let rid = "20991202T090000Z";
+    let detail = account.occurrence(&href, rid).await;
+    assert_eq!(detail["fixedAllDay"], true);
+    let mut fields = detail["fields"].clone();
+    fields["summary"] = json!("Standup");
+    fields["start"] = json!("2099-12-02T10:00:00");
+    fields["end"] = json!("2099-12-02T10:30:00");
+    account
+        .edit(scoped(
+            "a-1",
+            cal.user,
+            &href,
+            &detail,
+            rid,
+            "all",
+            Some(fields),
+        ))
+        .await;
+    let stored = object(cal.user, "all.ics").await.unwrap();
+    for line in [
+        "DTSTART:20991201T100000Z",
+        "DTEND:20991201T103000Z",
+        "EXDATE:20991204T100000Z",
+        "RECURRENCE-ID:20991203T100000Z",
+        "DTSTART:20991203T140000Z",
+        "RECURRENCE-ID:20991205T100000Z",
+        "DTSTART:20991205T100000Z",
+        "SEQUENCE:2",
+    ] {
+        assert!(stored.contains(line), "{line} in {stored}");
+    }
+    assert!(!stored.contains("Daily"), "{stored}");
+
+    let mut all_day = account.occurrence(&href, "20991202T100000Z").await;
+    all_day["fields"]["allDay"] = json!(true);
+    all_day["fields"]["start"] = json!("2099-12-02");
+    all_day["fields"]["end"] = json!("2099-12-03");
+    all_day["fields"]["tzid"] = json!(null);
+    let (status, error) = account
+        .call(
+            tagmail_api_core::Method::Post,
+            "/api/calendar/ops",
+            &scoped(
+                "a-2",
+                cal.user,
+                &href,
+                &all_day,
+                "20991202T100000Z",
+                "all",
+                Some(all_day["fields"].clone()),
+            ),
+        )
+        .await;
+    assert_eq!(status, 422, "{error}");
+    account.stop().await;
+}
+
+#[tokio::test]
+async fn series_split_with_attendees_sends_until_and_new_uid_requests() {
+    let test = "series_split_with_attendees_sends_until_and_new_uid_requests";
+    let cal = CalFixture::for_test(test).await;
+    let account = CalAccount::start(cal.user, None).await;
+    let guest = organizer(test);
+    let uid = common::cal_flow::unique_uid(test);
+    let me = account.email();
+    let gone = "gone@example.com".to_owned();
+    let people = format!(
+        "ORGANIZER;CN=Me:mailto:{me}\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:{guest}\r\n\
+         ATTENDEE;PARTSTAT=ACCEPTED:mailto:{gone}\r\n"
+    );
+    put_object(cal.user, "team.ics", &series(&uid, 6, &people, "")).await;
+    account.cached(&uid).await;
+    let href = format!("{}team.ics", default_href(cal.user));
+
+    let second = "20991202T090000Z";
+    let detail = account.occurrence(&href, second).await;
+    let mut fields = detail["fields"].clone();
+    fields["attendees"] = json!([{ "email": guest }]);
+    account
+        .edit(scoped(
+            "s-0",
+            cal.user,
+            &href,
+            &detail,
+            second,
+            "this",
+            Some(fields),
+        ))
+        .await;
+    let alone = common::cal_flow::exactly(&guest, &uid, "REQUEST", 1)
+        .await
+        .remove(0);
+    assert!(
+        alone.contains(&format!("RECURRENCE-ID:{second}"))
+            && !alone.contains("FREQ=DAILY")
+            && !alone.contains(&gone),
+        "{alone}"
+    );
+    let cancel = common::cal_flow::exactly(&gone, &uid, "CANCEL", 1)
+        .await
+        .remove(0);
+    assert!(
+        cancel.contains(&format!("RECURRENCE-ID:{second}")) && !cancel.contains("FREQ=DAILY"),
+        "{cancel}"
+    );
+
+    let rid = "20991203T090000Z";
+    let detail = account.occurrence(&href, rid).await;
+    let mut fields = detail["fields"].clone();
+    fields["location"] = json!("Room 9");
+    account
+        .edit(scoped(
+            "s-1",
+            cal.user,
+            &href,
+            &detail,
+            rid,
+            "following",
+            Some(fields),
+        ))
+        .await;
+    let next = account.settled("s-1#following").await;
+    assert_eq!(next.status, OpStatusDto::Done, "{:?}", next.error);
+    let (next_href, next_uid) = account.written("s-1#following").await;
+    let (status, by_id) = account
+        .call(
+            tagmail_api_core::Method::Get,
+            "/api/ops/s-1%23following",
+            &serde_json::Value::Null,
+        )
+        .await;
+    assert_eq!((status, &by_id["opId"]), (200, &json!("s-1#following")));
+    let until = common::cal_flow::exactly(&guest, &uid, "REQUEST", 2)
+        .await
+        .into_iter()
+        .find(|r| r.contains("UNTIL="))
+        .expect("an UNTIL REQUEST");
+    assert!(
+        until.contains("UNTIL=20991203T085959Z") && until.contains("SEQUENCE:2"),
+        "{until}"
+    );
+    let rest = common::cal_flow::exactly(&guest, &next_uid, "REQUEST", 1)
+        .await
+        .remove(0);
+    assert!(
+        rest.contains("COUNT=4") && rest.contains("LOCATION:Room 9") && rest.contains("SEQUENCE:0"),
+        "{rest}"
+    );
+    assert!(
+        !rest.contains("SCHEDULE-AGENT") && !rest.contains("VALARM"),
+        "{rest}"
+    );
+    assert!(
+        rest.contains(&format!(
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{guest}"
+        )),
+        "decision A: guests are asked again: {rest}"
+    );
+    assert_eq!(
+        account.outbox_ops().await,
+        [
+            "s-0#request",
+            "s-0#cancel",
+            "s-1#request",
+            "s-1#following#request"
+        ]
+    );
+
+    let new_detail = account.detail(&next_href, None).await;
+    let fifth = "20991205T090000Z";
+    account
+        .edit(scoped(
+            "s-2",
+            cal.user,
+            &next_href,
+            &new_detail,
+            fifth,
+            "this",
+            None,
+        ))
+        .await;
+    let cancel = common::cal_flow::exactly(&guest, &next_uid, "CANCEL", 1)
+        .await
+        .remove(0);
+    assert!(
+        cancel.contains(&format!("RECURRENCE-ID:{fifth}"))
+            && cancel.contains("STATUS:CANCELLED")
+            && !cancel.contains("RRULE"),
+        "{cancel}"
+    );
+    let stored = object(cal.user, next_href.rsplit('/').next().unwrap())
+        .await
+        .unwrap();
+    assert!(stored.contains(&format!("EXDATE:{fifth}")), "{stored}");
+    account.stop().await;
+}
+
+#[tokio::test]
+async fn deleting_an_invited_occurrence_declines_only_it_or_stays_local() {
+    let test = "deleting_an_invited_occurrence_declines_only_it_or_stays_local";
+    let cal = CalFixture::for_test(test).await;
+    let account = CalAccount::start(cal.user, None).await;
+    let boss = organizer(test);
+    let uid = common::cal_flow::unique_uid(test);
+    let me = account.email();
+    let people = format!("ORGANIZER:mailto:{boss}\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:{me}\r\n");
+    put_object(cal.user, "invited.ics", &series(&uid, 6, &people, "")).await;
+    account.cached(&uid).await;
+    let href = format!("{}invited.ics", default_href(cal.user));
+    let second = "20991202T090000Z";
+    let detail = account.occurrence(&href, second).await;
+    assert_eq!(detail["organizedByMe"], false);
+    let mut decline = scoped("v-1", cal.user, &href, &detail, second, "this", None);
+    decline["sendDecline"] = json!(true);
+    account.edit(decline).await;
+    let reply = common::cal_flow::exactly_replies(&boss, &uid, 1)
+        .await
+        .remove(0);
+    assert!(
+        reply.contains(&format!("RECURRENCE-ID:{second}"))
+            && reply.contains("PARTSTAT=DECLINED")
+            && !reply.contains("FREQ=DAILY"),
+        "{reply}"
+    );
+    let stored = object(cal.user, "invited.ics").await.unwrap();
+    assert!(stored.contains(&format!("EXDATE:{second}")), "{stored}");
+
+    let fourth = "20991204T090000Z";
+    let detail = account.occurrence(&href, fourth).await;
+    account
+        .edit(scoped(
+            "v-2",
+            cal.user,
+            &href,
+            &detail,
+            fourth,
+            "following",
+            None,
+        ))
+        .await;
+    let stored = object(cal.user, "invited.ics").await.unwrap();
+    assert!(stored.contains("UNTIL=20991204T085959Z"), "{stored}");
+    assert!(
+        stored.contains("SCHEDULE-AGENT=CLIENT") && stored.contains(&me),
+        "delete only stays mine: {stored}"
+    );
+    tokio::time::sleep(common::cal_flow::QUIET).await;
+    assert_eq!(common::cal_flow::replies(&boss, &uid).await.len(), 1);
+    assert_eq!(account.outbox_ops().await, ["v-1#reply"]);
+
+    let third = "20991203T090000Z";
+    let detail = account.occurrence(&href, third).await;
+    let mut rest = scoped("v-3", cal.user, &href, &detail, third, "following", None);
+    rest["sendDecline"] = json!(true);
+    account.edit(rest).await;
+    let replies = common::cal_flow::exactly_replies(&boss, &uid, 2).await;
+    assert!(
+        replies
+            .iter()
+            .any(|r| r.contains(&format!("RECURRENCE-ID;RANGE=THISANDFUTURE:{third}"))),
+        "{replies:?}"
     );
     account.stop().await;
 }

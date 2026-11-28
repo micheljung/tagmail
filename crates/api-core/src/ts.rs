@@ -155,6 +155,7 @@ pub fn bindings() -> Result<BTreeMap<String, String>, ExportError> {
     file::<CalApplyDto>(&cfg, &mut files)?;
     file::<CalEditDto>(&cfg, &mut files)?;
     file::<CalEditKindDto>(&cfg, &mut files)?;
+    file::<CalScopeDto>(&cfg, &mut files)?;
     file::<EventAttendeeDto>(&cfg, &mut files)?;
     file::<EventDetailDto>(&cfg, &mut files)?;
     file::<EventFieldsDto>(&cfg, &mut files)?;

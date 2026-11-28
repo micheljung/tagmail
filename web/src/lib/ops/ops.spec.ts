@@ -347,6 +347,7 @@ describe('OpsStore', () => {
 			uid: 'standup-1',
 			conflict: null,
 			replyOpId: null,
+			retryOnly: false,
 			reply: null
 		};
 		const rsvp = (status: OpDto['status'], patch: Partial<CalOpInfoDto> = {}): OpDto => ({

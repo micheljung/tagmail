@@ -579,11 +579,11 @@ pub struct EventDetailDto {
     /// No ORGANIZER, or it is one of my addresses: guests can be changed
     /// and are told about changes.
     pub organized_by_me: bool,
-    /// The master repeats; an edit changes every instance.
+    /// The master repeats; an edit of an occurrence names its `scope`.
     pub recurring: bool,
-    /// It repeats with exceptions (EXDATE, UNTIL, overrides), so its
-    /// times cannot be changed yet.
-    pub fixed_times: bool,
+    /// It repeats with exceptions (EXDATE, UNTIL, overrides), so only one
+    /// occurrence can switch to or from all day.
+    pub fixed_all_day: bool,
     pub fields: EventFieldsDto,
 }
 
@@ -593,6 +593,15 @@ pub enum CalEditKindDto {
     Put,
     Delete,
     Move,
+}
+
+/// Which occurrences of a repeating event an edit or delete changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum CalScopeDto {
+    This,
+    Following,
+    All,
 }
 
 /// `POST /api/calendar/ops`: creates (`put` without `href`), edits,
@@ -625,4 +634,12 @@ pub struct CalEditDto {
     #[serde(default)]
     #[ts(optional)]
     pub send_decline: Option<bool>,
+    /// The occurrence opened, as `EventInstanceDto::recurrence_id`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub recurrence_id: Option<String>,
+    /// With `recurrenceId`; `all` when absent.
+    #[serde(default)]
+    #[ts(optional)]
+    pub scope: Option<CalScopeDto>,
 }

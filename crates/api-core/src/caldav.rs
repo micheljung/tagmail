@@ -137,7 +137,7 @@ impl<S: Store> Api<S> {
             RouteId::CalendarRsvp | RouteId::CalendarImport | RouteId::CalendarApply => {
                 self.calendar_op(route, body).await
             }
-            RouteId::CalendarEvent => self.calendar_event(params[0], params[1]).await,
+            RouteId::CalendarEvent => self.calendar_event(params[0], params[1], query).await,
             RouteId::CalendarEdit => self.calendar_edit(body).await,
             _ => unreachable!("not a calendar route: {route:?}"),
         };
@@ -332,6 +332,15 @@ mod handlers {
             dto.send_decline.is_none() || dto.kind == CalEditKindDto::Delete,
             "sendDecline",
             "only for a delete",
+        )?;
+        needs(
+            dto.recurrence_id
+                .as_ref()
+                .is_none_or(|r| !r.is_empty() && r.len() <= MAX_HREF_LEN)
+                && (dto.scope.is_none() || dto.recurrence_id.is_some())
+                && (dto.recurrence_id.is_none() || dto.kind != CalEditKindDto::Move),
+            "recurrenceId",
+            "an occurrence of the event, for a put or delete with a scope",
         )?;
         match dto.kind {
             CalEditKindDto::Put => {
@@ -536,6 +545,7 @@ mod handlers {
             &self,
             account: &str,
             href: &str,
+            query: &str,
         ) -> Result<Response, StoreError> {
             let Some(account) = parse_row_id(account).map(AccountId) else {
                 return Ok(no_account());
@@ -545,11 +555,15 @@ mod handlers {
                 Some(_) => self.store.my_addresses(account).await?,
                 None => Vec::new(),
             };
+            let occurrence = query_param(query, "recurrenceId");
             let detail = event
                 .as_ref()
-                .and_then(|e| crate::event_fields::detail(e, &mine));
+                .and_then(|e| crate::event_fields::detail(e, &mine, occurrence.as_deref()));
             Ok(match (event, detail) {
                 (_, Some(detail)) => Response::json(200, &detail),
+                (Some(_), None) if occurrence.is_some() => {
+                    Response::error(404, "not_found", "no such occurrence")
+                }
                 (Some(_), None) => Response::error(422, "unparsable", "the event cannot be read"),
                 (None, None) => Response::error(404, "not_found", "no such event"),
             })

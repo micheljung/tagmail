@@ -8,6 +8,7 @@ const info = (patch: Partial<CalOpInfoDto> = {}): CalOpInfoDto => ({
 	uid: 'standup-1',
 	conflict: null,
 	replyOpId: null,
+	retryOnly: false,
 	reply: null,
 	...patch
 });

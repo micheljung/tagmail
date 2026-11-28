@@ -159,12 +159,13 @@ impl CalAccount {
 
     pub async fn call(&self, method: Method, path: &str, body: &Value) -> (u16, Value) {
         let body = serde_json::to_vec(body).unwrap();
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
         let resp = self
             .api
             .handle(Request {
                 method,
                 path,
-                query: "",
+                query,
                 body: &body,
             })
             .await;
@@ -265,6 +266,19 @@ impl CalAccount {
             assert!(tokio::time::Instant::now() < deadline, "{status} {detail}");
             tokio::time::sleep(POLL_STEP).await;
         }
+    }
+
+    /// `GET /api/calendar/events/{account}/{href}?recurrenceId=`.
+    pub async fn occurrence(&self, href: &str, recurrence_id: &str) -> Value {
+        let path = format!(
+            "/api/calendar/events/{}/{}?recurrenceId={}",
+            ACCOUNT.0,
+            encode(href),
+            encode(recurrence_id)
+        );
+        let (status, detail) = self.call(Method::Get, &path, &Value::Null).await;
+        assert_eq!(status, 200, "{detail}");
+        detail
     }
 
     pub async fn op(&self, op_id: &str) -> OpDto {

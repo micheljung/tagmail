@@ -9,6 +9,7 @@ mod expand;
 mod itip;
 mod model;
 mod parse;
+mod series;
 mod tz;
 mod window;
 
@@ -25,6 +26,10 @@ pub use model::{
     ParticipationRole, ParticipationStatus, Recurrence, WeekdayNum,
 };
 pub use parse::parse;
+pub use series::{
+    Mine, delete_following, delete_this, edit_all, edit_this, fields_at, instance, rebase, split,
+    starts_series,
+};
 pub use window::{Instance, Summary, WINDOW_DAYS, Window};
 
 impl Calendar {

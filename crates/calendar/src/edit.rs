@@ -23,7 +23,7 @@ use crate::parse::{attendee, parse};
 
 const PRODID: &str = "-//tagmail//tagmail//EN";
 const VERSION: &str = "2.0";
-const ROOT: usize = 0;
+pub(crate) const ROOT: usize = 0;
 const UTC_ZONES: [&str; 3] = ["UTC", "Etc/UTC", "Z"];
 const SECONDS_PER_MINUTE: i64 = 60;
 const DEFAULT_ALARM_TEXT: &str = "Reminder";
@@ -112,7 +112,7 @@ impl LocalTime {
         })
     }
 
-    fn entry(&self, name: ICalendarProperty) -> ICalendarEntry {
+    pub(crate) fn entry(&self, name: ICalendarProperty) -> ICalendarEntry {
         let (date, time, zone) = match self {
             LocalTime::Date(date) => (*date, None, None),
             LocalTime::DateTime { local, zone } => (local.date(), Some(local.time()), zone.clone()),
@@ -144,7 +144,28 @@ impl LocalTime {
         entry
     }
 
-    fn plus(&self, seconds: i64) -> LocalTime {
+    /// Its TZID (`UTC` for UTC); `None` for dates and floating times.
+    pub fn zone(&self) -> Option<&str> {
+        match self {
+            LocalTime::Date(_) => None,
+            LocalTime::DateTime { zone, .. } => zone.as_deref(),
+        }
+    }
+
+    /// Seconds of wall clock, a date at its midnight.
+    pub(crate) fn stamp(&self) -> i64 {
+        match self {
+            LocalTime::Date(date) => date.midnight().assume_utc().unix_timestamp(),
+            LocalTime::DateTime { local, .. } => local.assume_utc().unix_timestamp(),
+        }
+    }
+
+    /// The wall clock `stamp` in this one's form and zone.
+    pub(crate) fn at(&self, stamp: i64) -> LocalTime {
+        self.plus(stamp - self.stamp())
+    }
+
+    pub(crate) fn plus(&self, seconds: i64) -> LocalTime {
         let shift = time::Duration::seconds(seconds);
         match self {
             LocalTime::Date(date) => LocalTime::Date(
@@ -160,7 +181,7 @@ impl LocalTime {
 }
 
 /// The master (else first) VEVENT's component id.
-fn master(calendar: &Calendar) -> Option<u32> {
+pub(crate) fn master(calendar: &Calendar) -> Option<u32> {
     calendar
         .events
         .iter()
@@ -198,35 +219,6 @@ fn alarms_of<'a>(
         .map(|&id| (id, alarm_minutes(&raw.components[index(id)])))
 }
 
-/// Moves the RRULE's UNTIL by `seconds`, keeping its form.
-fn shift_until(component: &mut ICalendarComponent, seconds: i64) {
-    for entry in &mut component.entries {
-        if entry.name != ICalendarProperty::Rrule {
-            continue;
-        }
-        for value in &mut entry.values {
-            let ICalendarValue::RecurrenceRule(rule) = value else {
-                continue;
-            };
-            let Some(until) = rule.until.as_ref() else {
-                continue;
-            };
-            let Some(at) = until.to_timestamp() else {
-                continue;
-            };
-            let at = at + seconds;
-            let utc = matches!((until.tz_hour, until.tz_minute), (Some(0), Some(0)));
-            rule.until = Some(if !until.has_time() {
-                PartialDateTime::from_date_timestamp(at)
-            } else if utc {
-                PartialDateTime::from_utc_timestamp(at)
-            } else {
-                PartialDateTime::from_naive_timestamp(at)
-            });
-        }
-    }
-}
-
 /// Whether the master repeats until a set end.
 pub fn has_until(calendar: &Calendar) -> bool {
     calendar
@@ -237,7 +229,11 @@ pub fn has_until(calendar: &Calendar) -> bool {
 
 /// What the editor shows of the event: its master's fields.
 pub fn fields(calendar: &Calendar) -> Option<EventFields> {
-    let id = master(calendar)?;
+    fields_of(calendar, master(calendar)?)
+}
+
+/// The editor's fields of the VEVENT `id`.
+pub(crate) fn fields_of(calendar: &Calendar, id: u32) -> Option<EventFields> {
     let position = calendar.components.iter().position(|c| *c == id)?;
     let event = &calendar.events[position];
     let component = &calendar.raw.components[index(id)];
@@ -282,13 +278,13 @@ pub fn fields(calendar: &Calendar) -> Option<EventFields> {
 
 /// Text as the editor compares it: line breaks as `\n`, trimmed, `None`
 /// when empty.
-fn normal(text: Option<&str>) -> Option<String> {
+pub(crate) fn normal(text: Option<&str>) -> Option<String> {
     let text = text?.replace("\r\n", "\n").replace('\r', "\n");
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-fn text_entry(name: ICalendarProperty, value: &str) -> ICalendarEntry {
+pub(crate) fn text_entry(name: ICalendarProperty, value: &str) -> ICalendarEntry {
     ICalendarEntry::new(name).with_value(value.to_owned())
 }
 
@@ -298,7 +294,11 @@ fn remove(component: &mut ICalendarComponent, name: &ICalendarProperty) {
 
 /// Sets a text property, keeping the parameters it had but ALTREP, which
 /// described the old value.
-fn set_text(component: &mut ICalendarComponent, name: ICalendarProperty, value: Option<&str>) {
+pub(crate) fn set_text(
+    component: &mut ICalendarComponent,
+    name: ICalendarProperty,
+    value: Option<&str>,
+) {
     let Some(value) = value else {
         remove(component, &name);
         return;
@@ -319,7 +319,7 @@ fn mailto(address: &str) -> String {
     format!("mailto:{address}")
 }
 
-fn new_attendee(a: &EditAttendee) -> ICalendarEntry {
+pub(crate) fn new_attendee(a: &EditAttendee) -> ICalendarEntry {
     let mut entry = ICalendarEntry::new(ICalendarProperty::Attendee).with_value(mailto(&a.address));
     if let Some(name) = &a.name {
         entry.params.push(ICalendarParameter::new(
@@ -362,7 +362,7 @@ fn display_alarm(minutes: i64, summary: Option<&str>) -> ICalendarComponent {
     }
 }
 
-fn sequence_of(component: &ICalendarComponent) -> u32 {
+pub(crate) fn sequence_of(component: &ICalendarComponent) -> u32 {
     component
         .property(&ICalendarProperty::Sequence)
         .and_then(|e| e.values.first())
@@ -391,70 +391,57 @@ fn new_object(uid: &str) -> ICalendar {
     raw
 }
 
-/// Applies `edit` to the master of `stored` (a new object for `uid` when
-/// `None`), changing only what differs. Anything attendees see changing
-/// raises SEQUENCE and DTSTAMP; reminders are mine alone. `organizer` is
-/// written when attendees are added to an event without one, and
-/// `schedule_agent_client` marks attendees for client scheduling (§3.3).
-pub fn edit(
-    stored: Option<&[u8]>,
-    uid: &str,
+/// Marks the attendees of `component` for client scheduling (§3.3), or
+/// unmarks them.
+pub(crate) fn schedule_agent(component: &mut ICalendarComponent, client: Option<bool>) {
+    for entry in &mut component.entries {
+        match client {
+            _ if entry.name != ICalendarProperty::Attendee => {}
+            Some(true) => set_param(
+                entry,
+                ICalendarParameterName::ScheduleAgent,
+                ICalendarParameterValue::ScheduleAgent(ICalendarScheduleAgentValue::Client),
+            ),
+            Some(false) => entry
+                .params
+                .retain(|p| p.name != ICalendarParameterName::ScheduleAgent),
+            None => {}
+        }
+    }
+}
+
+/// Writes what `edit` changes from `before` (everything for a new
+/// object) onto the VEVENT `id`: whether attendees see a change, and the
+/// attendees it removed.
+pub(crate) fn change(
+    raw: &mut ICalendar,
+    id: u32,
+    before: Option<&EventFields>,
     edit: &EventFields,
     organizer: Option<&EditOrganizer>,
     schedule_agent_client: Option<bool>,
-    bump: bool,
-    now: OffsetDateTime,
-) -> Result<Edited, ItipError> {
-    let (mut raw, id, before, old_start) = match stored {
-        Some(ics) => {
-            let calendar = parse(ics)?;
-            let id = master(&calendar).ok_or(ParseError::NoEvents)?;
-            let before = fields(&calendar);
-            let start = calendar
-                .events
-                .iter()
-                .zip(&calendar.components)
-                .find(|(_, c)| **c == id)
-                .map(|(e, _)| e.start.instant);
-            (calendar.raw, id, before, start)
-        }
-        None => (new_object(uid), 1, None, None),
-    };
-    let moves = before.as_ref().is_some_and(|b| b.start != edit.start);
+) -> (bool, Vec<String>) {
     let summary = edit.summary.as_deref();
     let mut significant = before.is_none();
     let mut removed = Vec::new();
     {
         let component = &mut raw.components[index(id)];
         let differs = |pick: fn(&EventFields) -> Option<&str>| {
-            before
-                .as_ref()
-                .is_none_or(|b| normal(pick(b)) != normal(pick(edit)))
+            before.is_none_or(|b| normal(pick(b)) != normal(pick(edit)))
         };
-        for (name, pick) in [
-            (
-                ICalendarProperty::Summary,
-                (|f: &EventFields| f.summary.as_deref()) as fn(&EventFields) -> Option<&str>,
-            ),
-            (ICalendarProperty::Location, |f| f.location.as_deref()),
-            (ICalendarProperty::Description, |f| f.description.as_deref()),
-        ] {
+        for (name, pick) in TEXTS {
             if differs(pick) {
                 significant = true;
                 set_text(component, name, pick(edit));
             }
         }
-        if before
-            .as_ref()
-            .is_none_or(|b| b.start != edit.start || b.end != edit.end)
-        {
+        if before.is_none_or(|b| b.start != edit.start || b.end != edit.end) {
             significant = true;
             set_property(component, edit.start.entry(ICalendarProperty::Dtstart));
             remove(component, &ICalendarProperty::Duration);
             set_property(component, edit.end.entry(ICalendarProperty::Dtend));
         }
 
-        let kept: Vec<&EditAttendee> = edit.attendees.iter().collect();
         let mut present = Vec::new();
         component.entries.retain(|entry| {
             if entry.name != ICalendarProperty::Attendee {
@@ -463,7 +450,7 @@ pub fn edit(
             let Some(a) = attendee(entry).filter(|a| a.address_is_email) else {
                 return true;
             };
-            let keep = kept.iter().any(|k| a.is_address(&k.address));
+            let keep = edit.attendees.iter().any(|k| a.is_address(&k.address));
             if keep {
                 present.push(a.address.to_ascii_lowercase());
             } else {
@@ -471,10 +458,11 @@ pub fn edit(
             }
             keep
         });
-        let added: Vec<ICalendarEntry> = kept
+        let added: Vec<ICalendarEntry> = edit
+            .attendees
             .iter()
             .filter(|k| !present.contains(&k.address.to_ascii_lowercase()))
-            .map(|k| new_attendee(k))
+            .map(new_attendee)
             .collect();
         significant |= !removed.is_empty() || !added.is_empty();
         component.entries.extend(added);
@@ -492,23 +480,10 @@ pub fn edit(
             }
             component.entries.push(entry);
         }
-        for entry in &mut component.entries {
-            match schedule_agent_client {
-                _ if entry.name != ICalendarProperty::Attendee => {}
-                Some(true) => set_param(
-                    entry,
-                    ICalendarParameterName::ScheduleAgent,
-                    ICalendarParameterValue::ScheduleAgent(ICalendarScheduleAgentValue::Client),
-                ),
-                Some(false) => entry
-                    .params
-                    .retain(|p| p.name != ICalendarParameterName::ScheduleAgent),
-                None => {}
-            }
-        }
+        schedule_agent(component, schedule_agent_client);
     }
 
-    let current: Vec<(u32, Option<i64>)> = alarms_of(&raw, &raw.components[index(id)]).collect();
+    let current: Vec<(u32, Option<i64>)> = alarms_of(raw, &raw.components[index(id)]).collect();
     let mut wanted = edit.alarms.clone();
     let mut children = Vec::new();
     for &child in &raw.components[index(id)].component_ids {
@@ -523,36 +498,141 @@ pub fn edit(
         }
     }
     for minutes in wanted {
-        children.push(push(&mut raw, display_alarm(minutes, summary)));
+        children.push(push(raw, display_alarm(minutes, summary)));
     }
     raw.components[index(id)].component_ids = children;
+    (significant, removed)
+}
 
+type Pick = fn(&EventFields) -> Option<&str>;
+
+/// The text fields the editor sets.
+pub(crate) const TEXTS: [(ICalendarProperty, Pick); 3] = [
+    (ICalendarProperty::Summary, |f| f.summary.as_deref()),
+    (ICalendarProperty::Location, |f| f.location.as_deref()),
+    (ICalendarProperty::Description, |f| f.description.as_deref()),
+];
+
+/// Raises the SEQUENCE of the VEVENT `id` when `stored` and sets its
+/// DTSTAMP to `now`; its SEQUENCE.
+pub(crate) fn bump(raw: &mut ICalendar, id: u32, stored: bool, now: OffsetDateTime) -> u32 {
     let component = &mut raw.components[index(id)];
     let mut sequence = sequence_of(component);
-    if significant && bump {
-        if stored.is_some() {
-            sequence += 1;
-            set_property(
-                component,
-                ICalendarEntry::new(ICalendarProperty::Sequence).with_value(i64::from(sequence)),
-            );
-        }
-        set_property(component, dtstamp(now));
+    if stored {
+        sequence += 1;
+        set_property(
+            component,
+            ICalendarEntry::new(ICalendarProperty::Sequence).with_value(i64::from(sequence)),
+        );
     }
-    raw.add_missing_timezones();
-    if let Some(old) = old_start.filter(|_| moves) {
-        let text = raw.to_string();
-        let new = parse(text.as_bytes()).ok().and_then(|c| {
-            master(&c).and_then(|m| {
-                c.components
-                    .iter()
-                    .position(|x| *x == m)
-                    .map(|i| c.events[i].start.instant)
-            })
-        });
-        if let Some(new) = new {
-            shift_until(&mut raw.components[index(id)], (new - old).whole_seconds());
+    set_property(component, dtstamp(now));
+    sequence
+}
+
+/// Applies `edit` to the master of `stored` (a new object for `uid` when
+/// `None`), changing only what differs. Anything attendees see changing
+/// raises SEQUENCE and DTSTAMP; reminders are mine alone. `organizer` is
+/// written when attendees are added to an event without one, and
+/// `schedule_agent_client` marks attendees for client scheduling (§3.3).
+/// Overrides follow the master: a move shifts their RECURRENCE-IDs (with
+/// EXDATE, RDATE and UNTIL), and text and guests they shared change too.
+pub fn edit(
+    stored: Option<&[u8]>,
+    uid: &str,
+    edit: &EventFields,
+    organizer: Option<&EditOrganizer>,
+    schedule_agent_client: Option<bool>,
+    bump: bool,
+    now: OffsetDateTime,
+) -> Result<Edited, ItipError> {
+    let calendar = stored.map(parse).transpose()?;
+    edit_parsed(
+        calendar.as_ref(),
+        uid,
+        edit,
+        None,
+        &Writing {
+            organizer,
+            schedule_agent_client,
+            bump,
+            now,
+        },
+    )
+}
+
+/// How an edit is written: the organizer it adds, client scheduling
+/// (§3.3), and whether attendees' changes raise SEQUENCE at `now`.
+pub(crate) struct Writing<'a> {
+    pub organizer: Option<&'a EditOrganizer>,
+    pub schedule_agent_client: Option<bool>,
+    pub bump: bool,
+    pub now: OffsetDateTime,
+}
+
+/// The override an edit of the whole series was opened from: it takes the
+/// edit as it is, from what it showed.
+pub(crate) struct Opened<'a> {
+    pub id: u32,
+    pub shown: &'a EventFields,
+    pub edit: &'a EventFields,
+}
+
+/// [`edit`] of a parsed object, and of the override `opened` with it.
+pub(crate) fn edit_parsed(
+    calendar: Option<&Calendar>,
+    uid: &str,
+    edit: &EventFields,
+    opened: Option<Opened<'_>>,
+    w: &Writing<'_>,
+) -> Result<Edited, ItipError> {
+    let (mut raw, id, before) = match calendar {
+        Some(calendar) => {
+            let id = master(calendar).ok_or(ParseError::NoEvents)?;
+            (calendar.raw.clone(), id, fields_of(calendar, id))
         }
+        None => (new_object(uid), 1, None),
+    };
+    let (mut significant, mut removed) = change(
+        &mut raw,
+        id,
+        before.as_ref(),
+        edit,
+        w.organizer,
+        w.schedule_agent_client,
+    );
+    let skip = opened.as_ref().map(|o| o.id);
+    if let (Some(calendar), Some(before)) = (calendar, &before) {
+        crate::series::follow(&mut raw, calendar, before, edit, &removed, w, skip);
+    }
+    if let Some(o) = &opened {
+        let (changed, gone) = change(
+            &mut raw,
+            o.id,
+            Some(o.shown),
+            o.edit,
+            None,
+            w.schedule_agent_client,
+        );
+        if changed && w.bump {
+            bump(&mut raw, o.id, true, w.now);
+        }
+        significant |= changed;
+        for g in gone {
+            if !removed.iter().any(|r| r.eq_ignore_ascii_case(&g)) {
+                removed.push(g);
+            }
+        }
+    }
+    let sequence = if significant && w.bump {
+        bump(&mut raw, id, calendar.is_some(), w.now)
+    } else {
+        sequence_of(&raw.components[index(id)])
+    };
+    raw.add_missing_timezones();
+    if let (Some(calendar), Some(before)) = (calendar, &before)
+        && before.start != edit.start
+    {
+        crate::series::shift(&mut raw, calendar, id, &before.start, &edit.start, skip);
     }
     Ok(Edited {
         ics: raw.to_string(),
@@ -662,12 +742,10 @@ pub fn cancel(
     }))
 }
 
-/// The stored component of the instance at `recurrence_id`: its override,
-/// else the master.
 /// The stored component for the instance at `recurrence_id`, whether it is
 /// that instance's own override, and whether the instance is certain (an
 /// expansion cut short cannot tell).
-fn instance_of(
+pub(crate) fn instance_of(
     stored: &Calendar,
     recurrence_id: Option<OffsetDateTime>,
 ) -> Option<(u32, bool, bool)> {
@@ -708,7 +786,7 @@ const SERIES_TIMES: [ICalendarProperty; 8] = [
 /// An override of the master `id` for the instance at `recurrence_id`
 /// (the REPLY's RECURRENCE-ID entry): the master's properties, starting
 /// there and lasting as long as the master.
-fn reply_override(
+pub(crate) fn reply_override(
     out: &mut ICalendar,
     stored: &Calendar,
     id: u32,
@@ -782,8 +860,9 @@ pub fn attendee_partstat(
 
 /// The stored object with `address`'s PARTSTAT as its REPLY gives it, on
 /// the instance the REPLY names: its override, one made from the master
-/// when there is none, or the master for the series. `None` when it is
-/// stored already.
+/// when there is none, or the master for the series; with
+/// RANGE=THISANDFUTURE on that instance and the ones after it (see
+/// [`crate::series::ranged`]). `None` when it is stored already.
 pub fn apply_reply(
     stored_ics: &[u8],
     reply_ics: &[u8],
@@ -807,6 +886,31 @@ pub fn apply_reply(
             ))
         })
         .ok_or_else(not_attendee)?;
+    let ranged = reply.raw.components[index(reply_id)]
+        .property(&ICalendarProperty::RecurrenceId)
+        .is_some_and(|r| r.parameter(&ICalendarParameterName::Range).is_some());
+    if let (true, Some(from)) = (ranged, recurrence_id) {
+        let mut raw = stored.raw.clone();
+        let targets = crate::series::ranged(&mut raw, &stored, from);
+        let mut changed = false;
+        for target in targets {
+            for entry in &mut raw.components[index(target)].entries {
+                if entry.name == ICalendarProperty::Attendee
+                    && attendee(entry)
+                        .is_some_and(|a| a.is_address(address) && a.partstat != answer)
+                {
+                    changed = true;
+                    set_param(
+                        entry,
+                        ICalendarParameterName::Partstat,
+                        partstat_value(&answer),
+                    );
+                }
+            }
+        }
+        add_missing_timezones(&mut raw, &[&reply.raw]);
+        return Ok(changed.then(|| raw.to_string()));
+    }
     let (id, exact) = instance_of(&stored, recurrence_id)
         .map(|(id, exact, _)| (id, exact))
         .ok_or_else(|| ItipError::EventNotFound {
@@ -843,10 +947,14 @@ pub fn apply_reply(
     Ok(Some(raw.to_string()))
 }
 
-/// A repeating master with exceptions (EXDATE or overrides) whose times
-/// an edit must not move until they can be moved with it.
+/// A repeating master with exceptions (EXDATE, RDATE or overrides), which
+/// cannot switch to or from all day or another zone with it.
 pub fn has_exceptions(calendar: &Calendar) -> bool {
     calendar.events.iter().any(|e| e.recurrence_id.is_some())
+        || calendar
+            .components
+            .iter()
+            .any(|&id| calendar.raw.components[index(id)].has_property(&ICalendarProperty::Rdate))
         || calendar
             .events
             .iter()

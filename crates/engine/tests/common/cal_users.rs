@@ -24,7 +24,10 @@ pub static CAL_USERS: &[(&str, &str)] = &[
         "advertised_but_undelivered_schedule_status_queues_reply",
         "cal11",
     ),
-    ("rsvp_server_mode_queues_no_outbox", "cal12"),
+    (
+        "rsvp_server_mode_stale_schedule_status_still_replies",
+        "cal12",
+    ),
     ("organizer_takeover_is_not_auto_applied", "cal13"),
     ("put_412_server_wins_and_keeps_rejected_ics", "cal14"),
     (
@@ -78,6 +81,17 @@ pub static CAL_USERS: &[(&str, &str)] = &[
     (
         "fallback_mapping_targets_other_account_and_op_is_owned_by_source/calendar",
         "cal42",
+    ),
+    ("edit_this_occurrence_creates_override", "cal44"),
+    ("edit_following_splits_series", "cal45"),
+    ("edit_all_shifts_overrides", "cal46"),
+    (
+        "series_split_with_attendees_sends_until_and_new_uid_requests",
+        "cal47",
+    ),
+    (
+        "deleting_an_invited_occurrence_declines_only_it_or_stays_local",
+        "cal48",
     ),
     ("no_calendar_still_sends_reply", "cal43"),
 ];

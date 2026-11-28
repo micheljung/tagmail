@@ -74,7 +74,9 @@
 							{note?.retryLabel ?? 'Retry'}
 						</button>
 					{/if}
-					<button class="btn ghost" onclick={() => void ops.discard(op)}>Discard</button>
+					{#if !op.calendar?.retryOnly}
+						<button class="btn ghost" onclick={() => void ops.discard(op)}>Discard</button>
+					{/if}
 				</li>
 			{/each}
 			{#each failedSends as item (item.opId)}

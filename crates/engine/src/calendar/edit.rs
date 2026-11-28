@@ -2,9 +2,11 @@
 //! `POST /api/calendar/ops` becomes a `put`, `delete` or `move` op on the
 //! cached copy. With attendees and client scheduling (§3.3) the account
 //! that organizes the event sends the REQUEST or CANCEL through the
-//! outbox, under `<opId>#request` and `<opId>#cancel`.
+//! outbox, under `<opId>#request` and `<opId>#cancel`. An occurrence of a
+//! series is edited alone, from there on (a split, whose new series is the
+//! op `<opId>#following`), or with all of them (§4 M-G).
 
-use tagmail_api_core::calendar_dto::{CalEditDto, CalEditKindDto};
+use tagmail_api_core::calendar_dto::{CalEditDto, CalEditKindDto, CalScopeDto};
 use tagmail_api_core::compose::{ComposeError, ComposeResult};
 use tagmail_api_core::compose_dto::IdentityDto;
 use tagmail_api_core::dto::AddressDto;
@@ -15,7 +17,7 @@ use tagmail_store::calendar::{self, Scheduling};
 use tagmail_store::rusqlite::{OptionalExtension, params};
 use time::OffsetDateTime;
 
-use super::executor::{self, CalOp, CalOpKind};
+use super::executor::{self, CalOp, CalOpKind, FOLLOWING_SUFFIX};
 use super::invite::record;
 use crate::compose::{self, GeneratedMessage};
 use crate::identities::identities;
@@ -42,6 +44,10 @@ fn new_uid() -> String {
 
 fn invalid(field: &str, message: impl Into<String>) -> WriteError {
     WriteError::invalid(field, message)
+}
+
+fn unreadable(e: impl ToString) -> WriteError {
+    invalid("event", e.to_string())
 }
 
 fn compose_error(e: ComposeError) -> WriteError {
@@ -93,7 +99,50 @@ fn recipients(addresses: &[String], organizer: &str) -> Vec<AddressDto> {
         .collect()
 }
 
+/// A REQUEST or CANCEL to send: the outbox op id suffix, the attendees,
+/// the iCalendar object and its method.
+type Message = (String, Vec<String>, String, Method);
+
 impl<F: ConnectorFactory> Engine<F> {
+    /// The outbox messages of `op_id` from the organizer `sender` to each
+    /// message's attendees but the organizer.
+    async fn send(
+        &self,
+        op_id: &str,
+        sender: Option<&IdentityDto>,
+        summary: Option<&str>,
+        messages: Vec<Message>,
+        no_sender: &(dyn Fn() -> WriteError + Sync),
+    ) -> WriteResult<Vec<GeneratedMessage>> {
+        let mut generated = Vec::new();
+        for (suffix, to, ics, method) in messages {
+            let Some(identity) = sender else {
+                if to.is_empty() {
+                    continue;
+                }
+                return Err(no_sender());
+            };
+            let to = recipients(&to, &identity.address);
+            if to.is_empty() {
+                continue;
+            }
+            generated.push(
+                itip(
+                    &self.inner.stores,
+                    format!("{op_id}{suffix}"),
+                    identity,
+                    to,
+                    summary,
+                    ics,
+                    method,
+                )
+                .await
+                .map_err(compose_error)?,
+            );
+        }
+        Ok(generated)
+    }
+
     /// `POST /api/calendar/ops`.
     pub(crate) async fn submit_edit(&self, dto: CalEditDto) -> WriteResult<Submitted> {
         if let Some(existing) = self.existing_cal(&dto.op_id).await? {
@@ -200,6 +249,24 @@ impl<F: ConnectorFactory> Engine<F> {
         let client = config.scheduling() != Some(Scheduling::Server);
         let schedules = client && organized;
 
+        let occurrence = match (&dto.recurrence_id, dto.scope) {
+            (None, None | Some(CalScopeDto::All)) => None,
+            (None, Some(_)) => return Err(invalid("recurrenceId", "name the occurrence")),
+            (Some(rid), scope) => {
+                let Some(calendar) = before
+                    .as_ref()
+                    .filter(|c| tagmail_calendar::fields_at(c, rid).is_some())
+                else {
+                    return Err(invalid("recurrenceId", "no such occurrence"));
+                };
+                Some(match scope.unwrap_or(CalScopeDto::All) {
+                    CalScopeDto::Following if tagmail_calendar::starts_series(calendar, rid) => {
+                        (rid.clone(), CalScopeDto::All)
+                    }
+                    scope => (rid.clone(), scope),
+                })
+            }
+        };
         let uid = stored.as_ref().map_or_else(new_uid, |s| s.uid.clone());
         let mut op = CalOp::new(
             dto.op_id.clone(),
@@ -221,6 +288,7 @@ impl<F: ConnectorFactory> Engine<F> {
         let mut ics = None;
         let mut reply = None;
         let mut generated = Vec::new();
+        let mut following = None;
         match dto.kind {
             CalEditKindDto::Put => {
                 let wanted = dto
@@ -232,7 +300,10 @@ impl<F: ConnectorFactory> Engine<F> {
                     held_zone.as_deref() == Some(z) || tagmail_calendar::is_known_zone(z)
                 })
                 .map_err(|(field, why)| invalid(field, why))?;
-                let held = before.as_ref().and_then(tagmail_calendar::fields);
+                let held = before.as_ref().and_then(|c| match &occurrence {
+                    Some((rid, _)) => tagmail_calendar::fields_at(c, rid),
+                    None => tagmail_calendar::fields(c),
+                });
                 let held_guests: Vec<String> = held
                     .iter()
                     .flat_map(|f| &f.attendees)
@@ -255,92 +326,291 @@ impl<F: ConnectorFactory> Engine<F> {
                 {
                     return Err(no_sender());
                 }
-                let moved = held
-                    .as_ref()
-                    .is_some_and(|h| h.start != fields.start || h.end != fields.end);
-                let toggled = held
-                    .as_ref()
-                    .is_some_and(|h| h.start.is_date() != fields.start.is_date());
-                if toggled && before.as_ref().is_some_and(tagmail_calendar::has_until) {
+                let series_fields = match &occurrence {
+                    Some((_, CalScopeDto::This)) => None,
+                    Some((rid, _)) => Some(
+                        before
+                            .as_ref()
+                            .and_then(|c| tagmail_calendar::rebase(c, rid, &fields))
+                            .ok_or_else(|| invalid("recurrenceId", "no such occurrence"))?,
+                    ),
+                    None => Some(fields.clone()),
+                };
+                let held_master = before.as_ref().and_then(tagmail_calendar::fields);
+                let toggled = match (&held_master, &series_fields) {
+                    (Some(h), Some(f)) => {
+                        h.start.is_date() != f.start.is_date() || h.start.zone() != f.start.zone()
+                    }
+                    _ => false,
+                };
+                if !organized && matches!(&occurrence, Some((_, CalScopeDto::Following))) {
                     return Err(invalid(
-                        "allDay",
-                        "this repeating event has an end date; it cannot switch to or from all day yet",
+                        "scope",
+                        "only the organizer can split this series; change this occurrence or all of them",
                     ));
                 }
-                if moved
-                    && before
-                        .as_ref()
-                        .is_some_and(tagmail_calendar::has_exceptions)
+                if toggled
+                    && before.as_ref().is_some_and(|c| {
+                        tagmail_calendar::has_until(c) || tagmail_calendar::has_exceptions(c)
+                    })
                 {
                     return Err(invalid(
-                        "start",
-                        "this repeating event has exceptions; its time cannot be changed here yet",
+                        "allDay",
+                        "this repeating event has exceptions or an end date; only one occurrence can switch to or from all day or another time zone",
                     ));
                 }
                 let new_organizer = sender.map(|i| EditOrganizer {
                     address: i.address.clone(),
                     name: i.name.clone(),
                 });
-                let edited = tagmail_calendar::edit(
-                    stored.as_ref().map(|s| s.ics.as_slice()),
-                    &uid,
-                    &fields,
-                    new_organizer.as_ref().filter(|_| organizer.is_none()),
-                    organized.then_some(client && !fields.attendees.is_empty()),
-                    organized,
-                    now,
-                )
-                .map_err(|e| invalid("event", e.to_string()))?;
-                let tells = schedules
-                    && ((edited.significant && !guests.is_empty()) || !edited.removed.is_empty());
-                if tells && sender.is_none() {
-                    return Err(no_sender());
-                }
-                if let Some(identity) = sender.filter(|_| schedules && edited.significant) {
-                    let attendees: Vec<String> =
-                        fields.attendees.iter().map(|a| a.address.clone()).collect();
-                    let to = recipients(&attendees, &identity.address);
-                    if !to.is_empty() {
-                        let request = tagmail_calendar::request(edited.ics.as_bytes())
-                            .map_err(|e| invalid("event", e.to_string()))?;
-                        generated.push(
-                            itip(
-                                &stores,
-                                format!("{}{REQUEST_SUFFIX}", op.op_id),
-                                identity,
-                                to,
-                                fields.summary.as_deref(),
+                let adds_organizer = new_organizer.as_ref().filter(|_| organizer.is_none());
+                let agent = organized.then_some(client && !fields.attendees.is_empty());
+                let stored_ics = stored.as_ref().map(|s| s.ics.as_slice());
+                let master_guests: Vec<String> = before
+                    .as_ref()
+                    .and_then(tagmail_calendar::fields)
+                    .iter()
+                    .flat_map(|f| &f.attendees)
+                    .map(|a| a.address.clone())
+                    .collect();
+                let attendees: Vec<String> =
+                    fields.attendees.iter().map(|a| a.address.clone()).collect();
+                let mut messages: Vec<Message> = Vec::new();
+                let edited = match (&occurrence, stored_ics) {
+                    (Some((rid, CalScopeDto::This)), Some(ics)) => {
+                        let edited = tagmail_calendar::edit_this(
+                            ics,
+                            rid,
+                            &fields,
+                            adds_organizer,
+                            agent,
+                            organized,
+                            now,
+                        )
+                        .map_err(unreadable)?;
+                        if schedules && edited.significant {
+                            let alone =
+                                tagmail_calendar::instance(edited.ics.as_bytes(), rid, false)
+                                    .map_err(unreadable)?;
+                            let request =
+                                tagmail_calendar::request(alone.as_bytes()).map_err(unreadable)?;
+                            messages.push((
+                                REQUEST_SUFFIX.to_owned(),
+                                attendees.clone(),
                                 request,
                                 Method::Request,
-                            )
-                            .await
-                            .map_err(compose_error)?,
-                        );
+                            ));
+                            if !edited.removed.is_empty() {
+                                let cancel = tagmail_calendar::cancel(
+                                    alone.as_bytes(),
+                                    Some(&edited.removed),
+                                    edited.sequence,
+                                    now,
+                                )
+                                .map_err(unreadable)?;
+                                messages.push((
+                                    CANCEL_SUFFIX.to_owned(),
+                                    edited.removed.clone(),
+                                    cancel,
+                                    Method::Cancel,
+                                ));
+                            }
+                        }
+                        edited
                     }
-                    let gone = recipients(&edited.removed, &identity.address);
-                    if !gone.is_empty() {
+                    (Some((rid, CalScopeDto::Following)), Some(ics)) => {
+                        let next_uid = new_uid();
+                        let (original, rest) = tagmail_calendar::split(
+                            ics, rid, &next_uid, &addresses, organized, now,
+                        )
+                        .map_err(|e| invalid("recurrenceId", e.to_string()))?;
+                        let next = tagmail_calendar::edit_all(
+                            rest.as_bytes(),
+                            rid,
+                            &fields,
+                            adds_organizer,
+                            agent,
+                            false,
+                            now,
+                        )
+                        .map_err(unreadable)?;
+                        if schedules {
+                            for (suffix, to, ics) in [
+                                (REQUEST_SUFFIX.to_owned(), &master_guests, &original.ics),
+                                (
+                                    format!("{FOLLOWING_SUFFIX}{REQUEST_SUFFIX}"),
+                                    &attendees,
+                                    &next.ics,
+                                ),
+                            ] {
+                                let request = tagmail_calendar::request(ics.as_bytes())
+                                    .map_err(unreadable)?;
+                                messages.push((suffix, to.clone(), request, Method::Request));
+                            }
+                        }
+                        let mut then = CalOp::new(
+                            format!("{}{FOLLOWING_SUFFIX}", op.op_id),
+                            account,
+                            CalOpKind::Put,
+                            next_uid,
+                        );
+                        then.calendar_href = Some(dto.calendar_href.clone());
+                        following = Some((then, next.ics));
+                        original
+                    }
+                    _ => {
+                        let edited = match (&occurrence, stored_ics) {
+                            (Some((rid, _)), Some(ics)) => tagmail_calendar::edit_all(
+                                ics,
+                                rid,
+                                &fields,
+                                adds_organizer,
+                                agent,
+                                organized,
+                                now,
+                            ),
+                            _ => tagmail_calendar::edit(
+                                stored_ics,
+                                &uid,
+                                &fields,
+                                adds_organizer,
+                                agent,
+                                organized,
+                                now,
+                            ),
+                        }
+                        .map_err(unreadable)?;
+                        if schedules && edited.significant {
+                            let request = tagmail_calendar::request(edited.ics.as_bytes())
+                                .map_err(unreadable)?;
+                            messages.push((
+                                REQUEST_SUFFIX.to_owned(),
+                                attendees.clone(),
+                                request,
+                                Method::Request,
+                            ));
+                            if !edited.removed.is_empty() {
+                                let cancel = tagmail_calendar::cancel(
+                                    edited.ics.as_bytes(),
+                                    Some(&edited.removed),
+                                    edited.sequence,
+                                    now,
+                                )
+                                .map_err(unreadable)?;
+                                messages.push((
+                                    CANCEL_SUFFIX.to_owned(),
+                                    edited.removed.clone(),
+                                    cancel,
+                                    Method::Cancel,
+                                ));
+                            }
+                        }
+                        edited
+                    }
+                };
+                generated.extend(
+                    self.send(
+                        &op.op_id,
+                        sender,
+                        fields.summary.as_deref(),
+                        messages,
+                        &no_sender,
+                    )
+                    .await?,
+                );
+                ics = Some(edited.ics);
+            }
+            CalEditKindDto::Delete if matches!(&occurrence, Some((_, s)) if *s != CalScopeDto::All) =>
+            {
+                let (Some((rid, scope)), Some(s), Some(calendar)) = (&occurrence, &stored, &before)
+                else {
+                    return Err(invalid("href", "the event cannot be read"));
+                };
+                let declines = !organized && dto.send_decline == Some(true);
+                let me = main.as_ref().and_then(|m| {
+                    m.attendees
+                        .iter()
+                        .find(|a| addresses.iter().any(|x| a.is_address(x)))
+                });
+                if declines {
+                    let Some(me) = me else {
+                        return Err(invalid("sendDecline", "you are not invited to this event"));
+                    };
+                    op.attendee = Some(me.address.clone());
+                    op.partstat = Some("DECLINED".to_owned());
+                    op.identity_id = mine
+                        .iter()
+                        .find(|i| me.is_address(&i.address))
+                        .or(default)
+                        .map(|i| i.id);
+                    op.recurrence_id = Some(match scope {
+                        CalScopeDto::Following => format!("{}{rid}", executor::RANGE_PREFIX),
+                        _ => rid.clone(),
+                    });
+                    if client {
+                        let alone = tagmail_calendar::instance(
+                            &s.ics,
+                            rid,
+                            *scope == CalScopeDto::Following,
+                        )
+                        .map_err(unreadable)?;
+                        reply =
+                            Some(tagmail_calendar::parse(alone.as_bytes()).map_err(unreadable)?);
+                    }
+                }
+                let marks = me.filter(|_| !organized).map(|a| tagmail_calendar::Mine {
+                    me: &a.address,
+                    client: client || !declines,
+                });
+                op.kind = CalOpKind::Put;
+                let mut messages = Vec::new();
+                let edited = if *scope == CalScopeDto::This {
+                    let edited = tagmail_calendar::delete_this(&s.ics, rid, organized, marks, now)
+                        .map_err(unreadable)?;
+                    let guests: Vec<String> = tagmail_calendar::fields_at(calendar, rid)
+                        .iter()
+                        .flat_map(|f| &f.attendees)
+                        .map(|a| a.address.clone())
+                        .collect();
+                    if schedules {
+                        let alone =
+                            tagmail_calendar::instance(&s.ics, rid, false).map_err(unreadable)?;
                         let cancel = tagmail_calendar::cancel(
-                            edited.ics.as_bytes(),
-                            Some(&edited.removed),
+                            alone.as_bytes(),
+                            Some(&guests),
                             edited.sequence,
                             now,
                         )
-                        .map_err(|e| invalid("event", e.to_string()))?;
-                        generated.push(
-                            itip(
-                                &stores,
-                                format!("{}{CANCEL_SUFFIX}", op.op_id),
-                                identity,
-                                gone,
-                                fields.summary.as_deref(),
-                                cancel,
-                                Method::Cancel,
-                            )
-                            .await
-                            .map_err(compose_error)?,
-                        );
+                        .map_err(unreadable)?;
+                        messages.push((CANCEL_SUFFIX.to_owned(), guests, cancel, Method::Cancel));
                     }
-                }
+                    edited
+                } else {
+                    let edited =
+                        tagmail_calendar::delete_following(&s.ics, rid, organized, marks, now)
+                            .map_err(unreadable)?;
+                    if schedules {
+                        let guests: Vec<String> = tagmail_calendar::fields(calendar)
+                            .iter()
+                            .flat_map(|f| &f.attendees)
+                            .map(|a| a.address.clone())
+                            .collect();
+                        let request =
+                            tagmail_calendar::request(edited.ics.as_bytes()).map_err(unreadable)?;
+                        messages.push((
+                            REQUEST_SUFFIX.to_owned(),
+                            guests,
+                            request,
+                            Method::Request,
+                        ));
+                    }
+                    edited
+                };
+                let summary = main.as_ref().and_then(|m| m.summary.clone());
+                generated.extend(
+                    self.send(&op.op_id, sender, summary.as_deref(), messages, &no_sender)
+                        .await?,
+                );
                 ics = Some(edited.ics);
             }
             CalEditKindDto::Delete if !organized && dto.send_decline == Some(true) => {
@@ -420,7 +690,10 @@ impl<F: ConnectorFactory> Engine<F> {
         }
         let op_id = op.op_id.clone();
         let sends = reply.is_some();
-        let fresh = record(&stores, op, ics.as_deref(), reply, generated)
+        let then = following
+            .as_ref()
+            .map(|(op, ics): &(CalOp, String)| (op.clone(), ics.as_str()));
+        let fresh = record(&stores, op, ics.as_deref(), reply, generated, then)
             .await
             .map_err(compose_error)?;
         if !fresh {

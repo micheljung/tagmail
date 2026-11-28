@@ -138,7 +138,7 @@
 	});
 
 	function open(e: EventInstanceDto): void {
-		editing = { kind: 'edit', accountId: e.accountId, href: e.href };
+		editing = { kind: 'edit', accountId: e.accountId, href: e.href, recurrenceId: e.recurrenceId };
 	}
 
 	function create(start: Date, allDay: boolean): void {

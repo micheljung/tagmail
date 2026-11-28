@@ -37,6 +37,10 @@ interface MockEvent {
 	name?: string;
 	sequence?: number;
 	etag?: number;
+	/** Weekly: starts left out, the last start, and overrides by RECURRENCE-ID. */
+	exdates?: number[];
+	until?: number;
+	overrides?: Record<string, Partial<MockEvent>>;
 }
 
 /** What `calendarApi`'s configured calendars hold, as their CalDAV sync stores it. */
@@ -112,6 +116,16 @@ const INITIAL: MockEvent[] = [
 		end: utc(2026, 10, 25, 9)
 	},
 	{
+		calendarHref: '/dav/personal/',
+		uid: 'reading',
+		summary: 'Reading group',
+		start: utc(2027, 3, 1, 17),
+		end: utc(2027, 3, 1, 18),
+		weekly: true,
+		organizer: 'boss@example.com',
+		attendees: [ME.email]
+	},
+	{
 		calendarHref: '/dav/holidays/',
 		uid: 'st-andrew',
 		summary: "St Andrew's Day",
@@ -131,6 +145,29 @@ resetEvents();
 
 function stamp(t: number): string {
 	return new Date(t * 1000).toISOString().replace(/[-:]|\.\d+/g, '');
+}
+
+function unstamp(rid: string): number {
+	const m = /^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/.exec(rid);
+	return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) / 1000 : NaN;
+}
+
+/** The weekly event's starts before `to`, as the server expands them. */
+function slots(e: MockEvent, to: number): number[] {
+	if (!e.weekly) return [e.start];
+	const last = Math.min(to - 1, e.until ?? Infinity);
+	return Array.from(
+		{ length: Math.max(0, Math.floor((last - e.start) / WEEK) + 1) },
+		(_, i) => e.start + i * WEEK
+	).filter((t) => !e.exdates?.includes(t));
+}
+
+/** The occurrence `rid` of `e` as an event of its own, or `undefined`. */
+function occurrenceOf(e: MockEvent, rid: string): MockEvent | undefined {
+	const slot = unstamp(rid);
+	if (!slots(e, slot + 1).includes(slot)) return undefined;
+	const own = e.overrides?.[rid];
+	return { ...e, start: slot, end: slot + e.end - e.start, ...own };
 }
 
 function instance(e: MockEvent, start: number, recurrenceId: string | null): EventInstanceDto {
@@ -190,9 +227,14 @@ function fromWall(text: string, allDay: boolean, zone: string | null): number {
 const MINE = [ME.email, 'michel@work.example'];
 const organizedByMe = (e: MockEvent) => !e.organizer || MINE.includes(e.organizer);
 
-export function eventDetail(accountId: number, href: string): EventDetailDto | undefined {
-	const e = EVENTS.find((x) => accountId === ACCOUNT_A && hrefOf(x) === href);
-	if (!e) return undefined;
+export function eventDetail(
+	accountId: number,
+	href: string,
+	recurrenceId: string | null = null
+): EventDetailDto | undefined {
+	const series = EVENTS.find((x) => accountId === ACCOUNT_A && hrefOf(x) === href);
+	const e = series && recurrenceId && series.weekly ? occurrenceOf(series, recurrenceId) : series;
+	if (!e || !series) return undefined;
 	const fields: EventFieldsDto = {
 		summary: e.summary,
 		location: e.location ?? null,
@@ -218,7 +260,10 @@ export function eventDetail(accountId: number, href: string): EventDetailDto | u
 		organizer: e.organizer ? { name: null, email: e.organizer, altEmail: null } : null,
 		organizedByMe: organizedByMe(e),
 		recurring: e.weekly ?? false,
-		fixedTimes: false,
+		fixedAllDay:
+			(e.exdates?.length ?? 0) > 0 ||
+			e.until !== undefined ||
+			Object.keys(e.overrides ?? {}).length > 0,
 		fields
 	};
 }
@@ -240,6 +285,22 @@ export function checkEdit(
 	if (body.href && !existing) return { conflict: 'no such event' };
 	if (existing && body.etag && body.etag !== `"${existing.etag ?? 0}"`) {
 		return { conflict: 'the event changed since it was opened; open it again' };
+	}
+	const rid = existing?.weekly ? body.recurrenceId : undefined;
+	const scope = rid ? (body.scope ?? 'all') : 'all';
+	const at = rid ? occurrenceOf(existing!, rid) : undefined;
+	if (rid && !at) return { field: 'recurrenceId', message: 'no such occurrence' };
+	const slot = rid ? unstamp(rid) : 0;
+	const following = scope === 'following' && slot > existing!.start;
+	if (body.kind === 'delete' && scope !== 'all' && (scope === 'this' || following)) {
+		return {
+			uid: existing!.uid,
+			apply: () => {
+				if (scope === 'this') existing!.exdates = [...(existing!.exdates ?? []), slot];
+				else existing!.until = slot - 1;
+				existing!.etag = ++etags;
+			}
+		};
 	}
 	if (body.kind === 'delete') {
 		return {
@@ -274,13 +335,54 @@ export function checkEdit(
 	if (existing && !organizedByMe(existing) && guests.join() !== held.join()) {
 		return { field: 'attendees', message: 'the organizer decides who is invited to this event' };
 	}
+	const fixed =
+		(existing?.exdates?.length ?? 0) > 0 ||
+		existing?.until !== undefined ||
+		Object.keys(existing?.overrides ?? {}).length > 0;
+	const rezoned = !f.allDay && !at?.allDay && f.tzid !== (at?.tzid === undefined ? 'UTC' : at.tzid);
+	if (at && scope !== 'this' && fixed && (f.allDay !== !!at.allDay || rezoned)) {
+		return {
+			field: 'allDay',
+			message:
+				'this repeating event has exceptions or an end date; only one occurrence can switch to or from all day or another time zone'
+		};
+	}
+	if (rid && scope === 'this') {
+		return {
+			uid: existing!.uid,
+			apply: () => {
+				existing!.overrides = {
+					...existing!.overrides,
+					[rid]: { summary: f.summary ?? '', location: f.location ?? undefined, start, end }
+				};
+				existing!.etag = ++etags;
+			}
+		};
+	}
+	if (rid && following && !organizedByMe(existing!)) {
+		return {
+			field: 'scope',
+			message: 'only the organizer can split this series; change this occurrence or all of them'
+		};
+	}
+	const base: MockEvent | undefined = following
+		? { ...existing!, start: slot, end: slot + existing!.end - existing!.start }
+		: existing;
+	const unchanged = at && start === at.start && end === at.end;
+	const [first, last] =
+		at && base
+			? unchanged
+				? [base.start, base.end]
+				: [base.start + start - at.start, base.end + end - at.end]
+			: [start, end];
+	const pick = <T>(edited: T, shown: T, kept: T) => (at && edited === shown ? kept : edited);
 	const next: MockEvent = {
-		...(existing ?? { calendarHref: body.calendarHref, uid: `new-${++etags}` }),
-		summary: f.summary ?? '',
-		location: f.location ?? undefined,
-		description: f.description ?? undefined,
-		start,
-		end,
+		...(base ?? { calendarHref: body.calendarHref, uid: `new-${++etags}` }),
+		summary: pick(f.summary ?? '', at?.summary ?? '', base?.summary ?? ''),
+		location: pick(f.location ?? undefined, at?.location, base?.location),
+		description: pick(f.description ?? undefined, at?.description, base?.description),
+		start: first,
+		end: last,
 		allDay: f.allDay,
 		tzid: f.allDay ? undefined : f.tzid,
 		attendees: f.attendees.map((a) => a.email),
@@ -290,10 +392,52 @@ export function checkEdit(
 	const seen = (e: MockEvent) =>
 		JSON.stringify({ ...e, alarms: undefined, etag: undefined, sequence: undefined });
 	const significant = !existing || seen(existing) !== seen(next);
+	/** The exceptions of `base` from `from` on, moved with the series; the opened override as edited. */
+	const rehome = (from: number) => {
+		const was = base!.summary;
+		const moved = first - base!.start;
+		next.exdates = existing!.exdates?.filter((t) => t >= from).map((t) => t + moved);
+		next.until = existing!.until === undefined ? undefined : existing!.until + moved;
+		next.overrides = Object.fromEntries(
+			Object.entries(existing!.overrides ?? {})
+				.filter(([key]) => unstamp(key) >= from)
+				.map(([key, own]) => {
+					const at = unstamp(key);
+					const kept = own.start === at;
+					const opened = key === rid ? { summary: f.summary ?? '', start, end } : {};
+					return [
+						stamp(at + moved),
+						{
+							...own,
+							summary: own.summary === was ? next.summary : own.summary,
+							...(kept ? { start: own.start! + moved, end: own.end! + moved } : {}),
+							...opened
+						}
+					];
+				})
+		);
+	};
+	if (rid && following) {
+		const uid = `new-${++etags}`;
+		return {
+			uid: existing!.uid,
+			apply: () => {
+				rehome(slot);
+				existing!.until = slot - 1;
+				existing!.exdates = existing!.exdates?.filter((t) => t < slot);
+				existing!.overrides = Object.fromEntries(
+					Object.entries(existing!.overrides ?? {}).filter(([key]) => unstamp(key) < slot)
+				);
+				existing!.etag = ++etags;
+				EVENTS.push({ ...next, uid, name: uid, sequence: 0, etag: ++etags });
+			}
+		};
+	}
 	return {
 		uid: next.uid,
 		apply: () => {
 			next.etag = ++etags;
+			if (existing?.weekly) rehome(-Infinity);
 			next.sequence = (existing?.sequence ?? 0) + (existing && significant ? 1 : 0);
 			if (existing) Object.assign(existing, next);
 			else EVENTS.push(next);
@@ -314,16 +458,12 @@ export function eventsIn(
 			wanted.some((w) => w.accountId === ACCOUNT_A && w.calendarHref === href));
 	const out: EventInstanceDto[] = [];
 	for (const e of EVENTS.filter((e) => listed(e.calendarHref))) {
-		const starts = e.weekly
-			? Array.from(
-					{ length: Math.max(0, Math.ceil((to - e.start) / WEEK)) },
-					(_, i) => e.start + i * WEEK
-				)
-			: [e.start];
-		for (const start of starts) {
-			const end = start + e.end - e.start;
-			if (start < to && (end > from || start >= from)) {
-				out.push(instance(e, start, e.weekly ? stamp(start) : null));
+		for (const slot of slots(e, to)) {
+			const rid = e.weekly ? stamp(slot) : null;
+			const shown = rid ? occurrenceOf(e, rid)! : e;
+			const end = shown.start + shown.end - shown.start;
+			if (shown.start < to && (end > from || shown.start >= from)) {
+				out.push(instance(shown, shown.start, rid));
 			}
 		}
 	}
