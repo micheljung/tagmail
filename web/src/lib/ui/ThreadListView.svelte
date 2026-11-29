@@ -601,6 +601,19 @@
 		}
 	}
 
+	/* Phones have no select-all bar, like Gmail: the avatars and long-press select. */
+	@media (max-width: 720px) {
+		.bar:not(:has(.warn)) {
+			display: none;
+		}
+
+		.bar .all,
+		.bar .total,
+		.bar .actions {
+			display: none;
+		}
+	}
+
 	@media (pointer: coarse), (max-width: 720px) {
 		.bar {
 			height: 48px;

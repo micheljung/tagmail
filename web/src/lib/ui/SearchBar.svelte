@@ -215,4 +215,34 @@
 			grid-template-columns: 1fr 1fr;
 		}
 	}
+
+	@media (max-width: 720px) {
+		/* The header's rounded bar is the field; the hint panel drops below it. */
+		.field,
+		.open .field {
+			height: 100%;
+			padding: 0 4px;
+			border-color: transparent;
+			border-radius: 0;
+			background: none;
+			box-shadow: none;
+		}
+
+		.search {
+			align-self: stretch;
+			max-width: none;
+		}
+
+		.hints {
+			left: -52px;
+			right: -52px;
+			top: calc(100% + 8px);
+			border: 1px solid var(--line);
+			border-radius: var(--radius);
+		}
+
+		.slash {
+			display: none;
+		}
+	}
 </style>
