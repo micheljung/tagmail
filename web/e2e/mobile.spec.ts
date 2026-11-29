@@ -290,7 +290,7 @@ test.describe('swipe', () => {
 	});
 
 	test('a ticked selection does not swipe', async ({ page }) => {
-		await page.getByRole('checkbox', { name: 'Select all conversations on screen' }).tap();
+		await row(page, 1).locator('.check').tap();
 		const selected = page.locator('.total');
 		await expect(selected).toHaveText(/selected$/);
 		const before = await selected.textContent();

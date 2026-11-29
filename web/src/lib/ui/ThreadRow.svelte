@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { ThreadRowDto } from '@tagmail/api-types';
-	import { listDate, senderLine } from '../format';
+	import { displayName, labelHue, listDate, senderLine } from '../format';
 	import { swipe as swipeAction, type SwipeAllowed, type SwipeDirection } from '../list/swipe';
 	import AccountMarker from './AccountMarker.svelte';
 	import Icon from './Icon.svelte';
@@ -40,6 +40,10 @@
 
 	const unread = $derived((row?.unreadCount ?? 0) > 0);
 	const labels = $derived(row ? row.labels.filter((l) => l !== hiddenLabel) : []);
+
+	const avatarName = $derived(row?.senders[0] ? displayName(row.senders[0]) : '');
+	const avatarHue = $derived(labelHue(row?.senders[0]?.email ?? avatarName));
+	const avatarLetter = $derived(Array.from(avatarName.trim())[0]?.toUpperCase() ?? '?');
 
 	let dx = $state(0);
 	let settling = $state(false);
@@ -99,6 +103,10 @@
 		>
 			<span class="box" aria-hidden="true">
 				{#if checked}<Icon name="check" size={13} />{/if}
+			</span>
+			<!-- Phones: Gmail's round sender avatar, which turns into a tick when selected. -->
+			<span class="avatar" style:--hue={avatarHue} aria-hidden="true">
+				{#if checked}<Icon name="check" size={20} />{:else}{avatarLetter}{/if}
 			</span>
 		</button>
 		<button
@@ -261,6 +269,10 @@
 		color: var(--accent-ink);
 	}
 
+	.avatar {
+		display: none;
+	}
+
 	.checked .box {
 		border-color: var(--accent);
 		background: var(--accent);
@@ -387,52 +399,70 @@
 
 	@media (max-width: 720px) {
 		.row {
-			grid-template-columns: minmax(0, 1fr) auto;
+			grid-template-columns: 56px minmax(0, 1fr) auto;
 			grid-template-rows: auto auto auto;
 			align-content: center;
-			gap: 1px 10px;
-			padding: 0 4px 0 16px;
+			gap: 1px 8px;
+			padding: 0 12px 0 8px;
 		}
 
-		/* Visually hidden, not display:none: it stays in the accessibility tree. */
 		.check {
-			position: absolute;
-			width: 1px;
-			height: 1px;
-			overflow: hidden;
-			clip-path: inset(50%);
-			white-space: nowrap;
-		}
-
-		.checked .check {
-			display: grid;
-			left: 0;
-			top: 0;
+			grid-column: 1;
+			grid-row: 1 / span 3;
+			align-self: center;
 			width: 44px;
 			height: 44px;
-			overflow: visible;
-			clip-path: none;
+			margin-left: 2px;
+		}
+
+		.box {
+			display: none;
+		}
+
+		.avatar {
+			display: grid;
+			place-items: center;
+			width: 40px;
+			height: 40px;
+			border-radius: 50%;
+			background: oklch(0.62 0.13 var(--hue));
+			color: #fff;
+			font-size: 18px;
+			font-weight: 600;
+			line-height: 1;
+		}
+
+		.checked .avatar {
+			background: var(--accent);
+			color: var(--accent-ink);
 		}
 
 		.star {
-			grid-column: 2;
+			grid-column: 3;
 			grid-row: 2 / span 2;
+			align-self: end;
+			margin-right: -6px;
 		}
 
 		.from {
-			grid-column: 1;
+			grid-column: 2;
 			grid-row: 1;
 			font-size: 15px;
 		}
 
 		.meta {
-			grid-column: 2;
+			grid-column: 3;
 			grid-row: 1;
-			padding-right: 10px;
+		}
+
+		time {
+			min-width: 0;
+			font-family: inherit;
+			font-size: 12px;
 		}
 
 		.body {
-			grid-column: 1;
+			grid-column: 2;
 			grid-row: 2 / span 2;
 			display: grid;
 			grid-template-columns: minmax(0, 1fr);

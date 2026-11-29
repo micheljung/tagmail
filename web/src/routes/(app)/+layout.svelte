@@ -88,6 +88,7 @@
 		prefs.setNavWidth(prefs.navWidth + step);
 	}
 	const onThread = $derived(page.url.pathname.startsWith('/thread/'));
+	const onMailList = $derived(!onThread && !/^\/(settings|calendar)(\/|$)/.test(page.url.pathname));
 	let unsyncedOpen = $state(false);
 
 	/** A change still on its way after this long gets surfaced; quick ones never flash. */
@@ -359,6 +360,12 @@
 		{/if}
 		{@render children()}
 	</main>
+	{#if compact && onMailList && !drawerOpen && !selectionBar.active}
+		<button class="fab" inert={drawerOpen} onclick={() => composer.open()} title="Compose">
+			<Icon name="pencil" size={22} />
+			<span>Compose</span>
+		</button>
+	{/if}
 </div>
 
 <HelpOverlay bind:open={helpOpen} />
@@ -486,6 +493,30 @@
 		display: none;
 	}
 
+	.fab {
+		position: fixed;
+		right: calc(16px + env(safe-area-inset-right));
+		bottom: calc(16px + env(safe-area-inset-bottom));
+		z-index: 20;
+		display: inline-flex;
+		align-items: center;
+		gap: 12px;
+		height: 56px;
+		padding: 0 20px 0 18px;
+		border: 0;
+		border-radius: 16px;
+		background: var(--accent-soft);
+		color: var(--accent);
+		box-shadow: var(--shadow);
+		font-size: 15px;
+		font-weight: 650;
+		cursor: pointer;
+	}
+
+	.fab:active {
+		transform: translateY(1px);
+	}
+
 	main {
 		display: flex;
 		flex-direction: column;
@@ -556,9 +587,14 @@
 			display: none;
 		}
 
+		/* Gmail's phone header: one rounded bar holding menu, search and settings. */
 		.top {
-			gap: 6px;
-			padding: env(safe-area-inset-top) 10px 0 4px;
+			gap: 4px;
+			margin: calc(8px + env(safe-area-inset-top)) 12px 8px;
+			padding: 0 4px;
+			border-radius: 28px;
+			background: var(--surface);
+			box-shadow: 0 1px 3px rgb(20 23 28 / 0.12);
 		}
 
 		.brand {
