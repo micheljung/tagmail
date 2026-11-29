@@ -38,6 +38,33 @@ async function noSideScroll(page: Page) {
 	expect(scroll).toBeLessThanOrEqual(client);
 }
 
+/** A synthetic touch drag across `target`, as `PointerEvent`s; WebKit has no CDP touch. */
+async function touchDrag(target: Locator, dx: number) {
+	const b = await box(target);
+	const [x, y] = [b.x + b.width / 2, b.y + b.height / 2];
+	await target.evaluate(
+		(el, [x, y, dx]) => {
+			const fire = (type: string, at: number) =>
+				el.dispatchEvent(
+					new PointerEvent(type, {
+						bubbles: true,
+						cancelable: true,
+						pointerId: 7,
+						pointerType: 'touch',
+						isPrimary: true,
+						clientX: at,
+						clientY: y
+					})
+				);
+			fire('pointerdown', x);
+			for (let i = 1; i <= 8; i++) fire('pointermove', x + (dx * i) / 8);
+			fire('pointerup', x + dx);
+			el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+		},
+		[x, y, dx] as const
+	);
+}
+
 test('the switcher goes from mail to the calendar and back', async ({ page }) => {
 	await signIn(page);
 	await page.request.post('/__mock/caldav', { data: { scenario: 'configured' } });
@@ -254,6 +281,71 @@ test.describe('on a phone', () => {
 		await expect(narrow).toBeVisible();
 		await expect(narrow.locator('.label')).toHaveCSS('white-space', 'nowrap');
 		expect((await box(narrow)).height).toBeLessThan(30);
+	});
+
+	test('the toolbar stays short and new events float', async ({ page }) => {
+		await open(page, 'view=week&date=2026-11-25');
+		expect((await box(page.locator('.toolbar'))).height).toBeLessThan(120);
+		const add = await box(page.getByRole('button', { name: 'New event' }));
+		expect([Math.round(add.width), Math.round(add.height)]).toEqual([56, 56]);
+		expect(add.x + add.width).toBeLessThanOrEqual(PHONE.width - 12);
+		expect(add.y + add.height).toBeGreaterThan(PHONE.height - 100);
+		const hour = await box(page.locator('.hours span').nth(20));
+		expect(hour.height).toBeLessThan(20);
+	});
+
+	test('a swipe turns the page and a short drag snaps back', async ({ page }) => {
+		await open(page, 'view=week&date=2026-11-25');
+		const pages = page.locator('.pages');
+		await touchDrag(page.locator('.scroll'), -200);
+		await expect(page).toHaveURL(/date=2026-12-02/);
+		await expect(page.getByRole('heading', { level: 1 })).toContainText('December');
+		await expect(page.locator('dialog[open]')).toHaveCount(0);
+
+		await touchDrag(page.locator('.scroll'), 40);
+		await expect(pages).not.toHaveAttribute('style', /translateX/);
+		await expect(page).toHaveURL(/date=2026-12-02/);
+
+		await touchDrag(page.locator('.scroll'), 200);
+		await expect(page).toHaveURL(/date=2026-11-25/);
+		await touchDrag(page.locator('.scroll'), 200);
+		await expect(page).toHaveURL(/date=2026-11-18/);
+
+		await page.getByRole('link', { name: 'Month' }).click();
+		await expect(page.getByRole('cell')).toHaveCount(42);
+		await touchDrag(page.locator('.month'), -200);
+		await expect(page).toHaveURL(/view=month&date=2026-12-01/);
+		await page.getByRole('link', { name: 'Day', exact: true }).click();
+		await expect(page).toHaveURL(/view=day&date=2026-12-01/);
+		await touchDrag(pages, -200);
+		await expect(page).toHaveURL(/view=day&date=2026-12-02/);
+	});
+
+	test('a real touch swipe turns the week and keeps the scroll', async ({ page, browserName }) => {
+		test.skip(browserName !== 'chromium', 'real touch needs CDP');
+		await open(page, 'view=week&date=2026-11-25');
+		const scroll = page.locator('.scroll');
+		await expect(column(page, '2026-11-25')).toBeVisible();
+		const cdp = await page.context().newCDPSession(page);
+		const drag = async (dx: number, dy: number) => {
+			const from = { x: 300, y: 600 };
+			await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [from] });
+			for (let i = 1; i <= 10; i++) {
+				const at = { x: from.x + (dx * i) / 10, y: from.y + (dy * i) / 10 };
+				await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [at] });
+				await page.waitForTimeout(16);
+			}
+			await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+		};
+		const top = await scroll.evaluate((el) => el.scrollTop);
+		await drag(0, -200);
+		await expect.poll(() => scroll.evaluate((el) => el.scrollTop)).toBeGreaterThan(top);
+		await expect(page).toHaveURL(/date=2026-11-25/);
+		await page.waitForTimeout(500); // the fling settles
+		const scrolled = await scroll.evaluate((el) => el.scrollTop);
+		await drag(-220, 4);
+		await expect(page).toHaveURL(/date=2026-12-02/);
+		expect(Math.abs((await scroll.evaluate((el) => el.scrollTop)) - scrolled)).toBeLessThan(10);
 	});
 
 	test('dark theme keeps the calendar colours on dark surfaces', async ({ page }) => {

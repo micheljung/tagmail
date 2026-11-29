@@ -147,7 +147,7 @@ export interface SwipeParams {
  * swallowed on `window`: the hold swaps the header for the shorter selection
  * bar, so the rows shift and the release's click can land on another row.
  */
-function swallowNextClick(node: EventTarget): void {
+export function swallowNextClick(node: EventTarget): void {
 	const swallow = (e: Event) => {
 		e.preventDefault();
 		e.stopPropagation();
@@ -162,7 +162,7 @@ function swallowNextClick(node: EventTarget): void {
 	window.addEventListener('pointerdown', stop, { capture: true, once: true });
 }
 
-function capture(node: HTMLElement, pointerId: number): void {
+export function capture(node: HTMLElement, pointerId: number): void {
 	try {
 		node.setPointerCapture(pointerId);
 	} catch {
@@ -170,7 +170,7 @@ function capture(node: HTMLElement, pointerId: number): void {
 	}
 }
 
-function point(e: PointerEvent): SwipePoint {
+export function point(e: PointerEvent): SwipePoint {
 	return {
 		pointerId: e.pointerId,
 		pointerType: e.pointerType,
