@@ -1,8 +1,10 @@
 <script lang="ts">
+	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import type { CalendarDto, EventInstanceDto } from '@tagmail/api-types';
 	import EventEditor from '#lib/calendar/EventEditor.svelte';
 	import { slotStart, type EditorTarget } from '#lib/calendar/editor.ts';
+	import { pageSwipe } from '#lib/calendar/pageSwipe.ts';
 	import {
 		VIEWS,
 		addDays,
@@ -21,6 +23,7 @@
 		type CalendarView
 	} from '#lib/calendar/views.ts';
 	import { APP_NAME } from '#lib/document-title.ts';
+	import type { SwipeDirection } from '#lib/list/swipe.ts';
 	import { calendars, hub, ops } from '#lib/stores/index.ts';
 	import { api } from '#lib/transport/index.ts';
 	import { errorText } from '#lib/ui/errors.ts';
@@ -67,6 +70,13 @@
 	let scroller = $state<HTMLDivElement>();
 	let editing = $state<EditorTarget | null>(null);
 	let revision = $state(0);
+	let pages = $state<HTMLDivElement>();
+	/** The page's offset while a finger drags it sideways. */
+	let dragX = $state(0);
+	let settling = $state(false);
+	/** Where an unfinished swipe turn goes. */
+	let turning: Date | null = null;
+	let entering: Animation | undefined;
 
 	const view = $derived(parseView(page.url.searchParams.get('view')));
 	const date = $derived(parseDate(page.url.searchParams.get('date'), now));
@@ -159,6 +169,35 @@
 		return `/calendar?view=${v}&date=${dayKey(d)}`;
 	}
 
+	/**
+	 * A swipe left turns to the next page, right to the previous one. Swipes
+	 * replace the history entry, so Back leaves the calendar instead of
+	 * replaying every page swiped through.
+	 */
+	async function turn(direction: SwipeDirection): Promise<void> {
+		const dir = direction === 'left' ? 1 : -1;
+		// A swipe before the last turn landed steps on from where that one goes.
+		turning = step(view, turning ?? date, dir);
+		const target = turning;
+		try {
+			await goto(link(view, target), { replace: true, reset: false });
+		} finally {
+			if (turning === target) turning = null;
+			settling = false;
+			dragX = 0;
+		}
+		if (view === 'agenda') pages?.querySelector('.agenda')?.scrollTo({ top: 0 });
+		if (!pages || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+		entering?.cancel();
+		entering = pages.animate(
+			[
+				{ transform: `translateX(${dir * pages.clientWidth * 0.3}px)`, opacity: 0 },
+				{ transform: 'none', opacity: 1 }
+			],
+			{ duration: 220, easing: 'cubic-bezier(0.2, 0, 0, 1)' }
+		);
+	}
+
 	function calendarOfEvent(e: EventInstanceDto): CalendarDto | undefined {
 		return calendarOf.get(`${e.accountId}:${e.calendarHref}`);
 	}
@@ -227,7 +266,7 @@
 			onclick={() => create(nextHour(), false)}
 			disabled={!calendars.calendars.some((c) => c.writable)}
 		>
-			<Icon name="plus" size={18} />New event
+			<Icon name="plus" size={18} /><span class="new-label">New event</span>
 		</button>
 		<nav class="views" aria-label="Calendar view">
 			{#each VIEWS as v (v)}
@@ -238,62 +277,115 @@
 
 	{#if error}<p class="error" role="alert">{error}</p>{/if}
 
-	{#if loaded && calendars.calendars.length === 0}
-		<div class="empty">
-			<Icon name="calendar" size={32} />
-			<p>No calendars yet. Set up CalDAV for an account to see its events here.</p>
-			<a href="/settings/accounts">Accounts</a>
-		</div>
-	{:else if view === 'agenda'}
-		<ol class="agenda" aria-label="Agenda">
-			{#each agendaDays as d (dayKey(d))}
-				<li class:today={dayKey(d) === todayKey}>
-					<h2><a href={link('day', d)}>{longDay.format(d)}</a></h2>
-					<ul>
-						{#each eventsOf(d) as e (instanceKey(e))}
-							{@const c = calendarOfEvent(e)}
-							<li>
+	<div
+		class="pages"
+		class:settling
+		bind:this={pages}
+		style:transform={dragX ? `translateX(${dragX}px)` : undefined}
+		use:pageSwipe={{
+			onmove: (dx, settle) => {
+				// A new drag takes the page from the slide-in.
+				if (dx !== 0) entering?.cancel();
+				settling = settle;
+				dragX = dx;
+			},
+			oncommit: (direction) => void turn(direction)
+		}}
+	>
+		{#if loaded && calendars.calendars.length === 0}
+			<div class="empty">
+				<Icon name="calendar" size={32} />
+				<p>No calendars yet. Set up CalDAV for an account to see its events here.</p>
+				<a href="/settings/accounts">Accounts</a>
+			</div>
+		{:else if view === 'agenda'}
+			<ol class="agenda" aria-label="Agenda">
+				{#each agendaDays as d (dayKey(d))}
+					<li class:today={dayKey(d) === todayKey}>
+						<h2><a href={link('day', d)}>{longDay.format(d)}</a></h2>
+						<ul>
+							{#each eventsOf(d) as e (instanceKey(e))}
+								{@const c = calendarOfEvent(e)}
+								<li>
+									<button
+										type="button"
+										class="item"
+										class:cancelled={e.status === 'cancelled'}
+										style:--c={colorOf(e)}
+										data-event={e.uid}
+										onclick={() => open(e)}
+									>
+										<span class="when">{when(e)}</span>
+										<span class="what">
+											<strong>{e.summary ?? 'Untitled'}</strong>
+											{#if e.location}<span>{e.location}</span>{/if}
+										</span>
+										<span class="cal">{c?.displayName ?? c?.href ?? ''}</span>
+									</button>
+								</li>
+							{/each}
+						</ul>
+					</li>
+				{:else}
+					<li class="nothing">Nothing in these {days.length} days</li>
+				{/each}
+			</ol>
+		{:else if view === 'month'}
+			<div class="month" role="table" aria-label={title}>
+				<div class="weekdays" role="row">
+					{#each days.slice(0, 7) as d (dayKey(d))}
+						<span role="columnheader">{weekday.format(d)}</span>
+					{/each}
+				</div>
+				{#each [0, 1, 2, 3, 4, 5] as row (row)}
+					<div class="week" role="row">
+						{#each days.slice(row * 7, row * 7 + 7) as d (dayKey(d))}
+							{@const list = eventsOf(d)}
+							<div
+								class="cell"
+								role="cell"
+								class:other={d.getMonth() !== date.getMonth()}
+								class:today={dayKey(d) === todayKey}
+								data-day={dayKey(d)}
+							>
 								<button
 									type="button"
-									class="item"
-									class:cancelled={e.status === 'cancelled'}
-									style:--c={colorOf(e)}
-									data-event={e.uid}
-									onclick={() => open(e)}
-								>
-									<span class="when">{when(e)}</span>
-									<span class="what">
-										<strong>{e.summary ?? 'Untitled'}</strong>
-										{#if e.location}<span>{e.location}</span>{/if}
-									</span>
-									<span class="cal">{c?.displayName ?? c?.href ?? ''}</span>
-								</button>
-							</li>
+									class="blank"
+									tabindex="-1"
+									aria-hidden="true"
+									onclick={() => create(d, true)}
+								></button>
+								<a class="num" href={link('day', d)} aria-label={longDay.format(d)}>
+									{d.getDate()}
+								</a>
+								<div class="chips">
+									{#each list.slice(0, MONTH_CHIPS) as e (instanceKey(e))}
+										{@render chip(e)}
+									{/each}
+								</div>
+								{#if list.length > MONTH_CHIPS}
+									<a class="more" href={link('day', d)}>+{list.length - MONTH_CHIPS} more</a>
+								{/if}
+							</div>
 						{/each}
-					</ul>
-				</li>
-			{:else}
-				<li class="nothing">Nothing in these {days.length} days</li>
-			{/each}
-		</ol>
-	{:else if view === 'month'}
-		<div class="month" role="table" aria-label={title}>
-			<div class="weekdays" role="row">
-				{#each days.slice(0, 7) as d (dayKey(d))}
-					<span role="columnheader">{weekday.format(d)}</span>
+					</div>
 				{/each}
 			</div>
-			{#each [0, 1, 2, 3, 4, 5] as row (row)}
-				<div class="week" role="row">
-					{#each days.slice(row * 7, row * 7 + 7) as d (dayKey(d))}
-						{@const list = eventsOf(d)}
-						<div
-							class="cell"
-							role="cell"
-							class:other={d.getMonth() !== date.getMonth()}
-							class:today={dayKey(d) === todayKey}
-							data-day={dayKey(d)}
-						>
+		{:else}
+			<div class="grid" style:--days={days.length} style:--hour="{HOUR_PX}px">
+				<div class="heads">
+					<span class="gutter"></span>
+					{#each days as d (dayKey(d))}
+						<a class="head" class:today={dayKey(d) === todayKey} href={link('day', d)}>
+							<span>{weekday.format(d)}</span>
+							<strong>{d.getDate()}</strong>
+						</a>
+					{/each}
+				</div>
+				<div class="all-days" role="group" aria-label="All day">
+					<span class="gutter">All day</span>
+					{#each days as d (dayKey(d))}
+						<div class="slot" data-day={dayKey(d)}>
 							<button
 								type="button"
 								class="blank"
@@ -301,82 +393,47 @@
 								aria-hidden="true"
 								onclick={() => create(d, true)}
 							></button>
-							<a class="num" href={link('day', d)} aria-label={longDay.format(d)}>{d.getDate()}</a>
-							<div class="chips">
-								{#each list.slice(0, MONTH_CHIPS) as e (instanceKey(e))}
-									{@render chip(e)}
-								{/each}
-							</div>
-							{#if list.length > MONTH_CHIPS}
-								<a class="more" href={link('day', d)}>+{list.length - MONTH_CHIPS} more</a>
+							{#each eventsOf(d).filter((e) => e.allDay) as e (instanceKey(e))}
+								{@render chip(e)}
+							{/each}
+						</div>
+					{/each}
+				</div>
+				<div class="scroll" bind:this={scroller}>
+					<div class="hours" aria-hidden="true">
+						{#each Array.from({ length: 24 }, (_, h) => h) as h (h)}
+							<span style:--h={h}>{h === 0 ? '' : hourLabel.format(new Date(2000, 0, 1, h))}</span>
+						{/each}
+					</div>
+					{#each days as d (dayKey(d))}
+						<div class="column" data-day={dayKey(d)}>
+							<button
+								type="button"
+								class="blank"
+								tabindex="-1"
+								aria-hidden="true"
+								onclick={(e) => createAt(e, d)}
+							></button>
+							{#each placeDay(eventsOf(d), d) as p (instanceKey(p.event))}
+								<div
+									class="placed"
+									style:--top={p.top / 60}
+									style:--len={p.height / 60}
+									style:--lane={p.lane}
+									style:--lanes={p.lanes}
+								>
+									{@render chip(p.event)}
+								</div>
+							{/each}
+							{#if dayKey(d) === todayKey}
+								<span class="now" style:--top={nowMinutes / 60} aria-hidden="true"></span>
 							{/if}
 						</div>
 					{/each}
 				</div>
-			{/each}
-		</div>
-	{:else}
-		<div class="grid" style:--days={days.length} style:--hour="{HOUR_PX}px">
-			<div class="heads">
-				<span class="gutter"></span>
-				{#each days as d (dayKey(d))}
-					<a class="head" class:today={dayKey(d) === todayKey} href={link('day', d)}>
-						<span>{weekday.format(d)}</span>
-						<strong>{d.getDate()}</strong>
-					</a>
-				{/each}
 			</div>
-			<div class="all-days" role="group" aria-label="All day">
-				<span class="gutter">All day</span>
-				{#each days as d (dayKey(d))}
-					<div class="slot" data-day={dayKey(d)}>
-						<button
-							type="button"
-							class="blank"
-							tabindex="-1"
-							aria-hidden="true"
-							onclick={() => create(d, true)}
-						></button>
-						{#each eventsOf(d).filter((e) => e.allDay) as e (instanceKey(e))}
-							{@render chip(e)}
-						{/each}
-					</div>
-				{/each}
-			</div>
-			<div class="scroll" bind:this={scroller}>
-				<div class="hours" aria-hidden="true">
-					{#each Array.from({ length: 24 }, (_, h) => h) as h (h)}
-						<span style:--h={h}>{h === 0 ? '' : hourLabel.format(new Date(2000, 0, 1, h))}</span>
-					{/each}
-				</div>
-				{#each days as d (dayKey(d))}
-					<div class="column" data-day={dayKey(d)}>
-						<button
-							type="button"
-							class="blank"
-							tabindex="-1"
-							aria-hidden="true"
-							onclick={(e) => createAt(e, d)}
-						></button>
-						{#each placeDay(eventsOf(d), d) as p (instanceKey(p.event))}
-							<div
-								class="placed"
-								style:--top={p.top / 60}
-								style:--len={p.height / 60}
-								style:--lane={p.lane}
-								style:--lanes={p.lanes}
-							>
-								{@render chip(p.event)}
-							</div>
-						{/each}
-						{#if dayKey(d) === todayKey}
-							<span class="now" style:--top={nowMinutes / 60} aria-hidden="true"></span>
-						{/if}
-					</div>
-				{/each}
-			</div>
-		</div>
-	{/if}
+		{/if}
+	</div>
 </div>
 
 {#if editing}
@@ -392,9 +449,29 @@
 
 <style>
 	.calendar {
+		position: relative;
 		display: flex;
 		flex-direction: column;
 		min-height: 0;
+		overflow: clip;
+	}
+
+	.pages {
+		display: flex;
+		flex: 1;
+		flex-direction: column;
+		min-height: 0;
+	}
+
+	/* Sideways pans are page swipes; each scroll container needs its own rule. */
+	.pages,
+	.agenda,
+	.scroll {
+		touch-action: pan-y pinch-zoom;
+	}
+
+	.pages.settling {
+		transition: transform 200ms var(--ease);
 	}
 
 	.toolbar {
@@ -826,6 +903,7 @@
 
 	.hours span {
 		position: absolute;
+		white-space: nowrap;
 		top: calc(var(--h) * var(--hour) - 0.7em);
 		right: 8px;
 		color: var(--muted);
@@ -876,21 +954,27 @@
 
 	@media (max-width: 720px) {
 		.toolbar {
-			padding: 10px 12px;
+			gap: 6px;
+			padding: 6px 8px 8px 12px;
 		}
 
 		.nav {
 			flex: 1 1 100%;
+			gap: 0;
 		}
 
 		h1 {
-			font-size: 16px;
-			line-height: 1.25;
+			flex: 1;
+			order: -1;
+			margin: 0 4px 0 0;
+			font-size: 17px;
+			line-height: 1.2;
 			white-space: normal;
 		}
 
 		.views {
 			flex: 1 1 100%;
+			padding: 2px;
 		}
 
 		.views a {
@@ -907,12 +991,55 @@
 			line-height: 42px;
 		}
 
+		.go-today {
+			margin-right: 2px;
+			padding: 0 14px;
+		}
+
 		.step {
-			width: 44px;
+			width: 40px;
+		}
+
+		/* A floating button keeps the toolbar to two rows. */
+		.new {
+			position: absolute;
+			right: 16px;
+			bottom: 16px;
+			z-index: 30;
+			justify-content: center;
+			width: 56px;
+			height: 56px;
+			padding: 0;
+			border-radius: 16px;
+			box-shadow: var(--shadow-lg);
+		}
+
+		.new :global(svg) {
+			width: 24px;
+			height: 24px;
+		}
+
+		.new-label {
+			position: absolute;
+			width: 1px;
+			height: 1px;
+			overflow: hidden;
+			clip-path: inset(50%);
+			white-space: nowrap;
 		}
 
 		.agenda {
-			padding: 4px 12px 16px;
+			padding: 4px 12px 88px;
+		}
+
+		/* The floating button must not cover the last cell or the late hours. */
+		.month {
+			padding-bottom: 80px;
+		}
+
+		.hours,
+		.column {
+			margin-bottom: 80px;
 		}
 
 		.agenda > li,
@@ -956,7 +1083,41 @@
 		}
 
 		.grid {
-			--gutter: 40px;
+			--gutter: 44px;
+		}
+
+		.heads,
+		.all-days,
+		.scroll {
+			padding-right: 0;
+		}
+
+		.head {
+			padding: 4px 0 2px;
+			font-size: 10.5px;
+		}
+
+		.head strong {
+			width: 30px;
+			height: 30px;
+			font-size: 16px;
+		}
+
+		.gutter,
+		.hours span {
+			font-size: 10.5px;
+		}
+
+		.gutter {
+			padding-right: 6px;
+		}
+
+		.hours span {
+			right: 6px;
+		}
+
+		.slot {
+			min-height: 24px;
 		}
 
 		.placed .chip {
