@@ -74,7 +74,7 @@ struct Cli {
     /// Render the sanitized `<style>` sheets and `class` attributes of HTML
     /// mail, so responsive mail can reflow (on by default; `--render-author-css=false`
     /// turns it off, taking effect on the next message load)
-    #[arg(long, env = "TAGMAIL_RENDER_AUTHOR_CSS", default_value_t = true, action = clap::ArgAction::Set)]
+    #[arg(long, env = "TAGMAIL_RENDER_AUTHOR_CSS", default_value_t = true, action = clap::ArgAction::Set, value_parser = parse_bool_or_empty)]
     render_author_css: bool,
     /// Async worker threads; the work is IO-bound, so few keep memory low
     #[arg(long, default_value_t = DEFAULT_WORKER_THREADS, value_parser = clap::value_parser!(u64).range(1..=256))]
@@ -93,6 +93,16 @@ struct Cli {
     google_client_secret_file: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = LogFormat::Text)]
     log_format: LogFormat,
+}
+
+/// An unset-but-declared variable (`TAGMAIL_RENDER_AUTHOR_CSS=` from a compose
+/// file or unit) keeps the default instead of failing startup.
+fn parse_bool_or_empty(value: &str) -> Result<bool, String> {
+    match value {
+        "" | "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(format!("invalid value '{other}': expected true or false")),
+    }
 }
 
 const DEFAULT_WORKER_THREADS: u64 = 2;
