@@ -1,4 +1,10 @@
-import type { AccountDto, AccountPatchDto, NewAccountDto, TlsMode } from '@tagmail/api-types';
+import type {
+	AccountDto,
+	AccountPatchDto,
+	NewAccountDto,
+	OauthStartDto,
+	TlsMode
+} from '@tagmail/api-types';
 
 /** Implicit TLS and STARTTLS ports, swapped in when the mode changes and the port was a default. */
 export const PORTS = {
@@ -80,8 +86,29 @@ export function newAccountOf(f: AccountForm): NewAccountDto {
 	return dto;
 }
 
+/** How a new account signs in: Google OAuth (when the server offers it) or a password. */
+export type AddMode = 'google' | 'password';
+
+/** Google is the default when offered; without it there is only the password form. */
+export function addModeOf(googleAvailable: boolean, choice: AddMode | null): AddMode {
+	return googleAvailable && choice !== 'password' ? 'google' : 'password';
+}
+
+export function isOauth(a: AccountDto): boolean {
+	return a.authMethod === 'oauth_google';
+}
+
+/** The start request for a new Google account; blank optional fields are left out. */
+export function oauthStartOf(f: AccountForm): OauthStartDto {
+	const dto: OauthStartDto = { email: f.email.trim() };
+	if (f.name.trim()) dto.name = f.name.trim();
+	if (f.displayName.trim()) dto.displayName = f.displayName.trim();
+	return dto;
+}
+
 /** Server or username edits need the password again, so a stolen session can't redirect the stored one. */
 export function needsPassword(f: AccountForm, a: AccountDto): boolean {
+	if (isOauth(a)) return false;
 	return (
 		f.imapHost.trim() !== a.imapHost ||
 		f.imapPort !== a.imapPort ||
@@ -107,6 +134,6 @@ export function patchOf(f: AccountForm, a: AccountDto): AccountPatchDto {
 	if (next.smtpTls !== a.smtpTls) patch.smtpTls = next.smtpTls;
 	if (next.username !== a.username) patch.username = next.username;
 	if (next.maxConnections !== a.maxConnections) patch.maxConnections = next.maxConnections;
-	if (f.password) patch.password = f.password;
+	if (f.password && !isOauth(a)) patch.password = f.password;
 	return patch;
 }

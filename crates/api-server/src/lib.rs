@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod credentials;
 pub mod http;
+pub mod oauth;
 pub mod outbound;
 mod pairing;
 pub mod proxy;
@@ -25,7 +26,9 @@ use std::sync::Arc;
 use anyhow::Context;
 use tagmail_api_core::compose::Compose;
 use tagmail_api_core::{AccountRegistry, Api, ChangeFeed, EventSource, WriteService};
-use tagmail_engine::{Engine, EngineConfig, ImapConnectorFactory, LettreSender, Stores};
+use tagmail_engine::{
+    AccessTokens, Engine, EngineConfig, ImapConnectorFactory, LettreSender, Stores,
+};
 use tagmail_store::{BlobStore, CacheDb, ConfigDb};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
@@ -35,6 +38,7 @@ use tagmail_store::MasterKey;
 
 use crate::auth::{Auth, AuthConfig};
 use crate::credentials::{KeyWarning, load_master_key};
+use crate::oauth::{GoogleOAuth, GoogleTokens};
 use crate::proxy::ImageFetcher;
 use crate::push::{Push, PushConfig};
 use crate::web::WebDir;
@@ -132,6 +136,7 @@ impl Server {
         // Before the engine starts: what it publishes until the dispatcher
         // runs waits in these receivers instead of being dropped.
         let (arrivals, reminders) = (feed.subscribe_arrivals(), feed.subscribe_reminders());
+        let google = google_tokens(&config.auth)?;
         let (registry, engine) = match sync {
             Sync::Registry(registry) => (registry, None),
             Sync::Engine(engine_config) => {
@@ -156,7 +161,11 @@ impl Server {
                 let smtp = Arc::new(LettreSender {
                     insecure_plaintext: config.insecure_plain_imap,
                 });
-                let engine = Arc::new(Engine::with_smtp(stores, factory, *engine_config, smtp));
+                let mut engine = Engine::with_smtp(stores, factory, *engine_config, smtp);
+                if let Some(tokens) = &google {
+                    engine = engine.with_tokens(tokens.clone() as Arc<dyn AccessTokens>);
+                }
+                let engine = Arc::new(engine);
                 let started = engine.start_all().await?;
                 #[cfg(feature = "calendar")]
                 engine.start_calendar()?;
@@ -190,7 +199,7 @@ impl Server {
             push_tests,
             shutdown.clone(),
         );
-        let mut api = Api::new(store.clone(), registry)
+        let mut api = Api::new(store.clone(), registry.clone())
             .with_image_proxy(Arc::new(ImageFetcher::new(tls)))
             .with_author_css(config.render_author_css);
         if let Some(engine) = &engine {
@@ -219,6 +228,8 @@ impl Server {
             )),
             replica: Arc::new(replica::Replica::new(config.data_dir.join(CACHE_DB))),
             push: push.clone(),
+            registry,
+            google,
         };
         let mut stopped = shutdown;
         let task = tokio::spawn(async move {
@@ -292,6 +303,26 @@ impl Server {
         }
         Ok(())
     }
+}
+
+/// Google sign-in needs the client and `--public-origin` for the redirect
+/// URI; a client without the origin is disabled with a warning.
+fn google_tokens(auth: &AuthConfig) -> anyhow::Result<Option<Arc<GoogleTokens>>> {
+    let Some(google) = &auth.google else {
+        return Ok(None);
+    };
+    let Some(origin) = &auth.public_origin else {
+        tracing::warn!(
+            "Google sign-in needs --public-origin for its redirect URI; Gmail OAuth accounts are disabled"
+        );
+        return Ok(None);
+    };
+    let oauth = GoogleOAuth::new(google.clone(), origin)?;
+    tracing::info!(
+        redirect_uri = oauth.redirect_uri(),
+        "Google sign-in enabled; register this redirect URI with the OAuth client"
+    );
+    Ok(Some(Arc::new(GoogleTokens::new(Arc::new(oauth)))))
 }
 
 async fn open_store(data_dir: &Path, master: &MasterKey) -> anyhow::Result<SqliteStore> {

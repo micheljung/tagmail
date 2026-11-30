@@ -68,6 +68,8 @@ the same options.
 | `--worker-threads` | `2` | Async worker threads |
 | `--max-blocking-threads` | `8` | Upper bound of the blocking pool (SQLite reads, password hashing) |
 | `--log-format` | `text` | `text` or `json`. The level comes from `RUST_LOG` (default `info`) |
+| `--google-client-id` | none | Client id of your Google Cloud OAuth client (`TAGMAIL_GOOGLE_CLIENT_ID`). Enables Sign in with Google for Gmail. Needs the secret and `--public-origin`; see [servers.md](servers.md#google-oauth2-setup) |
+| `--google-client-secret-file` | none | File holding the client secret (`TAGMAIL_GOOGLE_CLIENT_SECRET_FILE`). The secret can also be in `TAGMAIL_GOOGLE_CLIENT_SECRET`; there is no inline flag, so it stays out of `ps`. An id without a secret, the reverse, or a secret file together with the environment variable is a startup error |
 | `--insecure-http` | off | Development only: allow a non-loopback `--listen` with a plain `http` origin |
 | `--insecure-plain-imap` | off | Development only: connect to IMAP and SMTP without TLS for every account, sending passwords in cleartext |
 
@@ -75,7 +77,7 @@ the same options.
 
 ### Master key
 
-IMAP and SMTP passwords, and the Web Push key, are encrypted in
+IMAP and SMTP passwords, Google refresh tokens, and the Web Push key, are encrypted in
 `config.db` with a master key. The server looks for it in this order:
 
 1. `--master-key`
@@ -166,7 +168,9 @@ Open the address, paste the token and choose the owner password (at least
 
 1. **Settings → Accounts → Add an account:** IMAP and SMTP host, port,
    security and password. Use an app password where the provider offers
-   one; see [servers.md](servers.md) for provider notes.
+   one. For Gmail you can instead choose **Sign in with Google** once the
+   server has a Google client ([servers.md](servers.md#google-oauth2-setup));
+   see [servers.md](servers.md) for provider notes.
 2. **Settings → Devices & sessions → Passkeys** (optional): add a passkey.
    Passkeys need a host name origin; `localhost` works, IP addresses do
    not.

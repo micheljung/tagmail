@@ -173,6 +173,7 @@ mod tests {
                 max_connections: 2,
                 email: Some("ann@example.org".into()),
                 status: AccountStateDto::Active,
+                auth_method: Default::default(),
             }),
             ReplicaRecord::Mailbox(MailboxRecord {
                 id: 10,

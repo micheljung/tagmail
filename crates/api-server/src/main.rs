@@ -6,6 +6,7 @@ use clap::{Parser, ValueEnum};
 use ipnet::IpNet;
 use tagmail_api_server::auth::{AuthConfig, parse_origin, parse_proxy};
 use tagmail_api_server::credentials::{self, KEY_FILE_ENV};
+use tagmail_api_server::oauth::{CLIENT_SECRET_ENV, GoogleOAuthConfig};
 use tagmail_api_server::{Config, DEFAULT_LISTEN, DEFAULT_MAX_SSE_CLIENTS, Server};
 use tagmail_engine::EngineConfig;
 use tracing_subscriber::EnvFilter;
@@ -81,6 +82,15 @@ struct Cli {
     /// Upper bound of the blocking pool (SQLite reads, password hashing)
     #[arg(long, default_value_t = DEFAULT_BLOCKING_THREADS, value_parser = clap::value_parser!(u64).range(1..=512))]
     max_blocking_threads: u64,
+    /// Client id of your Google Cloud OAuth client (type "Web application")
+    /// for "Sign in with Google" on Gmail accounts. Needs --public-origin
+    /// and the client secret (--google-client-secret-file or
+    /// $TAGMAIL_GOOGLE_CLIENT_SECRET)
+    #[arg(long, env = "TAGMAIL_GOOGLE_CLIENT_ID")]
+    google_client_id: Option<String>,
+    /// File holding the Google OAuth client secret
+    #[arg(long, env = "TAGMAIL_GOOGLE_CLIENT_SECRET_FILE")]
+    google_client_secret_file: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = LogFormat::Text)]
     log_format: LogFormat,
 }
@@ -147,6 +157,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             public_origin: cli.public_origin,
             trusted_proxies: cli.trusted_proxy,
             insecure_http: cli.insecure_http,
+            google: GoogleOAuthConfig::from_options(
+                cli.google_client_id,
+                cli.google_client_secret_file.as_deref(),
+                std::env::var(CLIENT_SECRET_ENV).ok(),
+            )?,
             ..AuthConfig::default()
         },
         web_dir: cli.web_dir.or_else(default_web_dir),

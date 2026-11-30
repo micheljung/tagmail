@@ -71,6 +71,10 @@ impl Capabilities {
         self.has("AUTH=PLAIN")
     }
 
+    pub fn auth_xoauth2(&self) -> bool {
+        self.has("AUTH=XOAUTH2")
+    }
+
     pub fn login_disabled(&self) -> bool {
         self.has("LOGINDISABLED")
     }

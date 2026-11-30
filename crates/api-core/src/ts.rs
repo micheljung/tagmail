@@ -61,6 +61,7 @@ pub fn bindings() -> Result<BTreeMap<String, String>, ExportError> {
     file::<AddressDto>(&cfg, &mut files)?;
     file::<ApiErrorDto>(&cfg, &mut files)?;
     file::<ApiVersion>(&cfg, &mut files)?;
+    file::<AuthMethod>(&cfg, &mut files)?;
     file::<AuthVia>(&cfg, &mut files)?;
     file::<BodyKind>(&cfg, &mut files)?;
     file::<ChangeDto>(&cfg, &mut files)?;
@@ -83,6 +84,11 @@ pub fn bindings() -> Result<BTreeMap<String, String>, ExportError> {
     file::<MailboxDto>(&cfg, &mut files)?;
     file::<MessageDto>(&cfg, &mut files)?;
     file::<NewAccountDto>(&cfg, &mut files)?;
+    file::<OauthFinishDto>(&cfg, &mut files)?;
+    file::<OauthFinishedDto>(&cfg, &mut files)?;
+    file::<OauthProvidersDto>(&cfg, &mut files)?;
+    file::<OauthStartDto>(&cfg, &mut files)?;
+    file::<OauthStartedDto>(&cfg, &mut files)?;
     file::<NewPasskeyDto>(&cfg, &mut files)?;
     file::<PairingCodeDto>(&cfg, &mut files)?;
     file::<PairingExchangeDto>(&cfg, &mut files)?;

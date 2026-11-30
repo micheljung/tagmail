@@ -45,7 +45,8 @@ function account(id: number, name: string, email: string, host: string): Account
 		smtpPort: 465,
 		smtpTls: 'tls',
 		username: email,
-		maxConnections: 4
+		maxConnections: 4,
+		authMethod: 'password'
 	};
 }
 
@@ -236,7 +237,8 @@ export async function accountsApi(
 			smtpPort: b.smtpPort,
 			smtpTls: b.smtpTls,
 			username: b.username,
-			maxConnections: b.maxConnections ?? 4
+			maxConnections: b.maxConnections ?? 4,
+			authMethod: 'password'
 		};
 		const identity: IdentityDto = {
 			id: nextIdentity++,

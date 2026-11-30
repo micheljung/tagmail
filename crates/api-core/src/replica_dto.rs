@@ -329,6 +329,7 @@ mod tests {
                 max_connections: 2,
                 email: Some("me@example.com".into()),
                 status: AccountStateDto::Active,
+                auth_method: Default::default(),
             }),
             ReplicaRecord::Identity(IdentityDto {
                 id: 3,

@@ -629,9 +629,62 @@ async fn config_v5_gives_identityless_accounts_a_default() {
     db.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn config_v12_defaults_to_password_and_checks_the_method() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("config.db");
+    {
+        let conn = open_raw(&path);
+        for sql in [
+            include_str!("../migrations/config/V1__init.sql"),
+            include_str!("../migrations/config/V2__image_sender.sql"),
+            include_str!("../migrations/config/V3__compose.sql"),
+            include_str!("../migrations/config/V4__outbox_file.sql"),
+            include_str!("../migrations/config/V5__multi_account.sql"),
+            include_str!("../migrations/config/V6__default_identity.sql"),
+            include_str!("../migrations/config/V7__draft_client_id.sql"),
+            include_str!("../migrations/config/V8__push_subscription.sql"),
+            include_str!("../migrations/config/V9__caldav.sql"),
+            include_str!("../migrations/config/V10__cal_op.sql"),
+            include_str!("../migrations/config/V11__cal_op_dtstamp.sql"),
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 11).unwrap();
+        conn.execute_batch(
+            "INSERT INTO account (id, name, imap_host, imap_port, imap_tls, smtp_host, \
+             smtp_port, smtp_tls, username, secret_ct, secret_nonce, email) VALUES \
+             (1, 'a', 'i', 993, 'tls', 's', 465, 'tls', 'u', x'00', x'00', 'a@example.com')",
+        )
+        .unwrap();
+    }
+    let db = ConfigDb::open(&path).unwrap();
+    assert_eq!(user_version(&db).await, CONFIG_SCHEMA);
+    let method = db
+        .read(|c| {
+            Ok(
+                c.query_row("SELECT auth_method FROM account WHERE id = 1", [], |r| {
+                    r.get::<_, String>(0)
+                })?,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(method, "password");
+    let insert = |method: &'static str| {
+        db.write(move |c| {
+            Ok(c.execute("UPDATE account SET auth_method = ?1 WHERE id = 1", [method])?)
+        })
+    };
+    assert!(insert("oauth_google").await.is_ok());
+    assert!(insert("foo").await.is_err(), "unknown method accepted");
+    integrity(&db).await;
+    db.close().await.unwrap();
+}
+
 #[test]
 fn schema_constants_count_the_migrations() {
-    assert_eq!((CONFIG_SCHEMA, CACHE_SCHEMA), (11, 8));
+    assert_eq!((CONFIG_SCHEMA, CACHE_SCHEMA), (12, 8));
 }
 
 #[tokio::test]

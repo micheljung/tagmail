@@ -19,8 +19,8 @@ use crate::calendar_dto::{
     SchedulingDto, StoredEventDto,
 };
 use crate::dto::{
-    AccountDto, AccountStateDto, AccountTestDto, AddressDto, ChangeDto, LabelDto, MailboxDto,
-    TestStepDto, ThreadRowDto, TlsMode,
+    AccountDto, AccountStateDto, AccountTestDto, AddressDto, AuthMethod, ChangeDto, LabelDto,
+    MailboxDto, TestStepDto, ThreadRowDto, TlsMode,
 };
 use crate::mime::reduce::CalendarParts;
 use crate::signing::UrlKeys;
@@ -157,7 +157,9 @@ pub struct NewAccount {
     pub smtp_port: u16,
     pub smtp_tls: TlsMode,
     pub username: String,
+    /// The password, or the refresh token when `auth_method` is OAuth.
     pub password: Secret,
+    pub auth_method: AuthMethod,
     pub max_connections: u8,
     pub email: String,
     pub display_name: Option<String>,

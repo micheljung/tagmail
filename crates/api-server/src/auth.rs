@@ -37,6 +37,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::http::{AppState, to_http};
+use crate::oauth::GoogleOAuthConfig;
 use crate::ratelimit::{self, RateLimiter};
 use crate::session::{self, Lifetimes, TokenHash};
 use crate::webauthn::Passkeys;
@@ -70,6 +71,9 @@ pub struct AuthConfig {
     /// How often open event streams recheck their session or device, besides
     /// immediately on logout and revocation and at session expiry.
     pub stream_recheck: Duration,
+    /// The owner's Google OAuth client; Gmail sign-in also needs
+    /// `public_origin` for the redirect URI.
+    pub google: Option<GoogleOAuthConfig>,
 }
 
 impl Default for AuthConfig {
@@ -81,6 +85,7 @@ impl Default for AuthConfig {
             session_idle: DEFAULT_SESSION_IDLE,
             session_lifetime: DEFAULT_SESSION_LIFETIME,
             stream_recheck: DEFAULT_STREAM_RECHECK,
+            google: None,
         }
     }
 }

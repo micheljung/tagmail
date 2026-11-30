@@ -7,7 +7,7 @@ is guessed.
 ## Supported servers
 
 Tagmail works with IMAP servers that offer TLS or STARTTLS and password
-login, and sends through their SMTP submission service. Labels need a
+login (Gmail also with Google OAuth2), and sends through their SMTP submission service. Labels need a
 server that keeps custom keywords (`PERMANENTFLAGS` with `\*`).
 
 | Server | Status |
@@ -24,12 +24,19 @@ When a server drops a label, Tagmail shows a banner for that account:
 
 ### Using Gmail
 
-- Sign in with an app password: turn on 2-Step Verification for the
-  Google account, then create an app password. The normal password and
-  OAuth sign-in are not supported in this version.
+- Sign in with Google (OAuth2) or with an app password. The normal
+  Google password is not supported.
+  - **Sign in with Google** needs a Google Cloud OAuth client that you
+    create yourself; see [Google OAuth2 setup](#google-oauth2-setup). It
+    works for accounts without 2-Step Verification and for Workspace
+    domains that turn off app passwords.
+  - **App password** is the fallback: turn on 2-Step Verification for the
+    Google account, then create an app password. It needs no setup on the
+    server.
 - IMAP must be enabled in Gmail's settings.
 - Servers: `imap.gmail.com` port 993 with TLS, `smtp.gmail.com` port 465
-  with TLS (or 587 with STARTTLS).
+  with TLS (or 587 with STARTTLS). Accounts added with Google sign-in
+  always use `imap.gmail.com:993` and `smtp.gmail.com:465`, both with TLS.
 - Gmail labels appear in Tagmail as folders, because that is how Gmail
   exposes them over IMAP. Tagmail's own labels are IMAP keywords, which
   the Gmail web interface does not show. Whether Gmail keeps them across
@@ -39,6 +46,54 @@ When a server drops a label, Tagmail shows a banner for that account:
 - Archive removes the message from INBOX and keeps it in
   `[Gmail]/All Mail`. Tagmail does not create an `Archive` folder there.
 - Gmail files sent mail in Sent itself, so Tagmail does not add a copy.
+
+#### Google OAuth2 setup
+
+Tagmail ships no Google client id. Create one in the Google Cloud Console:
+
+1. Create a project (or pick one). Enabling the Gmail API is not needed:
+   Tagmail uses IMAP and SMTP only.
+2. Configure the OAuth consent screen (Google Auth platform). Add the
+   scope `https://mail.google.com/`.
+3. Set the publishing status to **In production**. In **Testing**, Google
+   expires refresh tokens after 7 days and you must reconnect weekly. An
+   unverified app in production shows a warning screen at sign-in that you
+   can click through; Google limits such apps to 100 users, which is
+   enough for one owner.
+4. Create credentials: **OAuth client ID**, type **Web application**. Add
+   this authorized redirect URI, with the exact origin you pass to
+   `--public-origin`:
+
+   ```
+   https://mail.example.com/oauth/google/callback
+   ```
+
+5. Give the server the client id and secret
+   ([install.md](install.md#options)), for example:
+
+   ```sh
+   tagmail-server --data-dir /var/lib/tagmail \
+     --public-origin https://mail.example.com \
+     --google-client-id <id>.apps.googleusercontent.com \
+     --google-client-secret-file /etc/tagmail/google-client-secret
+   ```
+
+Google sign-in needs `--public-origin` and both the client id and the
+secret. Without them the **Sign in with Google** button is hidden and you
+add Gmail with an app password.
+
+Then add the account in **Settings → Accounts → Add an account**, choose **Sign in with Google**, type your Gmail address and
+follow Google's consent screen. Tagmail asks for offline access and
+requests `prompt=consent`, so Google issues a refresh token every time.
+
+If Google revokes the refresh token (you removed Tagmail in your Google
+account, the password changed or the token expired), the account shows
+"Google access revoked; reconnect the account". Open the account in
+Settings → Accounts and choose **Reconnect Google**.
+
+An account added with Google sign-in cannot get a password later, and an
+existing password account cannot be converted: add the account again.
+Calendars (CalDAV) are not set up for Google accounts.
 
 ### Using Fastmail
 
@@ -53,7 +108,7 @@ When a server drops a label, Tagmail shows a banner for that account:
 ### Outlook.com and Microsoft 365
 
 Not supported: Microsoft turned off password login (basic authentication)
-for IMAP and SMTP, and Tagmail does not implement OAuth2 in this version.
+for IMAP and SMTP, and Tagmail implements OAuth2 for Google only.
 
 ### Other providers
 
@@ -164,8 +219,8 @@ network namespace: `docker create --network container:<server id>
 ### Gmail
 
 Enable IMAP in Gmail's settings. Sign-in needs an app password (account with
-2-step verification) or an OAuth token; the probe sends a plain password, so
-use an app password:
+2-step verification) or an OAuth token; the probe sends a plain password and
+does not support XOAUTH2, so use an app password:
 
 ```bash
 TAGMAIL_PROBE_PASSWORD=<app password> cargo xtask probe-server \

@@ -29,7 +29,10 @@ IMAP and SMTP passwords are sealed with XChaCha20-Poly1305 under a random
 data key, with the account id as associated data. The data key is stored
 in `config.db`, wrapped by the master key, which lives outside the data
 directory ([install.md](install.md#master-key)). The Web Push signing key
-is sealed the same way. The server logs a warning at every start if the
+is sealed the same way. So is the Google OAuth2 refresh token of an
+account added with Google sign-in: it takes the place of the password in
+the account's encrypted credential, with the account id as associated
+data. The server logs a warning at every start if the
 key file is inside the data directory or readable by other users.
 Secrets are zeroed after use and never logged.
 
@@ -48,6 +51,40 @@ IMAP and SMTP connections use TLS or STARTTLS (rustls), verified against
 the Mozilla root certificates built into the binary (`webpki-roots`), not
 the system's store. `--insecure-plain-imap` turns TLS off for every account of
 the server and is meant for local test servers only.
+
+## Google OAuth2
+
+Gmail accounts can sign in with OAuth2 (authorization code with PKCE)
+instead of an app password. You supply your own Google Cloud client; the
+client secret comes from a file or the environment, never from a command
+line flag, and is not logged.
+
+- **Scope:** only `https://mail.google.com/`, which Gmail requires for
+  IMAP and SMTP. It gives full mailbox access, like an app password.
+- **Tokens:** the refresh token is sealed in `config.db` as described
+  under [Encryption at rest](#encryption-at-rest). Access tokens live in
+  memory only, are renewed shortly before they expire and are never
+  logged or returned by the API. The refresh token is never sent to the
+  browser.
+- **PKCE and state:** each sign-in uses a random PKCE verifier (S256) and
+  a random 256-bit `state`. Both stay on the server, are valid once for
+  10 minutes and are bound to the browser session that started the flow.
+  At most 16 sign-ins can be pending; a restart drops them.
+- **Callback CSRF:** `/oauth/google/callback` is a page of the web app,
+  not a server endpoint that acts on the request. The session cookie is
+  `SameSite=Strict` and is not sent when Google redirects back, so the
+  page itself calls `POST /api/oauth/google/finish`, an ordinary
+  authenticated request under the [CSRF](#csrf) rules. An attacker who
+  lures you to a callback URL with their own `code` and `state` fails:
+  the `state` is unknown, already used, or belongs to another session.
+- **Revocation:** if Google answers `invalid_grant`, the account stops
+  syncing, shows an error and waits for **Reconnect Google**. Remove
+  Tagmail in your Google account's security settings to revoke access
+  from Google's side.
+- **Downgrade:** an older Tagmail than the one that added Google sign-in
+  ignores the new column and would use the refresh token as a password.
+  Those accounts then fail to log in; no data is corrupted. Upgrade again
+  or add the account with an app password.
 
 ## Login and sessions
 
