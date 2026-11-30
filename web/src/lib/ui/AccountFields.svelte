@@ -113,7 +113,14 @@
 		</label>
 		<label class="port">
 			<span>Port</span>
-			<input type="number" min="1" max="65535" bind:value={form.imapPort} readonly={oauth} required />
+			<input
+				type="number"
+				min="1"
+				max="65535"
+				bind:value={form.imapPort}
+				readonly={oauth}
+				required
+			/>
 		</label>
 		<label class="port">
 			<span>Security</span>
@@ -143,7 +150,14 @@
 		</label>
 		<label class="port">
 			<span>Port</span>
-			<input type="number" min="1" max="65535" bind:value={form.smtpPort} readonly={oauth} required />
+			<input
+				type="number"
+				min="1"
+				max="65535"
+				bind:value={form.smtpPort}
+				readonly={oauth}
+				required
+			/>
 		</label>
 		<label class="port">
 			<span>Security</span>
