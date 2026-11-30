@@ -1,6 +1,7 @@
 import type { Page } from '@playwright/test';
 import type { CalEditDto } from '../../packages/api-types/src/index.ts';
 import { expect, signIn, test } from './helpers.ts';
+import { NOW } from './mock/fixture.ts';
 
 test.use({ locale: 'en-US', timezoneId: 'Europe/Zurich' });
 
@@ -8,6 +9,8 @@ const HOUR_PX = 48;
 const PHONE = { width: 390, height: 844 };
 
 async function open(page: Page, query: string) {
+	// The fixtures name fixed dates; the real today must not highlight or reorder them.
+	await page.clock.setFixedTime(new Date(NOW * 1000));
 	await signIn(page);
 	await page.request.post('/__mock/caldav', { data: { scenario: 'configured' } });
 	await page.goto(`/calendar?${query}`);
