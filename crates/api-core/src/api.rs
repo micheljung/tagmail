@@ -11,7 +11,8 @@ use tagmail_core::{AccountId, ChangeCursor, ChangeFilter, ThreadId};
 use crate::compose::{parse_row_id, valid_address};
 use crate::dto::{
     AccountDto, AccountPatchDto, AccountStateDto, AccountStatusDto, AccountsDto, ApiErrorDto,
-    ApiVersion, ChangeDto, ChangesDto, NewAccountDto, StatusDto, SyncPhase, ThreadsDto, VersionDto,
+    ApiVersion, AuthMethod, ChangeDto, ChangesDto, NewAccountDto, StatusDto, SyncPhase, ThreadsDto,
+    VersionDto,
 };
 use crate::id_index;
 use crate::routes::{self, Miss, RouteId};
@@ -34,7 +35,8 @@ pub const FEATURES: &[&str] = &[
 pub const MAX_THREAD_IDS: usize = 100;
 pub const DEFAULT_CHANGES_LIMIT: usize = 500;
 pub const MAX_CHANGES_LIMIT: usize = 5000;
-const DEFAULT_MAX_CONNECTIONS: u8 = 2;
+/// IMAP connections of a new account unless it asks for others.
+pub const DEFAULT_MAX_CONNECTIONS: u8 = 2;
 const MAX_CONNECTIONS: std::ops::RangeInclusive<u8> = 1..=4;
 const MAX_NAME_LEN: usize = 200;
 const MAX_USERNAME_LEN: usize = 320;
@@ -525,6 +527,7 @@ impl<S: Store> Api<S> {
             max_connections: account.max_connections,
             email: Some(account.email.clone()),
             status: AccountStateDto::Active,
+            auth_method: account.auth_method,
         };
         let id = self.store.create_account(account).await?;
         tracing::info!(account = id.0, "account added");
@@ -562,6 +565,9 @@ impl<S: Store> Api<S> {
         let Some(stored) = self.store.account_settings(id).await? else {
             return Ok(no_account());
         };
+        if let Some(resp) = oauth_conflict(&patch, &stored) {
+            return Ok(resp);
+        }
         if patch.reuses_password_elsewhere(&stored) {
             return Ok(password_required());
         }
@@ -583,11 +589,14 @@ impl<S: Store> Api<S> {
             Ok(patch) => patch,
             Err(resp) => return Ok(resp),
         };
-        if patch.password.is_none() && patch.touches_connection() {
+        if patch.password.is_some() || patch.touches_connection() {
             let Some(stored) = self.store.account_settings(id).await? else {
                 return Ok(no_account());
             };
-            if patch.reuses_password_elsewhere(&stored) {
+            if let Some(resp) = oauth_conflict(&patch, &stored) {
+                return Ok(resp);
+            }
+            if patch.password.is_none() && patch.reuses_password_elsewhere(&stored) {
                 return Ok(password_required());
             }
         }
@@ -631,6 +640,25 @@ fn password_required() -> Response {
         "password",
         "re-enter the password to change the server, TLS mode or username",
     )
+}
+
+/// An OAuth account has no password to set, and its refresh token must not
+/// follow it to another server or login: only a reconnect replaces it.
+fn oauth_conflict(patch: &AccountPatch, stored: &NewAccount) -> Option<Response> {
+    if stored.auth_method == AuthMethod::Password {
+        return None;
+    }
+    if patch.password.is_some() {
+        return Some(bad_request(
+            "this account signs in with OAuth and has no password; reconnect it instead",
+        ));
+    }
+    if patch.reuses_password_elsewhere(stored) {
+        return Some(bad_request(
+            "this account signs in with OAuth; reconnect it to change the server or login",
+        ));
+    }
+    None
 }
 
 fn parse_patch(body: &[u8]) -> Checked<AccountPatch> {
@@ -692,7 +720,8 @@ pub(crate) fn valid_host(host: &str) -> bool {
 
 pub(crate) type Checked<T> = Result<T, Response>;
 
-fn check_name(name: &str) -> Checked<String> {
+/// An account name: trimmed, 1 to 200 printable characters.
+pub fn check_name(name: &str) -> Checked<String> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > MAX_NAME_LEN || name.chars().any(char::is_control)
     {
@@ -743,12 +772,27 @@ pub(crate) fn check_password(password: String) -> Checked<Secret> {
     Ok(password)
 }
 
-fn check_email(email: &str) -> Checked<String> {
+/// A sender address, trimmed.
+pub fn check_email(email: &str) -> Checked<String> {
     let email = email.trim();
     if valid_address(email) {
         Ok(email.to_owned())
     } else {
         Err(invalid("email", "not an email address"))
+    }
+}
+
+/// The sender name of the default identity; blank is none.
+pub fn check_display_name(name: Option<&str>) -> Checked<Option<String>> {
+    match name.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(n) if n.chars().count() <= MAX_NAME_LEN && !n.chars().any(char::is_control) => {
+            Ok(Some(n.to_owned()))
+        }
+        Some(_) => Err(invalid(
+            "displayName",
+            format!("at most {MAX_NAME_LEN} printable characters"),
+        )),
     }
 }
 
@@ -792,18 +836,7 @@ fn validate(dto: NewAccountDto, require_email: bool) -> Checked<NewAccount> {
         None if require_email => return Err(no_sender_address()),
         None => String::new(),
     };
-    let display_name = match dto.display_name.as_deref().map(str::trim) {
-        None | Some("") => None,
-        Some(n) if n.chars().count() <= MAX_NAME_LEN && !n.chars().any(char::is_control) => {
-            Some(n.to_owned())
-        }
-        Some(_) => {
-            return Err(invalid(
-                "displayName",
-                format!("at most {MAX_NAME_LEN} printable characters"),
-            ));
-        }
-    };
+    let display_name = check_display_name(dto.display_name.as_deref())?;
     let max_connections =
         check_max_connections(dto.max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS))?;
     Ok(NewAccount {
@@ -816,6 +849,7 @@ fn validate(dto: NewAccountDto, require_email: bool) -> Checked<NewAccount> {
         smtp_tls: dto.smtp_tls,
         username,
         password,
+        auth_method: AuthMethod::Password,
         max_connections,
         email,
         display_name,
@@ -906,6 +940,7 @@ impl AccountPatch {
             smtp_tls: self.smtp_tls.unwrap_or(base.smtp_tls),
             username: self.username.unwrap_or(base.username),
             password: self.password.unwrap_or(base.password),
+            auth_method: base.auth_method,
             max_connections: self.max_connections.unwrap_or(base.max_connections),
             email: self.email.unwrap_or(base.email),
             display_name: base.display_name,

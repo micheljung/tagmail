@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::calendar_dto::{CalEventDto, CaldavSettingsDto, CalendarDto};
 use crate::dto::{
-    AccountDto, AccountStateDto, AddressDto, ChangeDto, ChangeOpDto, EntityDto, LabelDto,
-    MailboxDto, SpecialUseDto, ThreadRowDto, TlsMode,
+    AccountDto, AccountStateDto, AddressDto, AuthMethod, ChangeDto, ChangeOpDto, EntityDto,
+    LabelDto, MailboxDto, SpecialUseDto, ThreadRowDto, TlsMode,
 };
 use crate::mime::reduce::CalendarParts;
 use crate::signing::{KEY_LEN, UrlKeys};
@@ -53,7 +53,7 @@ pub struct SqliteStore {
 }
 
 const ACCOUNT_COLUMNS: &str = "id, name, imap_host, imap_port, imap_tls, smtp_host, smtp_port, \
-     smtp_tls, username, max_connections, email, status";
+     smtp_tls, username, max_connections, email, status, auth_method";
 
 fn tls_mode(value: &str) -> rusqlite::Result<TlsMode> {
     match value {
@@ -70,6 +70,7 @@ fn tls_mode(value: &str) -> rusqlite::Result<TlsMode> {
 /// A row selected with [`ACCOUNT_COLUMNS`].
 fn account_dto(r: &rusqlite::Row<'_>) -> rusqlite::Result<AccountDto> {
     let status: String = r.get(11)?;
+    let auth_method: String = r.get(12)?;
     Ok(AccountDto {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -83,6 +84,13 @@ fn account_dto(r: &rusqlite::Row<'_>) -> rusqlite::Result<AccountDto> {
         max_connections: r.get(9)?,
         email: r.get(10)?,
         status: AccountStateDto::parse(&status).unwrap_or(AccountStateDto::Disabled),
+        auth_method: AuthMethod::parse(&auth_method).ok_or_else(|| {
+            rusqlite::Error::InvalidColumnType(
+                12,
+                format!("auth method {auth_method:?}"),
+                rusqlite::types::Type::Text,
+            )
+        })?,
     })
 }
 
@@ -256,6 +264,32 @@ impl SqliteStore {
             .await?;
         let plain = self.vault.open(id, &sealed)?;
         Ok(crate::Secret::new(plain.as_str().to_owned()))
+    }
+
+    /// Seals `refresh_token` over the stored secret of an OAuth account
+    /// (a reconnect). `false` when the account is missing, being deleted
+    /// or not an OAuth account; nothing changes then.
+    pub async fn replace_oauth_secret(
+        &self,
+        id: AccountId,
+        refresh_token: &crate::Secret,
+    ) -> StoreResult<bool> {
+        let sealed = self.vault.seal(id, refresh_token.expose())?;
+        Ok(self
+            .config
+            .write(move |tx| {
+                Ok(tx.execute(
+                    "UPDATE account SET secret_ct = ?2, secret_nonce = ?3 \
+                     WHERE id = ?1 AND auth_method != 'password' AND status != ?4",
+                    params![
+                        id.0,
+                        sealed.ciphertext,
+                        sealed.nonce,
+                        AccountStateDto::Deleting.as_str()
+                    ],
+                )? == 1)
+            })
+            .await?)
     }
 
     /// Closes both databases once nothing else (the engine) holds them.
@@ -1043,8 +1077,8 @@ impl Store for SqliteStore {
                 tx.execute(
                     "INSERT INTO account (id, name, imap_host, imap_port, imap_tls, smtp_host, \
                      smtp_port, smtp_tls, username, secret_ct, secret_nonce, max_connections, \
-                     server_saves_sent, email) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                     server_saves_sent, email, auth_method) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                     params![
                         id,
                         account.name,
@@ -1060,6 +1094,7 @@ impl Store for SqliteStore {
                         account.max_connections,
                         saves_sent,
                         account.email,
+                        account.auth_method.as_str(),
                     ],
                 )?;
                 tx.execute(
@@ -1104,8 +1139,8 @@ impl Store for SqliteStore {
                             Ok((
                                 account_dto(r)?,
                                 Sealed {
-                                    ciphertext: r.get(12)?,
-                                    nonce: r.get(13)?,
+                                    ciphertext: r.get(13)?,
+                                    nonce: r.get(14)?,
                                 },
                             ))
                         },
@@ -1127,6 +1162,7 @@ impl Store for SqliteStore {
             smtp_tls: a.smtp_tls,
             username: a.username,
             password: Secret::new(password.as_str().to_owned()),
+            auth_method: a.auth_method,
             max_connections: a.max_connections,
             email: a.email.unwrap_or_default(),
             display_name: None,

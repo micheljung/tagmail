@@ -6,26 +6,32 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use tagmail_api_core::dto::TlsMode;
+use tagmail_api_core::dto::{AuthMethod, TlsMode};
 use tagmail_api_core::ops_dto::OpStatusDto;
 use tagmail_api_core::store::Secret;
 use tagmail_api_core::{AccountRegistry, BoxFuture, NewAccount, OpRequest};
 use tagmail_core::ops::OpKind;
 use tagmail_core::{AccountId, SpecialUse, ThreadId};
-use tagmail_imap::{Flag, PoolConfig};
+use tagmail_imap::{Flag, PoolConfig, Sasl};
 use tagmail_store::rusqlite::{OptionalExtension, params};
 use tagmail_store::{ChangeOp, Changes, ConfigDb, Entity, MasterKey, Vault};
 use tempfile::TempDir;
 use tokio::time::Instant;
 
-use crate::fake::{FakeAccounts, FakeMsg, FetchFailure, Gauge, Shared, lock, server};
-use crate::smtp::{SmtpError, SmtpSender, SmtpServer};
+use crate::fake::{FakeAccounts, FakeMsg, FakeTokens, FetchFailure, Gauge, Shared, lock, server};
+use crate::smtp::{SmtpAuth, SmtpError, SmtpSender, SmtpServer};
 use crate::supervisor::{Engine, EngineConfig, Stores};
 use crate::testutil::{TestCache, open};
 
 const CAPS: &[&str] = &["IMAP4rev1", "ENABLE", "IDLE", "CONDSTORE", "QRESYNC"];
 const PASSWORD: &str = "secret";
 const FAR_POLL: Duration = Duration::from_secs(3600);
+const REFRESH_TOKEN: &str = "refresh";
+/// What [`FakeTokens`] answers before any forced refresh.
+const FIRST_TOKEN: &str = "token-0";
+/// What [`FakeTokens`] answers after one forced refresh.
+const FRESH_TOKEN: &str = "token-1";
+const OAUTH_CAPS: &[&str] = &["IMAP4rev1", "ENABLE", "IDLE", "AUTH=XOAUTH2"];
 
 /// Answers SMTP checks; sends nothing.
 struct SmtpCheck;
@@ -43,11 +49,16 @@ impl SmtpSender for SmtpCheck {
 
     fn check(&self, server: SmtpServer) -> BoxFuture<Result<(), SmtpError>> {
         Box::pin(async move {
-            if server.password.expose() == PASSWORD {
+            let expected = match server.auth {
+                SmtpAuth::Password => PASSWORD,
+                SmtpAuth::XOAuth2 => FRESH_TOKEN,
+            };
+            if server.password.expose() == expected {
                 Ok(())
             } else {
                 Err(SmtpError {
                     permanent: true,
+                    auth: false,
                     message: "535 authentication failed".to_owned(),
                 })
             }
@@ -1004,6 +1015,7 @@ fn new_account(password: &str) -> NewAccount {
         smtp_tls: TlsMode::Tls,
         username: username(7),
         password: Secret::new(password.to_owned()),
+        auth_method: AuthMethod::Password,
         max_connections: 2,
         email: "user7@x".into(),
         display_name: None,
@@ -1041,6 +1053,192 @@ async fn account_test_logs_in_without_saving() {
             .await,
         0,
         "nothing saved"
+    );
+    f.engine.shutdown().await;
+}
+
+/// Turns account `id` into a Google sign-in one with [`REFRESH_TOKEN`].
+async fn make_oauth(f: &Fixture, id: i64) {
+    let sealed = f.stores.vault.seal(AccountId(id), REFRESH_TOKEN).unwrap();
+    f.stores
+        .config
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE account SET auth_method = 'oauth_google', secret_ct = ?2, \
+                 secret_nonce = ?3 WHERE id = ?1",
+                params![id, sealed.ciphertext, sealed.nonce],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// Account 1 signs in with Google against a server accepting `token`;
+/// account 2 uses its password.
+async fn oauth_fixture(token: &str, tokens: &Arc<FakeTokens>) -> (Fixture, Shared, Shared) {
+    let (a, b) = (server(OAUTH_CAPS), seeded("b", 1));
+    lock(&a).password = Some(token.to_owned());
+    lock(&b).password = Some(PASSWORD.to_owned());
+    let f = fixture(&[account(1, 1, &a), account(2, 1, &b)], config(|_| {})).await;
+    make_oauth(&f, 1).await;
+    let _ = f.engine.clone().with_tokens(tokens.clone());
+    f.engine.start_all().await.unwrap();
+    (f, a, b)
+}
+
+fn last_error(f: &Fixture, id: i64) -> Option<String> {
+    f.engine
+        .runtime_status(AccountId(id))
+        .and_then(|s| s.last_error)
+}
+
+#[tokio::test]
+async fn oauth_account_logs_in_with_an_access_token() {
+    let tokens = Arc::new(FakeTokens::default());
+    let (f, a, b) = oauth_fixture(FIRST_TOKEN, &tokens).await;
+    eventually("both accounts live", || async {
+        f.all_live(1).await && f.all_live(2).await
+    })
+    .await;
+    assert_eq!(
+        tokens.calls()[0],
+        (Some(AccountId(1)), REFRESH_TOKEN.to_owned(), false),
+        "token asked before the first login"
+    );
+    assert!(
+        tokens.calls().iter().all(|c| c.0 == Some(AccountId(1))),
+        "password accounts never ask: {:?}",
+        tokens.calls()
+    );
+    assert_eq!(
+        lock(&a).presented[0],
+        (Sasl::XOAuth2, FIRST_TOKEN.to_owned())
+    );
+    assert!(
+        lock(&b)
+            .presented
+            .iter()
+            .all(|p| *p == (Sasl::Password, PASSWORD.to_owned()))
+    );
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_refused_access_token_is_refreshed_once() {
+    let tokens = Arc::new(FakeTokens::default());
+    let (f, a, _) = oauth_fixture(FRESH_TOKEN, &tokens).await;
+    eventually("account 1 live", || f.all_live(1)).await;
+    let calls = tokens.calls();
+    assert_eq!(
+        calls[..2],
+        [
+            (Some(AccountId(1)), REFRESH_TOKEN.to_owned(), false),
+            (Some(AccountId(1)), REFRESH_TOKEN.to_owned(), true),
+        ]
+    );
+    let presented = lock(&a).presented.clone();
+    assert_eq!(
+        presented[..2],
+        [
+            (Sasl::XOAuth2, FIRST_TOKEN.to_owned()),
+            (Sasl::XOAuth2, FRESH_TOKEN.to_owned()),
+        ]
+    );
+    assert_eq!(
+        f.config_count(
+            "SELECT count(*) FROM account WHERE id = ?1 AND auth_backoff_until IS NULL",
+            1
+        )
+        .await,
+        1
+    );
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_second_refusal_backs_off() {
+    let tokens = Arc::new(FakeTokens::default());
+    let (f, a, _) = oauth_fixture("never", &tokens).await;
+    let backing_off =
+        "SELECT count(*) FROM account WHERE id = ?1 AND auth_backoff_until > unixepoch()";
+    eventually("backoff persisted", || async {
+        f.config_count(backing_off, 1).await == 1
+    })
+    .await;
+    eventually("backoff shown", || async {
+        last_error(&f, 1).is_some_and(|e| e.contains("retrying in"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        lock(&a).logins,
+        2,
+        "one retry, then no logins during the backoff"
+    );
+    assert_eq!(
+        tokens.calls().iter().map(|c| c.2).collect::<Vec<_>>(),
+        [false, true]
+    );
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_revoked_grant_is_not_retried_and_shows_in_status() {
+    let tokens = Arc::new(FakeTokens::default());
+    tokens.revoked.store(true, Ordering::SeqCst);
+    let (f, a, _) = oauth_fixture(FIRST_TOKEN, &tokens).await;
+    eventually("all live", || f.all_live(2)).await;
+    eventually("revocation shown", || async {
+        last_error(&f, 1)
+            .is_some_and(|e| e.contains("reconnect the account") && e.contains("retrying in"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        tokens.calls().len(),
+        1,
+        "no forced refresh: {:?}",
+        tokens.calls()
+    );
+    assert!(lock(&a).presented.is_empty(), "no login without a token");
+    let backing_off =
+        "SELECT count(*) FROM account WHERE id = ?1 AND auth_backoff_until > unixepoch()";
+    assert_eq!(f.config_count(backing_off, 1).await, 1);
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn account_test_of_an_oauth_account_uses_a_fresh_token() {
+    let srv = server(OAUTH_CAPS);
+    lock(&srv).password = Some(FRESH_TOKEN.to_owned());
+    let f = fixture(&[], config(|_| {})).await;
+    f.factory.add(&username(7), srv.clone());
+    let oauth = NewAccount {
+        auth_method: AuthMethod::OauthGoogle,
+        ..new_account(REFRESH_TOKEN)
+    };
+
+    let unconfigured = f.engine.test_account(oauth.clone()).await;
+    assert!(!unconfigured.imap.ok && !unconfigured.smtp.ok);
+    assert!(
+        unconfigured
+            .imap
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("not configured"),
+        "{unconfigured:?}"
+    );
+
+    let tokens = Arc::new(FakeTokens::default());
+    let _ = f.engine.clone().with_tokens(tokens.clone());
+    let ok = f.engine.test_account(oauth).await;
+    assert!(ok.imap.ok && ok.smtp.ok, "{ok:?}");
+    assert_eq!(tokens.calls(), [(None, REFRESH_TOKEN.to_owned(), true)]);
+    assert_eq!(
+        lock(&srv).presented,
+        [(Sasl::XOAuth2, FRESH_TOKEN.to_owned())]
     );
     f.engine.shutdown().await;
 }

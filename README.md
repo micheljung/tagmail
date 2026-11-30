@@ -14,9 +14,11 @@ Feature-complete toward 1.0 and in testing. Known gaps:
 - The desktop installers are not signed; the system warns on first start
   ([install steps](docs/install.md#desktop-app)).
 - Tested against Dovecot and Stalwart. Gmail and Fastmail are expected to
-  work but have not been probed yet ([servers.md](docs/servers.md)).
+  work but have not been probed yet ([servers.md](docs/servers.md)). Gmail
+  signs in with Google OAuth2 (you bring your own Google Cloud client) or
+  with an app password.
 - Outlook.com and Microsoft 365 are not supported: they turned off
-  password login and Tagmail has no OAuth2 yet.
+  password login and Tagmail has no OAuth2 for Microsoft.
 
 ## Features
 
@@ -35,15 +37,16 @@ Feature-complete toward 1.0 and in testing. Known gaps:
   IMAP Drafts; a durable outbox
 - HTML mail rendered sanitized and sandboxed; remote images blocked until
   you allow them, then loaded through the server
-- Owner login with password or passkeys; account passwords encrypted at
-  rest
+- Owner login with password or passkeys; account passwords and Google
+  refresh tokens encrypted at rest
 - Desktop app: offline reading, search and compose, native notifications,
   unread count in the tray, `mailto:` handler
 - PWA: phone layout, swipe to archive, push notifications for new mail
 - Docker image and NixOS module
 
 Out of scope for 1.0: native mobile apps, filters, snooze, undo send,
-multiple users, JMAP, Gmail API labels and OAuth2.
+multiple users, JMAP, Gmail API labels and OAuth2 for providers other
+than Gmail.
 
 | Conversation | Phone |
 |---|---|

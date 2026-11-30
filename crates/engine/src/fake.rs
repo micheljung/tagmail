@@ -3,21 +3,23 @@
 //! see the changes like a real server's would, per capability set.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use tagmail_core::SpecialUse;
+use tagmail_api_core::Secret;
+use tagmail_core::{AccountId, SpecialUse};
 use tagmail_imap::{
     Address, AppendResult, BodyFetch, BodySummary, Capabilities, Changes, Connector, Envelope,
     Error, FetchSpec, Flag, IdleResult, IdleStop, ImapSession, MailboxEvent, MailboxInfo,
-    MailboxStatus, MessageMeta, ModSeq, MoveResult, PartInfo, Result, SearchCriteria,
+    MailboxStatus, MessageMeta, ModSeq, MoveResult, PartInfo, Result, Sasl, SearchCriteria,
     SelectOptions, SelectedMailbox, StoreOp, StoreResult, Uid, UidSet, UidValidity,
 };
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::Notify;
 
 use crate::supervisor::{AccountSettings, ConnectorFactory};
+use crate::{AccessTokens, TokenError, TokenFuture};
 
 #[derive(Debug, Clone)]
 pub struct FakeMsg {
@@ -207,6 +209,8 @@ pub struct FakeServer {
     /// The password a login must present; any when `None`.
     pub password: Option<String>,
     pub logins: usize,
+    /// What each [`FakeLogin`] presented: mechanism and password or token.
+    pub presented: Vec<(Sasl, String)>,
     changed: Arc<Notify>,
 }
 
@@ -288,6 +292,7 @@ pub fn server(caps: &[&str]) -> Shared {
         full_fetch_gauge: None,
         password: None,
         logins: 0,
+        presented: Vec::new(),
         changed: Arc::new(Notify::new()),
     }))
 }
@@ -1013,7 +1018,8 @@ impl ConnectorFactory for FakeConnector {
 }
 
 /// One fake server per account, by IMAP username; a login must present
-/// the server's [`FakeServer::password`] when it has one.
+/// the server's [`FakeServer::password`] when it has one, and an XOAUTH2
+/// login needs `AUTH=XOAUTH2` advertised.
 #[derive(Clone, Default)]
 pub struct FakeAccounts(pub Arc<Mutex<BTreeMap<String, Shared>>>);
 
@@ -1028,6 +1034,7 @@ impl FakeAccounts {
 
 pub struct FakeLogin {
     connector: FakeConnector,
+    sasl: Sasl,
     password: String,
 }
 
@@ -1035,7 +1042,14 @@ impl Connector for FakeLogin {
     type Session = FakeSession;
 
     async fn connect(&self) -> Result<FakeSession> {
-        let expected = lock(&self.connector.0).password.clone();
+        let expected = {
+            let mut server = lock(&self.connector.0);
+            server.presented.push((self.sasl, self.password.clone()));
+            if self.sasl == Sasl::XOAuth2 && !server.caps.iter().any(|c| c == "AUTH=XOAUTH2") {
+                return Err(Error::Unsupported("XOAUTH2"));
+            }
+            server.password.clone()
+        };
         if expected.is_some_and(|p| p != self.password) {
             lock(&self.connector.0).logins += 1;
             return Err(Error::Auth("wrong password".into()));
@@ -1057,7 +1071,49 @@ impl ConnectorFactory for FakeAccounts {
             .expect("a fake server for the account");
         FakeLogin {
             connector: FakeConnector(server),
+            sasl: account.sasl(),
             password: account.password.expose().to_owned(),
         }
+    }
+}
+
+/// Access tokens `token-<n>`, `n` counting the forced refreshes so far as
+/// a provider cache would; every answer `Revoked` once `revoked` is set.
+#[derive(Default)]
+pub struct FakeTokens {
+    pub revoked: AtomicBool,
+    /// Every request: account, refresh token, force.
+    calls: Mutex<Vec<(Option<AccountId>, String, bool)>>,
+}
+
+impl FakeTokens {
+    pub fn calls(&self) -> Vec<(Option<AccountId>, String, bool)> {
+        self.calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl AccessTokens for FakeTokens {
+    fn access_token<'a>(
+        &'a self,
+        account: Option<AccountId>,
+        refresh_token: &'a Secret,
+        force: bool,
+    ) -> TokenFuture<'a> {
+        let result = {
+            let mut calls = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
+            calls.push((account, refresh_token.expose().to_owned(), force));
+            if self.revoked.load(Ordering::SeqCst) {
+                Err(TokenError::Revoked(
+                    "Token has been expired or revoked.".to_owned(),
+                ))
+            } else {
+                let forced = calls.iter().filter(|(_, _, force)| *force).count();
+                Ok(Secret::new(format!("token-{forced}")))
+            }
+        };
+        Box::pin(async move { result })
     }
 }

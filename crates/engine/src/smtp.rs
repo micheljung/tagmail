@@ -15,13 +15,15 @@ use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
 use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
 use lettre::transport::smtp::extension::{ClientId, Extension, MailBodyParameter, MailParameter};
 use tagmail_api_core::BoxFuture;
+use tagmail_api_core::dto::AuthMethod;
 use tagmail_core::AccountId;
 use tagmail_imap::{Password, Security};
 use tagmail_store::Sealed;
 use tagmail_store::rusqlite::OptionalExtension;
 
+use crate::AccessTokens;
 use crate::error::{CLOSED, CONNECT_FAILED, Error, PROTOCOL_FAILED, Result, TIMED_OUT, TLS_FAILED};
-use crate::supervisor::Stores;
+use crate::supervisor::{Stores, oauth_token};
 
 /// Timeout of a submission, plus [`MIN_RATE`] for the message itself.
 pub const SMTP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -30,6 +32,25 @@ const MIN_RATE: u64 = 32 * 1024;
 /// Message bytes handed to the connection at a time.
 const CHUNK: usize = 64 * 1024;
 
+/// How the SMTP login proves identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SmtpAuth {
+    /// PLAIN or LOGIN with the account password.
+    #[default]
+    Password,
+    /// XOAUTH2; `password` carries the OAuth access token.
+    XOAuth2,
+}
+
+impl From<AuthMethod> for SmtpAuth {
+    fn from(method: AuthMethod) -> SmtpAuth {
+        match method {
+            AuthMethod::Password => SmtpAuth::Password,
+            AuthMethod::OauthGoogle => SmtpAuth::XOAuth2,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SmtpServer {
     pub host: String,
@@ -37,6 +58,7 @@ pub struct SmtpServer {
     pub security: Security,
     pub username: String,
     pub password: Password,
+    pub auth: SmtpAuth,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +66,8 @@ pub struct SmtpError {
     /// The server rejected the message for good (5xx); retrying will not
     /// help.
     pub permanent: bool,
+    /// The server refused the login.
+    pub auth: bool,
     pub message: String,
 }
 
@@ -80,6 +104,7 @@ pub struct LettreSender {
 fn permanent(message: String) -> SmtpError {
     SmtpError {
         permanent: true,
+        auth: false,
         message,
     }
 }
@@ -87,6 +112,7 @@ fn permanent(message: String) -> SmtpError {
 fn smtp(e: lettre::transport::smtp::Error) -> SmtpError {
     SmtpError {
         permanent: e.is_permanent(),
+        auth: false,
         message: e.to_string(),
     }
 }
@@ -110,6 +136,7 @@ fn coarse(e: lettre::transport::smtp::Error) -> SmtpError {
     };
     SmtpError {
         permanent: false,
+        auth: false,
         message: category.to_owned(),
     }
 }
@@ -186,9 +213,14 @@ async fn login(
         conn.starttls(tls()?, &hello).await.map_err(error)?;
     }
     let credentials = Credentials::new(server.username, server.password.expose().to_owned());
-    conn.auth(&[Mechanism::Plain, Mechanism::Login], &credentials)
-        .await
-        .map_err(error)?;
+    let mechanisms: &[Mechanism] = match server.auth {
+        SmtpAuth::Password => &[Mechanism::Plain, Mechanism::Login],
+        SmtpAuth::XOAuth2 => &[Mechanism::Xoauth2],
+    };
+    conn.auth(mechanisms, &credentials).await.map_err(|e| {
+        let auth = e.is_permanent();
+        SmtpError { auth, ..error(e) }
+    })?;
     Ok(conn)
 }
 
@@ -294,6 +326,7 @@ impl SmtpSender for LettreSender {
                 .unwrap_or_else(|_| {
                     Err(SmtpError {
                         permanent: false,
+                        auth: false,
                         message: "the SMTP server timed out".to_owned(),
                     })
                 })
@@ -301,14 +334,20 @@ impl SmtpSender for LettreSender {
     }
 }
 
-/// An account's SMTP settings with the decrypted password.
-pub async fn load_server(stores: &Stores, id: AccountId) -> Result<SmtpServer> {
+/// An account's SMTP settings with the decrypted password, or for an
+/// OAuth account an access token from `tokens` (`force`: refreshed).
+pub async fn load_server(
+    stores: &Stores,
+    tokens: Option<&dyn AccessTokens>,
+    id: AccountId,
+    force: bool,
+) -> Result<SmtpServer> {
     let row = stores
         .config
         .read(move |c| {
             Ok(c.query_row(
-                "SELECT smtp_host, smtp_port, smtp_tls, username, secret_ct, secret_nonce \
-                 FROM account WHERE id = ?1",
+                "SELECT smtp_host, smtp_port, smtp_tls, username, secret_ct, secret_nonce, \
+                 auth_method FROM account WHERE id = ?1",
                 [id.0],
                 |r| {
                     Ok((
@@ -320,28 +359,39 @@ pub async fn load_server(stores: &Stores, id: AccountId) -> Result<SmtpServer> {
                             ciphertext: r.get(4)?,
                             nonce: r.get(5)?,
                         },
+                        r.get::<_, String>(6)?,
                     ))
                 },
             )
             .optional()?)
         })
         .await?;
-    let (host, port, tls, username, sealed) = row.ok_or(Error::NoAccount(id.0))?;
+    let (host, port, tls, username, sealed, auth_method) = row.ok_or(Error::NoAccount(id.0))?;
+    let auth_method = AuthMethod::parse(&auth_method)
+        .ok_or_else(|| Error::InvalidAccount(format!("auth_method {auth_method:?}")))?;
     let security = match tls.as_str() {
         "tls" => Security::Tls,
         "starttls" => Security::StartTls,
         other => return Err(Error::InvalidAccount(format!("smtp_tls {other:?}"))),
     };
-    let password = stores
+    let secret = stores
         .vault
         .open(id, &sealed)
         .map_err(tagmail_store::Error::from)?;
+    let password = match auth_method {
+        AuthMethod::Password => Password::new(secret.as_str()),
+        AuthMethod::OauthGoogle => {
+            let refresh_token = tagmail_api_core::Secret::new(secret.as_str().to_owned());
+            oauth_token(tokens, Some(id), &refresh_token, force).await?
+        }
+    };
     Ok(SmtpServer {
         host,
         port,
         security,
         username,
-        password: Password::new(password.as_str()),
+        password,
+        auth: SmtpAuth::from(auth_method),
     })
 }
 
@@ -359,6 +409,7 @@ mod tests {
             security: Security::Tls,
             username: "u".to_owned(),
             password: Password::new("p"),
+            auth: SmtpAuth::Password,
         }
     }
 
@@ -412,5 +463,43 @@ mod tests {
         ]);
         let message = check(port).await;
         assert!(message.contains("bad credentials"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn xoauth2_sends_the_bearer_initial_response() {
+        use base64::Engine as _;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            writer.write_all(b"220 mail ready\r\n").unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            writer
+                .write_all(b"250-mail\r\n250 AUTH XOAUTH2\r\n")
+                .unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            tx.send(line.clone()).unwrap();
+            writer.write_all(b"235 2.7.0 accepted\r\n").unwrap();
+            line.clear();
+            let _ = reader.read_line(&mut line);
+            let _ = writer.write_all(b"221 bye\r\n");
+        });
+        let sender = LettreSender {
+            insecure_plaintext: true,
+        };
+        let mut s = server(port);
+        s.username = "me@gmail.com".to_owned();
+        s.password = Password::new("tok");
+        s.auth = SmtpAuth::XOAuth2;
+        sender.check(s).await.unwrap();
+        let line = rx.recv().unwrap();
+        let expected = base64::engine::general_purpose::STANDARD
+            .encode("user=me@gmail.com\x01auth=Bearer tok\x01\x01");
+        assert_eq!(line.trim_end(), format!("AUTH XOAUTH2 {expected}"));
     }
 }

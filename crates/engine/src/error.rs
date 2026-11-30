@@ -13,6 +13,8 @@ pub enum Error {
     /// The account's IMAP connection cannot take work now.
     #[error("{0}")]
     Unavailable(String),
+    #[error(transparent)]
+    Token(#[from] crate::TokenError),
     #[error("stopped")]
     Stopped,
 }

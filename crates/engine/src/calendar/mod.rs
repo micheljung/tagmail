@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tagmail_api_core::calendar_dto::{
     CaldavDiscoveryDto, CaldavStatusDto, CalendarDto, SchedulingDto,
 };
+use tagmail_api_core::dto::AuthMethod;
 use tagmail_api_core::{BoxFuture, CalendarError, CalendarService};
 use tagmail_core::AccountId;
 use tagmail_dav::{
@@ -332,6 +333,13 @@ pub(crate) async fn load(stores: &Stores, id: AccountId) -> Result<Option<CalAcc
         ),
         _ => {
             let imap = load_account(stores, id).await?;
+            if imap.auth_method != AuthMethod::Password {
+                // The sealed secret is an OAuth refresh token, no password.
+                return Err(Error::InvalidAccount(
+                    "CalDAV of a Google sign-in account needs its own username and password"
+                        .to_owned(),
+                ));
+            }
             (
                 imap.username,
                 Zeroizing::new(imap.password.expose().to_owned()),

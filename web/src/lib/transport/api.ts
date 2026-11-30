@@ -33,6 +33,11 @@ import type {
 	LabelDto,
 	MailboxDto,
 	MessageDto,
+	OauthFinishDto,
+	OauthFinishedDto,
+	OauthProvidersDto,
+	OauthStartDto,
+	OauthStartedDto,
 	PairingCodeDto,
 	PasskeyChallengeDto,
 	PasskeyDto,
@@ -432,6 +437,21 @@ export class Api {
 
 	createAccount(account: NewAccountDto): Promise<AccountDto> {
 		return this.#post<AccountDto>('/api/accounts', account);
+	}
+
+	/** Which sign-in providers the server has configured. */
+	oauthProviders(): Promise<OauthProvidersDto> {
+		return this.#json<OauthProvidersDto>('/api/oauth/providers');
+	}
+
+	/** Answers where to send the browser: a new account (`email`) or a reconnect (`accountId`). */
+	startGoogleOauth(start: OauthStartDto): Promise<OauthStartedDto> {
+		return this.#post<OauthStartedDto>('/api/oauth/google/start', start);
+	}
+
+	/** Trades the redirect's `code` and `state` for tokens; creates or repairs the account. */
+	finishGoogleOauth(finish: OauthFinishDto): Promise<OauthFinishedDto> {
+		return this.#post<OauthFinishedDto>('/api/oauth/google/finish', finish);
 	}
 
 	/** Connects with unsaved settings; nothing is stored. */

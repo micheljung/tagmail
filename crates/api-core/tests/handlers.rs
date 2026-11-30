@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tagmail_api_core::dto::{
-    AccountDto, AccountStateDto, AccountTestDto, ChangeDto, ChangeOpDto, EntityDto, LabelDto,
-    MailboxDto, SpecialUseDto, TestStepDto, ThreadRowDto,
+    AccountDto, AccountStateDto, AccountTestDto, AuthMethod, ChangeDto, ChangeOpDto, EntityDto,
+    LabelDto, MailboxDto, SpecialUseDto, TestStepDto, ThreadRowDto,
 };
 use tagmail_api_core::events::COALESCE;
 use tagmail_api_core::id_index;
@@ -308,6 +308,7 @@ fn account_dto(s: &AccountSummary, a: &NewAccount) -> AccountDto {
         max_connections: a.max_connections,
         email: s.email.clone(),
         status: AccountStateDto::parse(&s.status).unwrap(),
+        auth_method: a.auth_method,
     }
 }
 
@@ -858,6 +859,53 @@ async fn moving_the_connection_needs_the_password_again() {
             .status,
         404
     );
+}
+
+#[tokio::test]
+async fn oauth_accounts_refuse_a_password_and_a_moved_connection() {
+    let (api, registry) = api(MemStore::default());
+    post(&api, "/api/accounts", &account_json()).await;
+    api.store().accounts.lock().unwrap()[0].1.auth_method = AuthMethod::OauthGoogle;
+    for body in [
+        json!({ "password": "hunter3" }),
+        json!({ "password": "hunter3", "imapHost": "imap2.example.com" }),
+        json!({ "imapHost": "evil.example.net" }),
+        json!({ "username": "other@example.com" }),
+    ] {
+        for (method, path) in [
+            (Method::Patch, "/api/accounts/1"),
+            (Method::Post, "/api/accounts/1/test"),
+        ] {
+            let resp = send(&api, method, path, &body).await;
+            assert_eq!(resp.status, 400, "{path} {body}");
+            assert_eq!(json_body(&resp)["error"], json!("bad_request"));
+        }
+    }
+    assert!(registry.updated.lock().unwrap().is_empty());
+    assert!(registry.tested.lock().unwrap().is_empty());
+    let (hunter, host) = {
+        let accounts = api.store().accounts.lock().unwrap();
+        (
+            accounts[0].1.password.expose().to_owned(),
+            accounts[0].1.imap_host.clone(),
+        )
+    };
+    assert_eq!(
+        (hunter.as_str(), host.as_str()),
+        ("hunter2", "imap.example.com")
+    );
+    // Fields that do not carry the token still change.
+    let resp = patch(&api, "/api/accounts/1", &json!({ "name": "Mail" })).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(json_body(&resp)["authMethod"], json!("oauth_google"));
+    // The auth method cannot be changed through PATCH.
+    let resp = patch(
+        &api,
+        "/api/accounts/1",
+        &json!({ "authMethod": "password" }),
+    )
+    .await;
+    assert_eq!(resp.status, 400);
 }
 
 #[tokio::test]

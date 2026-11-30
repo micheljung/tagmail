@@ -34,8 +34,8 @@ pub const GLOBAL: Rate = Rate {
     burst: 600,
     refill: Duration::from_millis(100),
 };
-/// Account tests log in to arbitrary servers: 10 a minute in all (the
-/// API is owner-only, so one bucket).
+/// Account tests and finished Google sign-ins log in to mail servers: 10 a
+/// minute in all (the API is owner-only, so one bucket).
 pub const ACCOUNT_TESTS: Rate = Rate {
     burst: 10,
     refill: Duration::from_secs(6),

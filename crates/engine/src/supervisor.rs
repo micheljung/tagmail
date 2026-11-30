@@ -7,21 +7,21 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use tagmail_api_core::dto::{AccountTestDto, LabelDto, TestStepDto, TlsMode};
+use tagmail_api_core::dto::{AccountTestDto, AuthMethod, LabelDto, TestStepDto, TlsMode};
 use tagmail_api_core::ops_dto::{
     LabelChangeDto, LabelJobDto, LabelPatchDto, NewLabelDto, OpDto, OpStatusDto,
 };
 use tagmail_api_core::{
     AccountRegistry, BoxFuture, ChangeFeed, FetchRawError, NewAccount, OpRequest, RuntimeStatus,
-    Submitted, WriteResult, WriteService,
+    Secret, Submitted, WriteResult, WriteService,
 };
 use tagmail_core::{AccountId, MessageRowId};
 use tagmail_imap::{
     Capabilities, CapabilityOverride, Connector, IdleStop, ImapSession, Password, Pool, PoolConfig,
-    Pooled, Security, SelectOptions, ServerConfig,
+    Pooled, Sasl, Security, SelectOptions, ServerConfig,
 };
 use tagmail_store::rusqlite::OptionalExtension;
 use tagmail_store::{
@@ -39,8 +39,9 @@ use crate::jobs::{JobFuture, Jobs, Priority, erase};
 use crate::overlay::Overlays;
 use crate::probe::{self, ProbeState};
 use crate::raw;
-use crate::smtp::{LettreSender, SmtpSender, SmtpServer};
+use crate::smtp::{LettreSender, SmtpAuth, SmtpSender, SmtpServer};
 use crate::sync::{self, Progress};
+use crate::{AccessTokens, TokenError};
 
 /// Compressed size of the raw message cache before LRU eviction.
 pub const DEFAULT_RAW_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -131,8 +132,21 @@ pub struct AccountSettings {
     pub port: u16,
     pub security: Security,
     pub username: String,
+    /// The password; for OAuth accounts the refresh token as loaded, and
+    /// the access token in the settings a [`ConnectorFactory`] is given.
     pub password: Password,
+    pub auth_method: AuthMethod,
     pub max_connections: usize,
+}
+
+impl AccountSettings {
+    /// The SASL mechanism `password` is for.
+    pub fn sasl(&self) -> Sasl {
+        match self.auth_method {
+            AuthMethod::Password => Sasl::Password,
+            AuthMethod::OauthGoogle => Sasl::XOAuth2,
+        }
+    }
 }
 
 /// Builds the IMAP connector of an account.
@@ -167,7 +181,104 @@ impl ConnectorFactory for ImapConnectorFactory {
             a.password.clone(),
         );
         config.capability_override = self.capability_override.clone();
+        config.sasl = a.sasl();
         config
+    }
+}
+
+/// Logs an account in: a password account with its factory's connector;
+/// an OAuth account fetches an access token before each login and, when
+/// the server rejects it, forces one refresh and tries once more before
+/// the pool's authentication backoff applies.
+pub(crate) enum Login<F: ConnectorFactory> {
+    Password(F::Connector),
+    OAuth {
+        factory: Arc<F>,
+        /// `password` is ignored: each login puts the access token there.
+        settings: AccountSettings,
+        refresh_token: Secret,
+        tokens: Option<Arc<dyn AccessTokens>>,
+    },
+}
+
+impl<F: ConnectorFactory> Login<F> {
+    fn new(
+        factory: &Arc<F>,
+        settings: AccountSettings,
+        tokens: Option<Arc<dyn AccessTokens>>,
+    ) -> Login<F> {
+        match settings.auth_method {
+            AuthMethod::Password => Login::Password(factory.connector(&settings)),
+            AuthMethod::OauthGoogle => Login::OAuth {
+                refresh_token: Secret::new(settings.password.expose().to_owned()),
+                factory: factory.clone(),
+                settings,
+                tokens,
+            },
+        }
+    }
+}
+
+/// An access token from `tokens`, or [`TokenError::NotConfigured`].
+pub(crate) async fn oauth_token(
+    tokens: Option<&dyn AccessTokens>,
+    account: Option<AccountId>,
+    refresh_token: &Secret,
+    force: bool,
+) -> Result<Password, TokenError> {
+    let tokens = tokens.ok_or(TokenError::NotConfigured)?;
+    let token = tokens.access_token(account, refresh_token, force).await?;
+    Ok(Password::new(token.expose()))
+}
+
+/// A token failure as a login error: a revoked grant or a missing OAuth
+/// client is an authentication failure (backoff, shown in the status),
+/// a provider outage a temporary one.
+fn token_login_error(e: TokenError) -> tagmail_imap::Error {
+    match e {
+        TokenError::Unavailable(_) => tagmail_imap::Error::Unavailable(e.to_string()),
+        TokenError::Revoked(_) | TokenError::NotConfigured => {
+            tagmail_imap::Error::Auth(e.to_string())
+        }
+    }
+}
+
+impl<F: ConnectorFactory> Connector for Login<F> {
+    type Session = Session<F>;
+
+    async fn connect(&self) -> tagmail_imap::Result<Session<F>> {
+        let (factory, settings, refresh_token, tokens) = match self {
+            Login::Password(connector) => return connector.connect().await,
+            Login::OAuth {
+                factory,
+                settings,
+                refresh_token,
+                tokens,
+            } => (factory, settings, refresh_token, tokens.as_deref()),
+        };
+        let connector = |token: Password| {
+            let mut settings = settings.clone();
+            settings.password = token;
+            factory.connector(&settings)
+        };
+        let id = Some(settings.id);
+        let token = oauth_token(tokens, id, refresh_token, false)
+            .await
+            .map_err(token_login_error)?;
+        match connector(token).connect().await {
+            Err(tagmail_imap::Error::Auth(text)) => {
+                tracing::info!(
+                    account = settings.id.0,
+                    reason = %text,
+                    "XOAUTH2 login refused, retrying with a refreshed access token"
+                );
+                let token = oauth_token(tokens, id, refresh_token, true)
+                    .await
+                    .map_err(token_login_error)?;
+                connector(token).connect().await
+            }
+            other => other,
+        }
     }
 }
 
@@ -229,7 +340,7 @@ pub async fn load_account(stores: &Stores, id: AccountId) -> Result<AccountSetti
         .read(move |c| {
             Ok(c.query_row(
                 "SELECT imap_host, imap_port, imap_tls, username, secret_ct, secret_nonce, \
-                 max_connections FROM account WHERE id = ?1",
+                 max_connections, auth_method FROM account WHERE id = ?1",
                 [id.0],
                 |r| {
                     Ok((
@@ -242,13 +353,17 @@ pub async fn load_account(stores: &Stores, id: AccountId) -> Result<AccountSetti
                             nonce: r.get(5)?,
                         },
                         r.get::<_, u8>(6)?,
+                        r.get::<_, String>(7)?,
                     ))
                 },
             )
             .optional()?)
         })
         .await?;
-    let (host, port, tls, username, sealed, max_connections) = row.ok_or(Error::NoAccount(id.0))?;
+    let (host, port, tls, username, sealed, max_connections, auth_method) =
+        row.ok_or(Error::NoAccount(id.0))?;
+    let auth_method = AuthMethod::parse(&auth_method)
+        .ok_or_else(|| Error::InvalidAccount(format!("auth_method {auth_method:?}")))?;
     let security = match tls.as_str() {
         "tls" => Security::Tls,
         "starttls" => Security::StartTls,
@@ -265,6 +380,7 @@ pub async fn load_account(stores: &Stores, id: AccountId) -> Result<AccountSetti
         security,
         username,
         password: Password::new(password.as_str()),
+        auth_method,
         max_connections: usize::from(max_connections),
     })
 }
@@ -386,7 +502,9 @@ struct Handle<S> {
 
 pub(crate) struct Inner<F: ConnectorFactory> {
     pub(crate) config: EngineConfig,
-    factory: F,
+    factory: Arc<F>,
+    /// Access tokens of OAuth accounts; see [`Engine::with_tokens`].
+    tokens: OnceLock<Arc<dyn AccessTokens>>,
     pub(crate) stores: Stores,
     accounts: Mutex<HashMap<AccountId, Handle<Session<F>>>>,
     pub(crate) runtime: tokio::runtime::Handle,
@@ -468,7 +586,8 @@ impl<F: ConnectorFactory> Engine<F> {
         }
         let engine = Engine {
             inner: Arc::new(Inner {
-                factory,
+                factory: Arc::new(factory),
+                tokens: OnceLock::new(),
                 stores,
                 accounts: Mutex::new(HashMap::new()),
                 runtime: tokio::runtime::Handle::current(),
@@ -506,6 +625,22 @@ impl<F: ConnectorFactory> Engine<F> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some((stop, task));
         engine
+    }
+
+    /// Logs OAuth accounts in with access tokens from `tokens`. Call it
+    /// before starting accounts; a second call keeps the first provider.
+    /// Without one, OAuth accounts fail to log in.
+    #[must_use]
+    pub fn with_tokens(self, tokens: Arc<dyn AccessTokens>) -> Engine<F> {
+        if self.inner.tokens.set(tokens).is_err() {
+            tracing::warn!("an access token provider is already set; keeping it");
+        }
+        self
+    }
+
+    /// The access token provider, if any.
+    pub(crate) fn tokens(&self) -> Option<&dyn AccessTokens> {
+        self.inner.tokens.get().map(|t| &**t)
     }
 
     /// Syncs every mailbox of the account soon, e.g. after a Sent copy.
@@ -968,13 +1103,32 @@ impl<F: ConnectorFactory> Engine<F> {
 
     /// Logs in to IMAP (CAPABILITY, LIST) and SMTP with unsaved settings.
     async fn test_settings(&self, settings: NewAccount) -> AccountTestDto {
+        let password = match settings.auth_method {
+            AuthMethod::Password => Ok(Password::new(settings.password.expose())),
+            AuthMethod::OauthGoogle => {
+                oauth_token(self.tokens(), None, &settings.password, true).await
+            }
+        };
+        let password = match password {
+            Ok(password) => password,
+            Err(e) => {
+                let failed = step(Some(e.to_string()), 0);
+                return AccountTestDto {
+                    imap: failed.clone(),
+                    smtp: failed,
+                    capabilities: Vec::new(),
+                    mailboxes: None,
+                };
+            }
+        };
         let imap_settings = AccountSettings {
             id: AccountId(0),
             host: settings.imap_host.clone(),
             port: settings.imap_port,
             security: security(settings.imap_tls),
             username: settings.username.clone(),
-            password: Password::new(settings.password.expose()),
+            password: password.clone(),
+            auth_method: settings.auth_method,
             max_connections: 1,
         };
         let connector = self.inner.factory.connector(&imap_settings);
@@ -998,7 +1152,8 @@ impl<F: ConnectorFactory> Engine<F> {
             port: settings.smtp_port,
             security: security(settings.smtp_tls),
             username: settings.username,
-            password: Password::new(settings.password.expose()),
+            password,
+            auth: SmtpAuth::from(settings.auth_method),
         };
         let started = Instant::now();
         let smtp = tokio::time::timeout(TEST_TIMEOUT, self.inner.smtp.check(server)).await;
@@ -1384,7 +1539,7 @@ async fn run_account<F: ConnectorFactory>(
     }
     let reserved = inner.budget.reserve(id, settings.max_connections);
     let pool = Pool::new(
-        inner.factory.connector(&settings),
+        Login::new(&inner.factory, settings, inner.tokens.get().cloned()),
         PoolConfig {
             max_connections: reserved.cap,
             ..inner.config.pool.clone()

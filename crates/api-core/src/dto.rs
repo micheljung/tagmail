@@ -195,6 +195,34 @@ impl TlsMode {
     }
 }
 
+/// `account.auth_method`: what the account's sealed secret is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMethod {
+    /// The IMAP/SMTP password.
+    #[default]
+    Password,
+    /// The refresh token of a Google OAuth2 grant.
+    OauthGoogle,
+}
+
+impl AuthMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuthMethod::Password => "password",
+            AuthMethod::OauthGoogle => "oauth_google",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "password" => Some(AuthMethod::Password),
+            "oauth_google" => Some(AuthMethod::OauthGoogle),
+            _ => None,
+        }
+    }
+}
+
 /// `account.status`. Only `active` accounts sync; `deleting` is set by
 /// `DELETE /api/accounts/{id}` until the purge finishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -281,6 +309,9 @@ pub struct AccountDto {
     /// Primary sender address; `null` until the owner enters one.
     pub email: Option<String>,
     pub status: AccountStateDto,
+    /// Absent in data written before OAuth support: `password`.
+    #[serde(default)]
+    pub auth_method: AuthMethod,
 }
 
 /// `GET /api/accounts`.
@@ -323,6 +354,67 @@ impl std::fmt::Debug for AccountPatchDto {
             .field("status", &self.status)
             .finish_non_exhaustive()
     }
+}
+
+/// `GET /api/oauth/providers`: which sign-in providers are configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct OauthProvidersDto {
+    pub google: bool,
+}
+
+/// `POST /api/oauth/google/start` body. With `account_id` the flow
+/// reconnects that account (the other fields are ignored); without it
+/// `email` is required and a new account is created on finish.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(optional_fields)]
+pub struct OauthStartDto {
+    pub account_id: Option<i64>,
+    pub email: Option<String>,
+    pub name: Option<String>,
+    pub display_name: Option<String>,
+}
+
+/// `POST /api/oauth/google/start` answer: where to send the browser.
+#[derive(Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct OauthStartedDto {
+    /// Carries the PKCE challenge and `state`; not a secret itself but
+    /// kept out of `Debug` to stay out of logs.
+    pub url: String,
+}
+
+impl std::fmt::Debug for OauthStartedDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OauthStartedDto")
+            .field("url", &"<redacted>")
+            .finish()
+    }
+}
+
+/// `POST /api/oauth/google/finish` body: the redirect's query.
+#[derive(Clone, PartialEq, Eq, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OauthFinishDto {
+    pub code: String,
+    pub state: String,
+}
+
+impl std::fmt::Debug for OauthFinishDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OauthFinishDto")
+            .field("code", &"<redacted>")
+            .field("state", &"<redacted>")
+            .finish()
+    }
+}
+
+/// `POST /api/oauth/google/finish` answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct OauthFinishedDto {
+    pub account_id: i64,
 }
 
 /// One step of an account test.

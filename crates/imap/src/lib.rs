@@ -46,7 +46,7 @@ pub use fetch::{WINDOW, windows_newest_first};
 pub use pool::{Connector, DEFAULT_MAX_CONNECTIONS, MAX_CONNECTIONS, Pool, PoolConfig, Pooled};
 pub use session::{
     BODY_CHUNK, DEFAULT_IDLE_RENEW, ImapSession, MAX_IDLE_RENEW, MAX_RESPONSE_SIZE, Password,
-    SEARCH_CHUNK, ServerConfig, TokioSession,
+    SEARCH_CHUNK, Sasl, ServerConfig, TokioSession,
 };
 pub use tagmail_core::SpecialUse;
 pub use tls::{Security, client_config};

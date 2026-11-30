@@ -8,7 +8,8 @@
 		errors = {},
 		test = null,
 		creating = false,
-		passwordRequired = false
+		passwordRequired = false,
+		oauth = false
 	}: {
 		form: AccountForm;
 		/** Messages by field name, from a 422 answer. */
@@ -18,6 +19,8 @@
 		creating?: boolean;
 		/** An existing account whose server or username changed. */
 		passwordRequired?: boolean;
+		/** A Google account: it signs in with a token, so there is no password. */
+		oauth?: boolean;
 	} = $props();
 
 	let emailEdited = $state(false);
@@ -51,6 +54,7 @@
 		<span>Username</span>
 		<input
 			value={form.username}
+			readonly={oauth}
 			oninput={(e) => setUsername(e.currentTarget.value)}
 			required
 			autocomplete="off"
@@ -58,20 +62,24 @@
 		/>
 		{#if errors.username}<em role="alert">{errors.username}</em>{/if}
 	</label>
-	<label>
-		<span>Password</span>
-		<input
-			type="password"
-			bind:value={form.password}
-			required={creating || passwordRequired}
-			placeholder={creating ? '' : 'Unchanged'}
-			autocomplete="new-password"
-		/>
-		{#if passwordRequired}
-			<small>Re-enter the password when the server or username changes</small>
-		{/if}
-		{#if errors.password}<em role="alert">{errors.password}</em>{/if}
-	</label>
+	{#if oauth}
+		<p class="wide signed-in">Signed in with Google</p>
+	{:else}
+		<label>
+			<span>Password</span>
+			<input
+				type="password"
+				bind:value={form.password}
+				required={creating || passwordRequired}
+				placeholder={creating ? '' : 'Unchanged'}
+				autocomplete="new-password"
+			/>
+			{#if passwordRequired}
+				<small>Re-enter the password when the server or username changes</small>
+			{/if}
+			{#if errors.password}<em role="alert">{errors.password}</em>{/if}
+		</label>
+	{/if}
 	<label>
 		<span>Send as (email address)</span>
 		<input
@@ -96,6 +104,7 @@
 			<span>Server</span>
 			<input
 				bind:value={form.imapHost}
+				readonly={oauth}
 				required
 				placeholder="imap.example.com"
 				spellcheck="false"
@@ -104,12 +113,13 @@
 		</label>
 		<label class="port">
 			<span>Port</span>
-			<input type="number" min="1" max="65535" bind:value={form.imapPort} required />
+			<input type="number" min="1" max="65535" bind:value={form.imapPort} readonly={oauth} required />
 		</label>
 		<label class="port">
 			<span>Security</span>
 			<select
 				value={form.imapTls}
+				disabled={oauth}
 				onchange={(e) => setTls('imap', e.currentTarget.value as TlsMode)}
 				aria-label="IMAP security"
 			>
@@ -124,6 +134,7 @@
 			<span>Server</span>
 			<input
 				bind:value={form.smtpHost}
+				readonly={oauth}
 				required
 				placeholder="smtp.example.com"
 				spellcheck="false"
@@ -132,12 +143,13 @@
 		</label>
 		<label class="port">
 			<span>Port</span>
-			<input type="number" min="1" max="65535" bind:value={form.smtpPort} required />
+			<input type="number" min="1" max="65535" bind:value={form.smtpPort} readonly={oauth} required />
 		</label>
 		<label class="port">
 			<span>Security</span>
 			<select
 				value={form.smtpTls}
+				disabled={oauth}
 				onchange={(e) => setTls('smtp', e.currentTarget.value as TlsMode)}
 				aria-label="SMTP security"
 			>
@@ -197,6 +209,12 @@
 		background: var(--surface-2);
 		color: var(--ink);
 		font-size: 14px;
+	}
+
+	.signed-in {
+		margin: 0;
+		color: var(--muted);
+		font-size: 13px;
 	}
 
 	small {

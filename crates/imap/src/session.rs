@@ -211,6 +211,17 @@ pub const DEFAULT_IDLE_RENEW: Duration = Duration::from_secs(25 * 60);
 /// `UID SEARCH ALL` is split into UID ranges of this size.
 pub const SEARCH_CHUNK: u32 = 100_000;
 
+/// How [`ServerConfig`] authenticates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sasl {
+    /// `AUTHENTICATE PLAIN` or `LOGIN` with the password.
+    #[default]
+    Password,
+    /// `AUTHENTICATE XOAUTH2`; [`ServerConfig::password`] holds the OAuth2
+    /// access token.
+    XOAuth2,
+}
+
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub host: String,
@@ -218,6 +229,7 @@ pub struct ServerConfig {
     pub security: Security,
     pub username: String,
     pub password: Password,
+    pub sasl: Sasl,
     /// `None` uses [`tls::client_config`] with the Mozilla roots.
     pub tls: Option<Arc<ClientConfig>>,
     pub capability_override: CapabilityOverride,
@@ -243,6 +255,7 @@ impl ServerConfig {
             security,
             username: username.into(),
             password,
+            sasl: Sasl::Password,
             tls: None,
             capability_override: CapabilityOverride::default(),
             max_response_size: MAX_RESPONSE_SIZE,
@@ -374,7 +387,19 @@ impl TokioSession {
     async fn authenticate(&mut self, config: &ServerConfig) -> Result<()> {
         let user = config.username.as_str();
         let pass = config.password.expose();
-        let done = if self.caps.auth_plain() {
+        let done = if config.sasl == Sasl::XOAuth2 {
+            if !self.caps.auth_xoauth2() {
+                return Err(Error::Unsupported("server does not offer AUTH=XOAUTH2"));
+            }
+            let ir = format!("user={user}\x01auth=Bearer {pass}\x01\x01").into_bytes();
+            let sasl_ir = self.caps.sasl_ir();
+            let body = CommandBody::Authenticate {
+                mechanism: AuthMechanism::XOAuth2,
+                initial_response: sasl_ir.then(|| Secret::new(ir.clone().into())),
+            };
+            self.authenticate_exchange(body, (!sasl_ir).then_some(ir))
+                .await?
+        } else if self.caps.auth_plain() {
             let ir = format!("\0{user}\0{pass}").into_bytes();
             let sasl_ir = self.caps.sasl_ir();
             let body = CommandBody::Authenticate {

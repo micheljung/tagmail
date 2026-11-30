@@ -2,9 +2,17 @@
 	import { APP_NAME } from '#lib/document-title.ts';
 	import { accounts, toasts } from '#lib/stores/index.ts';
 	import { ApiError, api, type AccountTestDto } from '#lib/transport/index.ts';
+	import GoogleStart from '#lib/ui/GoogleStart.svelte';
 	import AccountFields from '#lib/ui/AccountFields.svelte';
 	import AccountMarker from '#lib/ui/AccountMarker.svelte';
-	import { emptyForm, newAccountOf, type AccountForm } from '#lib/ui/accountForm.ts';
+	import {
+		addModeOf,
+		emptyForm,
+		newAccountOf,
+		oauthStartOf,
+		type AccountForm,
+		type AddMode
+	} from '#lib/ui/accountForm.ts';
 	import { degradedText, phaseText } from '#lib/ui/accountStatus.ts';
 	import { errorText } from '#lib/ui/errors.ts';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -17,16 +25,24 @@
 	let form = $state<AccountForm>(emptyForm());
 	let errors = $state<Record<string, string>>({});
 	let error = $state<string | null>(null);
-	let busy = $state<'test' | 'save' | null>(null);
+	let busy = $state<'test' | 'save' | 'google' | null>(null);
+	let googleAvailable = $state(false);
+	let choice = $state<AddMode | null>(null);
 	let test = $state<AccountTestDto | null>(null);
 	/** The settings the last passing test used; saving needs a pass for the current ones. */
 	let testedWith = $state<string | null>(null);
 
 	const current = $derived(JSON.stringify(newAccountOf(form)));
 	const tested = $derived(testedWith === current);
+	const mode = $derived(addModeOf(googleAvailable, choice));
 
 	onMount(() => {
 		void accounts.load();
+		// Without the answer the password form stays the only way to add an account.
+		api
+			.oauthProviders()
+			.then((p) => (googleAvailable = p.google))
+			.catch(() => undefined);
 		const timer = setInterval(() => void accounts.load(), STATUS_POLL_MS);
 		return () => clearInterval(timer);
 	});
@@ -48,6 +64,20 @@
 			test = null;
 			failed(e);
 		} finally {
+			busy = null;
+		}
+	}
+
+	async function startGoogle(event: SubmitEvent) {
+		event.preventDefault();
+		busy = 'google';
+		errors = {};
+		error = null;
+		try {
+			const { url } = await api.startGoogleOauth(oauthStartOf(form));
+			window.location.assign(url);
+		} catch (e) {
+			failed(e);
 			busy = null;
 		}
 	}
@@ -117,7 +147,20 @@
 
 	<section aria-labelledby="add-title">
 		<h2 id="add-title">Add an account</h2>
-		{#if adding}
+		{#if adding && mode === 'google'}
+			<form class="add" onsubmit={startGoogle}>
+				<GoogleStart bind:form {errors} />
+				<div class="actions">
+					<button class="btn primary" type="submit" disabled={busy !== null}>
+						{busy === 'google' ? 'Redirecting…' : 'Sign in with Google'}
+					</button>
+					<button class="btn" type="button" onclick={() => (choice = 'password')}>
+						Use an app password instead
+					</button>
+					<button class="btn" type="button" onclick={() => (adding = false)}>Cancel</button>
+				</div>
+			</form>
+		{:else if adding}
 			<form class="add" onsubmit={save}>
 				<AccountFields bind:form {errors} {test} creating />
 				<div class="actions">
@@ -128,11 +171,22 @@
 						<Icon name="plus" size={16} />Add account
 					</button>
 					<button class="btn" type="button" onclick={() => (adding = false)}>Cancel</button>
+					{#if googleAvailable}
+						<button class="btn" type="button" onclick={() => (choice = 'google')}>
+							Sign in with Google instead
+						</button>
+					{/if}
 					{#if !tested}<span class="hint">Test the connection to add the account.</span>{/if}
 				</div>
 			</form>
 		{:else}
-			<button class="btn primary" onclick={() => (adding = true)}>
+			<button
+				class="btn primary"
+				onclick={() => {
+					choice = null;
+					adding = true;
+				}}
+			>
 				<Icon name="plus" size={16} />Add account
 			</button>
 		{/if}

@@ -102,6 +102,92 @@ async fn authenticate_plain_with_and_without_sasl_ir() {
     }
 }
 
+fn xoauth2_config() -> ServerConfig {
+    let mut cfg = ServerConfig::new("test", 0, Security::Plain, "u@x", Password::new("tok"));
+    cfg.sasl = crate::Sasl::XOAuth2;
+    cfg
+}
+
+// base64("user=u@x\x01auth=Bearer tok\x01\x01")
+const XOAUTH2_B64: &str = "dXNlcj11QHgBYXV0aD1CZWFyZXIgdG9rAQE=";
+
+#[tokio::test]
+async fn authenticate_xoauth2_with_sasl_ir() {
+    let steps = vec![
+        send(&["* OK ready"]),
+        cmd(
+            "CAPABILITY",
+            &[
+                "* CAPABILITY IMAP4rev1 AUTH=XOAUTH2 SASL-IR",
+                "{tag} OK done",
+            ],
+        ),
+        cmd(
+            &*format!("AUTHENTICATE XOAUTH2 {XOAUTH2_B64}").leak(),
+            &["{tag} OK logged in"],
+        ),
+        cmd("CAPABILITY", &["* CAPABILITY IMAP4rev1", "{tag} OK done"]),
+    ];
+    let (_s, server) = session(steps, &xoauth2_config()).await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn authenticate_xoauth2_via_continuation() {
+    let steps = vec![
+        send(&["* OK ready"]),
+        cmd(
+            "CAPABILITY",
+            &["* CAPABILITY IMAP4rev1 AUTH=XOAUTH2", "{tag} OK done"],
+        ),
+        cmd("AUTHENTICATE XOAUTH2", &["+ "]),
+        cmd(XOAUTH2_B64, &["{tag} OK logged in"]),
+        cmd("CAPABILITY", &["* CAPABILITY IMAP4rev1", "{tag} OK done"]),
+    ];
+    let (_s, server) = session(steps, &xoauth2_config()).await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn xoauth2_failure_challenge_is_answered_empty_then_auth_error() {
+    let challenge = "eyJzdGF0dXMiOiI0MDEifQ==";
+    let (io, server) = serve(vec![
+        send(&["* OK ready"]),
+        cmd(
+            "CAPABILITY",
+            &[
+                "* CAPABILITY IMAP4rev1 AUTH=XOAUTH2 SASL-IR",
+                "{tag} OK done",
+            ],
+        ),
+        cmd(
+            &*format!("AUTHENTICATE XOAUTH2 {XOAUTH2_B64}").leak(),
+            &[&format!("+ {challenge}")],
+        ),
+        cmd("", &["{tag} NO [AUTHENTICATIONFAILED] Invalid credentials"]),
+    ]);
+    let err = TokioSession::start(Box::new(io), false, &xoauth2_config())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Auth(_)), "{err}");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn xoauth2_without_capability_is_unsupported() {
+    let (io, _server) = serve(vec![
+        send(&["* OK ready"]),
+        cmd(
+            "CAPABILITY",
+            &["* CAPABILITY IMAP4rev1 AUTH=PLAIN", "{tag} OK done"],
+        ),
+    ]);
+    let err = TokioSession::start(Box::new(io), false, &xoauth2_config())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Unsupported(_)), "{err}");
+}
+
 #[tokio::test]
 async fn auth_failures_are_classified() {
     for (reply, auth) in [

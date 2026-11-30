@@ -18,12 +18,15 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::{delete, get, patch, post};
 use futures_util::stream;
-use tagmail_api_core::{Api, EventSession, EventSource, Method, OpenError, Request, Response};
+use tagmail_api_core::{
+    AccountRegistry, Api, EventSession, EventSource, Method, OpenError, Request, Response,
+};
 use tagmail_core::ChangeCursor;
 use tokio::sync::{Semaphore, watch};
 use tokio::time::Sleep;
 
 use crate::auth::{self, Auth, Principal};
+use crate::oauth::{self, GoogleTokens};
 use crate::push::{self, Push};
 use crate::ratelimit::RateLimiter;
 use crate::replica::Replica;
@@ -55,6 +58,10 @@ pub struct AppState {
     pub image_proxy: Arc<RateLimiter>,
     pub replica: Arc<Replica>,
     pub push: Arc<Push>,
+    /// The sync engine (or a stand-in), as handed to the API.
+    pub registry: Option<Arc<dyn AccountRegistry>>,
+    /// Google sign-in: configured with a client and `--public-origin`.
+    pub google: Option<Arc<GoogleTokens>>,
 }
 
 /// Declares the routes axum serves itself as [`SERVER_ROUTES`] and builds
@@ -104,6 +111,9 @@ server_routes! {
     post "/api/reminders/{key}/dismiss" => crate::reminders::dismiss,
     get "/api/reminders/settings" => crate::reminders::settings,
     patch "/api/reminders/settings" => crate::reminders::update_settings,
+    get "/api/oauth/providers" => oauth::providers,
+    post "/api/oauth/google/start" => oauth::start,
+    post "/api/oauth/google/finish" => oauth::finish,
 }
 
 /// Every `/api` route as (method, path template): the server's own and
@@ -211,6 +221,18 @@ pub(crate) fn rate_limited(wait: Duration, message: &str) -> HttpResponse {
     to_http(resp)
 }
 
+/// Takes one attempt from the bucket shared by everything that logs in to
+/// a mail server on the owner's behalf; `Err` is the `429`.
+pub(crate) fn account_test_allowed(state: &AppState) -> Result<(), Box<HttpResponse>> {
+    let shared = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    state.account_tests.check(shared).map_err(|wait| {
+        Box::new(rate_limited(
+            wait,
+            "too many account tests; try again later",
+        ))
+    })
+}
+
 async fn dispatch(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -233,11 +255,10 @@ async fn dispatch(
                 ));
             }
         };
-        if is_account_test(&method, &path, &body) {
-            let shared = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-            if let Err(wait) = state.account_tests.check(shared) {
-                return rate_limited(wait, "too many account tests; try again later");
-            }
+        if is_account_test(&method, &path, &body)
+            && let Err(resp) = account_test_allowed(&state)
+        {
+            return *resp;
         }
         if method == HttpMethod::GET && path.starts_with(IMAGE_PROXY_PREFIX) {
             let ip = state.auth.client_ip(peer, &headers);
@@ -273,6 +294,7 @@ async fn api(
     query: &str,
     body: &[u8],
 ) -> HttpResponse {
+    let deleting = method == HttpMethod::DELETE;
     let method = from_http_method(&method);
     let resp = state
         .api
@@ -283,6 +305,15 @@ async fn api(
             body,
         })
         .await;
+    if resp.status == 202
+        && deleting
+        && let Some(google) = &state.google
+        && let Some(id) = path
+            .strip_prefix("/api/accounts/")
+            .and_then(|id| id.parse().ok())
+    {
+        google.forget(tagmail_core::AccountId(id));
+    }
     to_http(resp)
 }
 

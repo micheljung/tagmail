@@ -20,8 +20,8 @@ use tagmail_store::{ChangeOp, Changes, ConfigDb, Entity, MasterKey, Vault};
 use tempfile::TempDir;
 use tokio::time::Instant;
 
-use crate::fake::{FakeConnector, FakeMsg, Shared, lock, server};
-use crate::smtp::{SmtpError, SmtpSender, SmtpServer};
+use crate::fake::{FakeConnector, FakeMsg, FakeTokens, Shared, lock, server};
+use crate::smtp::{SmtpAuth, SmtpError, SmtpSender, SmtpServer};
 use crate::supervisor::{Engine, EngineConfig, Stores};
 use crate::testutil::{TestCache, open};
 
@@ -38,6 +38,8 @@ struct FakeSmtp {
     failures: Mutex<Vec<SmtpError>>,
     /// Files every accepted message in this server's Sent, like Gmail.
     saves_into: Option<Shared>,
+    /// The mechanism and password or token of every submission.
+    logins: Mutex<Vec<(SmtpAuth, String)>>,
 }
 
 impl FakeSmtp {
@@ -52,11 +54,15 @@ impl FakeSmtp {
 impl SmtpSender for FakeSmtp {
     fn send(
         &self,
-        _server: SmtpServer,
+        server: SmtpServer,
         from: String,
         recipients: Vec<String>,
         message: PathBuf,
     ) -> BoxFuture<Result<(), SmtpError>> {
+        self.logins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((server.auth, server.password.expose().to_owned()));
         let message = std::fs::read(message).expect("queued message file");
         let failure = {
             let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
@@ -89,16 +95,25 @@ struct Fixture {
 }
 
 async fn fixture(saves_sent: Option<bool>, smtp: FakeSmtp) -> Fixture {
-    fixture_with(saves_sent, smtp, Duration::ZERO).await
+    fixture_with(saves_sent, smtp, Duration::ZERO, None).await
 }
 
-async fn fixture_with(saves_sent: Option<bool>, smtp: FakeSmtp, debounce: Duration) -> Fixture {
+/// With `tokens`, account 1 signs in with Google, refresh token `refresh`.
+async fn fixture_with(
+    saves_sent: Option<bool>,
+    smtp: FakeSmtp,
+    debounce: Duration,
+    tokens: Option<Arc<FakeTokens>>,
+) -> Fixture {
     let srv = smtp.saves_into.clone().unwrap_or_else(|| server(CAPS));
     lock(&srv).add_mailbox("Drafts", Some(SpecialUse::Drafts), 400);
     let dir = TempDir::new().unwrap();
     let config = Arc::new(ConfigDb::open(&dir.path().join("config.db")).unwrap());
     let (vault, _) = Vault::create(&MasterKey::generate()).unwrap();
-    let sealed = vault.seal(AccountId(1), "secret").unwrap();
+    let oauth = tokens.is_some();
+    let sealed = vault
+        .seal(AccountId(1), if oauth { "refresh" } else { "secret" })
+        .unwrap();
     config
         .write(move |tx| {
             tx.execute(
@@ -108,6 +123,9 @@ async fn fixture_with(saves_sent: Option<bool>, smtp: FakeSmtp, debounce: Durati
                  VALUES (1, 'a', 'imap', 993, 'tls', 'smtp', 465, 'tls', ?1, ?2, ?3, 2, ?4)",
                 params![ME, sealed.ciphertext, sealed.nonce, saves_sent],
             )?;
+            if oauth {
+                tx.execute("UPDATE account SET auth_method = 'oauth_google'", [])?;
+            }
             tx.execute(
                 "INSERT INTO identity (account_id, address, is_default) VALUES (1, ?1, 1)",
                 [ME],
@@ -143,6 +161,10 @@ async fn fixture_with(saves_sent: Option<bool>, smtp: FakeSmtp, debounce: Durati
         },
         smtp.clone(),
     );
+    let engine = match tokens {
+        Some(tokens) => engine.with_tokens(tokens),
+        None => engine,
+    };
     engine.start_all().await.unwrap();
     Fixture {
         engine,
@@ -612,10 +634,12 @@ async fn crash_after_data_does_not_resend_when_sent_has_it() {
 async fn failures_show_in_the_outbox_and_can_be_retried_or_cancelled() {
     let permanent = SmtpError {
         permanent: true,
+        auth: false,
         message: "550 mailbox unavailable".to_owned(),
     };
     let transient = SmtpError {
         permanent: false,
+        auth: false,
         message: "421 try later".to_owned(),
     };
     let smtp = FakeSmtp {
@@ -777,7 +801,7 @@ async fn forwarding_flags_the_original() {
 
 #[tokio::test]
 async fn text_edits_wait_for_idle_but_attachments_and_closing_save_at_once() {
-    let f = fixture_with(None, FakeSmtp::default(), Duration::from_secs(3600)).await;
+    let f = fixture_with(None, FakeSmtp::default(), Duration::from_secs(3600), None).await;
     let identity = f.identity().await;
     let draft = f
         .engine
@@ -825,5 +849,82 @@ async fn text_edits_wait_for_idle_but_attachments_and_closing_save_at_once() {
         msgs.len() == 1 && msgs[0].0 == "Closed"
     })
     .await;
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_refused_xoauth2_submission_is_retried_once_with_a_fresh_token() {
+    let refused = SmtpError {
+        permanent: true,
+        auth: true,
+        message: "535 5.7.8 invalid credentials".to_owned(),
+    };
+    let smtp = FakeSmtp {
+        failures: Mutex::new(vec![refused]),
+        ..FakeSmtp::default()
+    };
+    let tokens = Arc::new(FakeTokens::default());
+    let f = fixture_with(Some(true), smtp, Duration::ZERO, Some(tokens.clone())).await;
+    let identity = f.identity().await;
+    let draft = f
+        .engine
+        .create_draft(input(identity, "OAuth"))
+        .await
+        .unwrap()
+        .draft;
+    f.engine.send("op-o".to_owned(), draft.id).await.unwrap();
+    eventually("sent", || async {
+        f.engine
+            .outbox()
+            .await
+            .unwrap()
+            .iter()
+            .any(|i| i.status == OutboxStateDto::Sent)
+    })
+    .await;
+    let logins = f.smtp.logins.lock().unwrap().clone();
+    assert_eq!(
+        logins,
+        [
+            (SmtpAuth::XOAuth2, "token-0".to_owned()),
+            (SmtpAuth::XOAuth2, "token-1".to_owned()),
+        ]
+    );
+    let forced: Vec<_> = tokens.calls().into_iter().filter(|c| c.2).collect();
+    assert_eq!(forced, [(Some(AccountId(1)), "refresh".to_owned(), true)]);
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_revoked_token_fails_the_submission_for_good() {
+    let tokens = Arc::new(FakeTokens::default());
+    tokens
+        .revoked
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let f = fixture_with(
+        Some(true),
+        FakeSmtp::default(),
+        Duration::ZERO,
+        Some(tokens.clone()),
+    )
+    .await;
+    let identity = f.identity().await;
+    let draft = f
+        .engine
+        .create_draft(input(identity, "Revoked"))
+        .await
+        .unwrap()
+        .draft;
+    f.engine.send("op-r".to_owned(), draft.id).await.unwrap();
+    eventually("failed", || async {
+        f.engine
+            .outbox()
+            .await
+            .unwrap()
+            .iter()
+            .any(|i| i.status == OutboxStateDto::Failed)
+    })
+    .await;
+    assert!(f.smtp.logins.lock().unwrap().is_empty());
     f.engine.shutdown().await;
 }

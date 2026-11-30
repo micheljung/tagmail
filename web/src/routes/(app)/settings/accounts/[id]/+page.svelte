@@ -13,7 +13,13 @@
 	} from '#lib/transport/index.ts';
 	import AccountFields from '#lib/ui/AccountFields.svelte';
 	import AccountMarker from '#lib/ui/AccountMarker.svelte';
-	import { formOf, needsPassword, patchOf, type AccountForm } from '#lib/ui/accountForm.ts';
+	import {
+		formOf,
+		isOauth,
+		needsPassword,
+		patchOf,
+		type AccountForm
+	} from '#lib/ui/accountForm.ts';
 	import { degradedText, phaseText } from '#lib/ui/accountStatus.ts';
 	import { errorText } from '#lib/ui/errors.ts';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -84,6 +90,18 @@
 		const fresh = accounts.get(a.id);
 		if (fresh) form = formOf(fresh);
 		toasts.show(`Saved ${a.name}`);
+	}
+
+	async function reconnect(a: AccountDto) {
+		busy = 'reconnect';
+		error = null;
+		try {
+			const { url } = await api.startGoogleOauth({ accountId: a.id });
+			window.location.assign(url);
+		} catch (e) {
+			error = errorText(e);
+			busy = null;
+		}
 	}
 
 	async function setEnabled(a: AccountDto, on: boolean) {
@@ -256,8 +274,19 @@
 						{errors}
 						{test}
 						passwordRequired={needsPassword(form, account)}
+						oauth={isOauth(account)}
 					/>
 					<div class="actions">
+						{#if isOauth(account)}
+							<button
+								class="btn"
+								type="button"
+								onclick={() => reconnect(account)}
+								disabled={busy !== null}
+							>
+								{busy === 'reconnect' ? 'Redirecting…' : 'Reconnect Google'}
+							</button>
+						{/if}
 						<button
 							class="btn"
 							type="button"

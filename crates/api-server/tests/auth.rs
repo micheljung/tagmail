@@ -187,6 +187,9 @@ fn the_route_table_covers_every_api_area() {
         "PATCH /api/push/subscriptions/{id}",
         "DELETE /api/push/subscriptions/{id}",
         "POST /api/push/subscriptions/{id}/test",
+        "GET /api/oauth/providers",
+        "POST /api/oauth/google/start",
+        "POST /api/oauth/google/finish",
     ] {
         assert!(
             routes.iter().any(|r| r == expected),

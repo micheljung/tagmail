@@ -523,25 +523,33 @@ impl<F: ConnectorFactory> Engine<F> {
         .await?;
         self.emit_outbox(row.id, Some((OutboxStateDto::Sending, None)))
             .await;
-        let server = smtp::load_server(&self.inner.stores, row.account).await;
+        let stores = &self.inner.stores;
+        let server = smtp::load_server(stores, self.tokens(), row.account, false).await;
+        let send = |server: smtp::SmtpServer, path| {
+            self.inner
+                .smtp
+                .send(server, row.sender.clone(), row.recipients.clone(), path)
+        };
         let sent = match (server, file) {
             (Ok(server), Some(file)) => {
-                self.inner
-                    .smtp
-                    .send(
-                        server,
-                        row.sender.clone(),
-                        row.recipients.clone(),
-                        self.inner.stores.outbox.join(file),
-                    )
-                    .await
+                let path = stores.outbox.join(file);
+                let oauth = server.auth == smtp::SmtpAuth::XOAuth2;
+                match send(server, path.clone()).await {
+                    // R8: one forced token refresh before the usual retries.
+                    Err(e) if oauth && e.auth => {
+                        tracing::info!(op = %row.op_id, "XOAUTH2 login refused, refreshing the access token");
+                        match smtp::load_server(stores, self.tokens(), row.account, true).await {
+                            Ok(server) => send(server, path).await,
+                            Err(e) => Err(load_failed(&e)),
+                        }
+                    }
+                    sent => sent,
+                }
             }
-            (Err(e), _) => Err(smtp::SmtpError {
-                permanent: true,
-                message: e.to_string(),
-            }),
+            (Err(e), _) => Err(load_failed(&e)),
             (_, None) => Err(smtp::SmtpError {
                 permanent: true,
+                auth: false,
                 message: "the queued message file is missing".to_owned(),
             }),
         };
@@ -895,6 +903,16 @@ fn sweep(dir: &Path, known: &HashSet<String>, grace: Duration) {
         if path.is_file() && stale && !known.contains(&name) {
             let _ = std::fs::remove_file(&path);
         }
+    }
+}
+
+/// A submission that could not load its account: permanent, except
+/// that an unavailable token provider may come back.
+fn load_failed(e: &Error) -> smtp::SmtpError {
+    smtp::SmtpError {
+        permanent: !matches!(e, Error::Token(crate::TokenError::Unavailable(_))),
+        auth: false,
+        message: e.to_string(),
     }
 }
 
