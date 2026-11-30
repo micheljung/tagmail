@@ -1,6 +1,10 @@
 import type { Page } from '@playwright/test';
 import { expect, row, signIn, test } from './helpers.ts';
 
+// WebKit does not route requests that go through the service worker, so refusing the PATCH with
+// page.route only works when the worker is out of the way.
+test.use({ serviceWorkers: 'block' });
+
 function rail(page: Page) {
 	return page.getByRole('navigation', { name: 'Mailboxes' });
 }
