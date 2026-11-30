@@ -384,6 +384,97 @@ async fn bootstrap_equals_the_server() {
     server.shutdown().await.unwrap();
 }
 
+/// The account's personal namespace reaches the replica, which strips it
+/// from folder paths and `in:` like the server; a namespace change logged
+/// as an account upsert makes the replica fetch the account again.
+#[tokio::test]
+async fn the_personal_namespace_is_replicated_and_refetched() {
+    let env = Env::new();
+    let server = env.start().await;
+    seed(&server).await;
+    server
+        .store()
+        .config()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE account SET personal_namespace = 'Mail/' WHERE id = 1",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    server
+        .store()
+        .cache()
+        .write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO mailbox (id, account_id, name, delimiter, uidvalidity, sync_state) \
+                 VALUES (3, 1, 'Mail/Projects/Foo', '/', 9, 'live');
+                 UPDATE location SET mailbox_id = 3 WHERE message_id = 13;
+                 UPDATE thread_mailbox SET mailbox_id = 3 WHERE thread_id = 3;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let token = pair(&server).await;
+    let replica = replica(&env, &server, &token).await;
+    replica.rebootstrap().await.unwrap();
+    let local = replica.store().unwrap();
+
+    let account = &local.accounts_full().await.unwrap()[0];
+    assert_eq!(account.personal_namespace.as_deref(), Some("Mail/"));
+    let path = |mailboxes: Vec<tagmail_api_core::dto::MailboxDto>| {
+        mailboxes.into_iter().find(|m| m.id == 3).unwrap().path
+    };
+    assert_eq!(path(local.mailboxes().await.unwrap()), "Projects/Foo");
+    assert_eq!(
+        local.mailboxes().await.unwrap(),
+        server.store().mailboxes().await.unwrap()
+    );
+    for q in ["in:Projects/Foo", "in:Mail/Projects/Foo"] {
+        let query = || View::Search(tagmail_core::query::parse(q).unwrap());
+        let ours = local.view_index(query()).await.unwrap().ids;
+        assert_eq!(ours, [ThreadId(3)], "{q}");
+        assert_eq!(
+            ours,
+            server.store().view_index(query()).await.unwrap().ids,
+            "{q}"
+        );
+    }
+
+    server
+        .store()
+        .config()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE account SET personal_namespace = NULL WHERE id = 1",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let change = NewChange {
+        entity: Entity::Account,
+        entity_id: 1,
+        op: ChangeOp::Upsert,
+        payload: None,
+    };
+    server
+        .store()
+        .cache()
+        .write(move |tx| changes::append(tx, &change))
+        .await
+        .unwrap();
+    replica.sync_once().await.unwrap();
+    let account = &local.accounts_full().await.unwrap()[0];
+    assert_eq!(account.personal_namespace, None);
+    assert_eq!(path(local.mailboxes().await.unwrap()), "Mail/Projects/Foo");
+    server.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn sse_pulls_new_mail_within_two_seconds() {
     let env = Env::new();

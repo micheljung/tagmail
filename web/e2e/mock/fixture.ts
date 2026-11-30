@@ -80,12 +80,72 @@ export function corpusThreadId(name: string): number {
 const CORPUS_SENDER: Address = { name: 'Sample Sender', email: 'sender@example.com' };
 
 export const MAILBOXES = [
-	{ id: 1, accountId: 1, name: 'INBOX', delimiter: '/', specialUse: null },
-	{ id: 2, accountId: 1, name: 'Sent', delimiter: '/', specialUse: 'sent' },
-	{ id: 3, accountId: 1, name: 'Archive', delimiter: '/', specialUse: 'archive' },
-	{ id: 4, accountId: 1, name: 'Trash', delimiter: '/', specialUse: 'trash' },
-	{ id: 5, accountId: 1, name: 'Junk', delimiter: '/', specialUse: 'junk' },
-	{ id: 6, accountId: 1, name: 'Projects', delimiter: '/', specialUse: null }
+	{
+		id: 1,
+		accountId: 1,
+		name: 'INBOX',
+		delimiter: '/',
+		specialUse: null,
+		path: 'INBOX',
+		hidden: false,
+		role: 'inbox',
+		messages: 0
+	},
+	{
+		id: 2,
+		accountId: 1,
+		name: 'Sent',
+		delimiter: '/',
+		specialUse: 'sent',
+		path: 'Sent',
+		hidden: false,
+		role: 'sent',
+		messages: 0
+	},
+	{
+		id: 3,
+		accountId: 1,
+		name: 'Archive',
+		delimiter: '/',
+		specialUse: 'archive',
+		path: 'Archive',
+		hidden: false,
+		role: 'archive',
+		messages: 0
+	},
+	{
+		id: 4,
+		accountId: 1,
+		name: 'Trash',
+		delimiter: '/',
+		specialUse: 'trash',
+		path: 'Trash',
+		hidden: false,
+		role: 'trash',
+		messages: 0
+	},
+	{
+		id: 5,
+		accountId: 1,
+		name: 'Junk',
+		delimiter: '/',
+		specialUse: 'junk',
+		path: 'Junk',
+		hidden: false,
+		role: 'junk',
+		messages: 0
+	},
+	{
+		id: 6,
+		accountId: 1,
+		name: 'Projects',
+		delimiter: '/',
+		specialUse: null,
+		path: 'Projects',
+		hidden: false,
+		role: null,
+		messages: 0
+	}
 ];
 
 const PEOPLE: Address[] = [
@@ -252,12 +312,72 @@ export const B_ME: Address = { name: 'Michel Jung', email: 'michel@bergmail.exam
 export const B_ALIAS: Address = { name: 'Berg Team', email: 'team@bergmail.example' };
 
 export const B_MAILBOXES = [
-	{ id: 11, accountId: ACCOUNT_B, name: 'INBOX', delimiter: '/', specialUse: null },
-	{ id: 12, accountId: ACCOUNT_B, name: 'Sent', delimiter: '/', specialUse: 'sent' },
-	{ id: 13, accountId: ACCOUNT_B, name: 'Archive', delimiter: '/', specialUse: 'archive' },
-	{ id: 14, accountId: ACCOUNT_B, name: 'Trash', delimiter: '/', specialUse: 'trash' },
-	{ id: 15, accountId: ACCOUNT_B, name: 'Junk', delimiter: '/', specialUse: 'junk' },
-	{ id: 16, accountId: ACCOUNT_B, name: 'Suppliers', delimiter: '/', specialUse: null }
+	{
+		id: 11,
+		accountId: ACCOUNT_B,
+		name: 'INBOX',
+		delimiter: '/',
+		specialUse: null,
+		path: 'INBOX',
+		hidden: false,
+		role: 'inbox',
+		messages: 0
+	},
+	{
+		id: 12,
+		accountId: ACCOUNT_B,
+		name: 'Sent',
+		delimiter: '/',
+		specialUse: 'sent',
+		path: 'Sent',
+		hidden: false,
+		role: 'sent',
+		messages: 0
+	},
+	{
+		id: 13,
+		accountId: ACCOUNT_B,
+		name: 'Archive',
+		delimiter: '/',
+		specialUse: 'archive',
+		path: 'Archive',
+		hidden: false,
+		role: 'archive',
+		messages: 0
+	},
+	{
+		id: 14,
+		accountId: ACCOUNT_B,
+		name: 'Trash',
+		delimiter: '/',
+		specialUse: 'trash',
+		path: 'Trash',
+		hidden: false,
+		role: 'trash',
+		messages: 0
+	},
+	{
+		id: 15,
+		accountId: ACCOUNT_B,
+		name: 'Junk',
+		delimiter: '/',
+		specialUse: 'junk',
+		path: 'Junk',
+		hidden: false,
+		role: 'junk',
+		messages: 0
+	},
+	{
+		id: 16,
+		accountId: ACCOUNT_B,
+		name: 'Suppliers',
+		delimiter: '/',
+		specialUse: null,
+		path: 'Suppliers',
+		hidden: false,
+		role: null,
+		messages: 0
+	}
 ];
 
 const B_SUBJECTS = [

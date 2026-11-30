@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tagmail_api_core::dto::{
     AccountDto, AccountStateDto, AccountTestDto, AuthMethod, ChangeDto, ChangeOpDto, EntityDto,
-    LabelDto, MailboxDto, SpecialUseDto, TestStepDto, ThreadRowDto,
+    LabelDto, MailboxDto, MailboxRoleDto, SpecialUseDto, TestStepDto, ThreadRowDto,
 };
 use tagmail_api_core::events::COALESCE;
 use tagmail_api_core::id_index;
@@ -107,6 +107,10 @@ impl Store for MemStore {
             name: "Entwürfe".to_owned(),
             delimiter: Some("/".to_owned()),
             special_use: Some(SpecialUseDto::Drafts),
+            path: "Entwürfe".to_owned(),
+            hidden: false,
+            role: Some(MailboxRoleDto::Drafts),
+            messages: 3,
         }])
     }
 
@@ -309,6 +313,8 @@ fn account_dto(s: &AccountSummary, a: &NewAccount) -> AccountDto {
         email: s.email.clone(),
         status: AccountStateDto::parse(&s.status).unwrap(),
         auth_method: a.auth_method,
+        personal_namespace: None,
+        archive_mode: Default::default(),
     }
 }
 
@@ -531,7 +537,8 @@ async fn mailboxes_and_labels() {
     assert_eq!(
         json_body(&resp),
         json!([{ "id": 1, "accountId": 1, "name": "Entwürfe", "delimiter": "/",
-                 "specialUse": "drafts" }])
+                 "specialUse": "drafts", "path": "Entwürfe", "hidden": false,
+                 "role": "drafts", "messages": 3 }])
     );
     let resp = get(&api, "/api/labels").await;
     assert_eq!(
@@ -1158,6 +1165,7 @@ impl WriteService for Writes {
                 }),
                 job_id: Some(7),
                 job_ids: vec![7],
+                deleted: vec![],
             })
         })
     }
@@ -1167,6 +1175,7 @@ impl WriteService for Writes {
                 label: None,
                 job_id: Some(8),
                 job_ids: vec![8],
+                deleted: vec!["work".into(), "work/2026".into()],
             })
         })
     }
@@ -1280,6 +1289,11 @@ async fn write_routes_reach_the_write_service() {
         (202, Value::Null)
     );
     assert_eq!(
+        json_body(&deleted)["deleted"],
+        json!(["work", "work/2026"]),
+        "the cascade's deleted keys reach the client"
+    );
+    assert_eq!(
         json_body(&get(&api, "/api/label-jobs").await)["jobs"],
         json!([])
     );
@@ -1336,6 +1350,7 @@ impl WriteService for LabelWrites {
                 label: Some(label),
                 job_id: None,
                 job_ids: vec![],
+                deleted: vec![],
             })
         })
     }

@@ -6,6 +6,7 @@ import type {
 	AccountTestDto,
 	IdentityDto,
 	IdentityPatchDto,
+	MailboxDto,
 	NewAccountDto,
 	NewIdentityDto
 } from '../../../packages/api-types/src/index.ts';
@@ -25,6 +26,8 @@ const SIGNATURE_MAX = 16 * 1024;
 const MOCK_CAPABILITIES = ['IMAP4rev1', 'IDLE', 'CONDSTORE', 'QRESYNC', 'METADATA'];
 
 let multi = false;
+/** `inboxns`: the one account keeps its folders under the `INBOX.` namespace. */
+let inboxNs = false;
 let accounts: AccountDto[] = [];
 let identities: IdentityDto[] = [];
 const degraded = new Map<number, string[]>();
@@ -46,7 +49,9 @@ function account(id: number, name: string, email: string, host: string): Account
 		smtpTls: 'tls',
 		username: email,
 		maxConnections: 4,
-		authMethod: 'password'
+		authMethod: 'password',
+		personalNamespace: '',
+		archiveMode: 'move_archive'
 	};
 }
 
@@ -54,9 +59,17 @@ export function isMulti(): boolean {
 	return multi;
 }
 
-export function setScenario(name: 'single' | 'multi'): void {
+export type Scenario = 'single' | 'multi' | 'inboxns';
+
+export function isInboxNs(): boolean {
+	return inboxNs;
+}
+
+export function setScenario(name: Scenario): void {
 	multi = name === 'multi';
+	inboxNs = name === 'inboxns';
 	accounts = [account(ACCOUNT_A, 'Personal', ME.email, 'tagmail.test')];
+	if (inboxNs) accounts[0].personalNamespace = 'INBOX.';
 	identities = [
 		{
 			id: IDENTITY_A1,
@@ -111,7 +124,43 @@ export function accountState() {
 	return { accounts, identities, accountTests: tests };
 }
 
+/** Mailbox of the `inboxns` scenario: `.`-delimited, under `INBOX.`, with no special-use. */
+function nsBox(
+	id: number,
+	name: string,
+	role: MailboxDto['role'],
+	hidden = false,
+	messages = 0
+): MailboxDto {
+	const path = name === 'INBOX' ? 'INBOX' : name.slice('INBOX.'.length).replaceAll('.', '/');
+	return {
+		id,
+		accountId: ACCOUNT_A,
+		name,
+		delimiter: '.',
+		specialUse: null,
+		path,
+		hidden,
+		role,
+		messages
+	};
+}
+
+/**
+ * Horde without SPECIAL-USE: Trash and Sent are known by name only, and
+ * `INBOX.Projects` has no row of its own (a `\Noselect` parent).
+ */
+export const INBOXNS_MAILBOXES: MailboxDto[] = [
+	nsBox(1, 'INBOX', 'inbox'),
+	nsBox(2, 'INBOX.Sent', 'sent'),
+	nsBox(4, 'INBOX.Trash', 'trash', false, 1),
+	nsBox(21, 'INBOX.Projects.Foo', null, false, 3),
+	nsBox(22, 'INBOX.Projects.Bar', null),
+	nsBox(23, 'INBOX.Templates', null, true, 2)
+];
+
 export function mailboxes() {
+	if (inboxNs) return INBOXNS_MAILBOXES;
 	return multi ? [...MAILBOXES, ...B_MAILBOXES] : MAILBOXES;
 }
 

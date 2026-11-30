@@ -18,14 +18,15 @@ use tagmail_store::{BlobKey, BlobStore, Error, Result};
 pub fn put_account(conn: &Connection, a: &AccountDto) -> Result<()> {
     conn.execute(
         "INSERT INTO account (id, name, imap_host, imap_port, imap_tls, smtp_host, smtp_port, \
-         smtp_tls, username, secret_ct, secret_nonce, max_connections, email, status) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, x'', x'', ?10, ?11, ?12) \
+         smtp_tls, username, secret_ct, secret_nonce, max_connections, email, status, \
+         personal_namespace) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, x'', x'', ?10, ?11, ?12, ?13) \
          ON CONFLICT (id) DO UPDATE SET name = excluded.name, imap_host = excluded.imap_host, \
          imap_port = excluded.imap_port, imap_tls = excluded.imap_tls, \
          smtp_host = excluded.smtp_host, smtp_port = excluded.smtp_port, \
          smtp_tls = excluded.smtp_tls, username = excluded.username, \
          max_connections = excluded.max_connections, email = excluded.email, \
-         status = excluded.status",
+         status = excluded.status, personal_namespace = excluded.personal_namespace",
         params![
             a.id,
             a.name,
@@ -39,6 +40,7 @@ pub fn put_account(conn: &Connection, a: &AccountDto) -> Result<()> {
             a.max_connections,
             a.email,
             a.status.as_str(),
+            a.personal_namespace,
         ],
     )?;
     Ok(())

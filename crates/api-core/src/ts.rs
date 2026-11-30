@@ -61,6 +61,7 @@ pub fn bindings() -> Result<BTreeMap<String, String>, ExportError> {
     file::<AddressDto>(&cfg, &mut files)?;
     file::<ApiErrorDto>(&cfg, &mut files)?;
     file::<ApiVersion>(&cfg, &mut files)?;
+    file::<ArchiveModeDto>(&cfg, &mut files)?;
     file::<AuthMethod>(&cfg, &mut files)?;
     file::<AuthVia>(&cfg, &mut files)?;
     file::<BodyKind>(&cfg, &mut files)?;
@@ -73,6 +74,8 @@ pub fn bindings() -> Result<BTreeMap<String, String>, ExportError> {
     file::<DeviceTokenDto>(&cfg, &mut files)?;
     file::<DevicesDto>(&cfg, &mut files)?;
     file::<EntityDto>(&cfg, &mut files)?;
+    file::<FolderSettingsDto>(&cfg, &mut files)?;
+    file::<FolderSettingsPatchDto>(&cfg, &mut files)?;
     file::<ImageSenderDto>(&cfg, &mut files)?;
     file::<ImageSendersDto>(&cfg, &mut files)?;
     file::<LabelDto>(&cfg, &mut files)?;
@@ -82,6 +85,7 @@ pub fn bindings() -> Result<BTreeMap<String, String>, ExportError> {
     file::<LabelImportResultDto>(&cfg, &mut files)?;
     file::<LoginDto>(&cfg, &mut files)?;
     file::<MailboxDto>(&cfg, &mut files)?;
+    file::<MailboxRoleDto>(&cfg, &mut files)?;
     file::<MessageDto>(&cfg, &mut files)?;
     file::<NewAccountDto>(&cfg, &mut files)?;
     file::<OauthFinishDto>(&cfg, &mut files)?;

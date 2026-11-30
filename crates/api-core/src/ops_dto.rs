@@ -279,7 +279,7 @@ pub struct LabelPatchDto {
 
 /// Answer of `PATCH` and `DELETE /api/labels/{key}`: the label afterwards
 /// (`None` when deleted; a rename changes the key) and the jobs re-flagging
-/// messages, one per account carrying the label.
+/// messages, one per account carrying each label of the cascade.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct LabelChangeDto {
@@ -287,6 +287,9 @@ pub struct LabelChangeDto {
     /// The first of `jobIds`.
     pub job_id: Option<i64>,
     pub job_ids: Vec<i64>,
+    /// Keys that no longer exist: the label and its sub-labels after a
+    /// delete, their old keys after a rename; empty when the key is kept.
+    pub deleted: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]

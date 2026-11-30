@@ -18,6 +18,7 @@ use tagmail_api_core::ops_dto::{
 };
 use tagmail_api_core::writes::normalize_color;
 use tagmail_api_core::{WriteError, WriteResult};
+use tagmail_core::label::{MAX_LABEL_NAME, rebase_label, rename_overlaps, valid_label_path};
 use tagmail_core::ops::{LabelArg, label_spellings};
 use tagmail_core::{
     AccountId, DEFAULT_KEYWORD_LIMIT, Keyword, KeywordClass, KeywordSet, LabelKey,
@@ -36,8 +37,6 @@ use crate::sync;
 
 /// Server annotation holding the registry as JSON.
 pub const METADATA_ENTRY: &str = "/private/vendor/tagmail/labels";
-/// Characters of a label name.
-pub const MAX_LABEL_NAME: usize = 200;
 const REGISTRY_VERSION: u32 = 1;
 
 pub(crate) async fn display_name(config: &ConfigDb, key: &LabelKey) -> Result<Option<String>> {
@@ -643,68 +642,88 @@ impl<F: ConnectorFactory> Engine<F> {
         Ok(label)
     }
 
+    /// The label `key` and every label below it: registry entries
+    /// `(account, key, name, color)` and cached keywords
+    /// `(account, key, keyword)`. The prefix match is segment-aware and
+    /// LIKE-free, so `Workshop`, `Work_x` and `Work%` never match `Work`, and
+    /// dormant `kind = 'folder'` cache rows are left out.
+    async fn find_tree(&self, key: &LabelKey) -> Result<Tree> {
+        let k = key.as_str().to_owned();
+        let registered: Vec<(i64, String, String, Option<String>)> = self
+            .inner
+            .stores
+            .config
+            .read(move |c| {
+                let mut stmt = c.prepare(
+                    "SELECT account_id, label_key, display_name, color FROM label_registry \
+                     WHERE label_key = ?1 OR substr(label_key, 1, length(?1) + 1) = ?1 || '/' \
+                     ORDER BY label_key, account_id",
+                )?;
+                let rows = stmt
+                    .query_map([k], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(rows)
+            })
+            .await?;
+        let k = key.as_str().to_owned();
+        let cached: Vec<(i64, String, String)> = self
+            .inner
+            .stores
+            .cache
+            .read(move |c| {
+                let mut stmt = c.prepare(
+                    "SELECT account_id, label_key, keyword FROM label WHERE kind = 'keyword' \
+                     AND (label_key = ?1 OR substr(label_key, 1, length(?1) + 1) = ?1 || '/') \
+                     ORDER BY label_key, account_id",
+                )?;
+                let rows = stmt
+                    .query_map([k], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(rows)
+            })
+            .await?;
+        let mut tree = Tree::new();
+        for (account, key, name, color) in registered {
+            tree.entry(key)
+                .or_default()
+                .registered
+                .push((account, name, color));
+        }
+        for (account, key, keyword) in cached {
+            tree.entry(key).or_default().cached.push((account, keyword));
+        }
+        Ok(tree)
+    }
+
     pub(crate) async fn update_label(
         &self,
         key: String,
         patch: LabelPatchDto,
     ) -> WriteResult<LabelChangeDto> {
         let key = LabelKey::of(&key);
-        let (registered, cached) = self.find_label(&key).await.map_err(WriteError::internal)?;
-        if registered.is_empty() && cached.is_empty() {
+        let mut tree = self.find_tree(&key).await.map_err(WriteError::internal)?;
+        let Some(root) = tree.remove(key.as_str()) else {
             return Err(WriteError::NotFound("no such label".to_owned()));
-        }
-        let current_name = registered
-            .first()
-            .map(|(_, n, _)| n.clone())
-            .or_else(|| {
-                cached.first().and_then(|(_, kw)| {
-                    Keyword::new(kw.clone())
-                        .ok()
-                        .map(|kw| match classify_keyword(&kw) {
-                            KeywordClass::Label { name, .. } => name,
-                            KeywordClass::Hidden => kw.as_str().to_owned(),
-                        })
-                })
-            })
-            .unwrap_or_else(|| key.to_string());
+        };
+        let current_name = root.name(&key);
         let color = match patch.color.as_deref() {
-            None => registered.first().and_then(|(_, _, c)| c.clone()),
+            None => root.color(),
             Some("") => None,
             Some(c) => {
                 Some(normalize_color(c).ok_or_else(|| WriteError::invalid("color", "#rrggbb"))?)
             }
         };
         let name = match &patch.name {
+            // Unchanged, which a legacy name with an empty segment may be.
+            Some(n) if n.trim() == current_name => current_name,
             Some(n) => valid_name(n)?,
             None => current_name,
         };
         let new_key = LabelKey::of(&name);
-        let mut accounts: BTreeSet<i64> = registered.iter().map(|(a, _, _)| *a).collect();
-        accounts.extend(cached.iter().map(|(a, _)| *a));
-        let mut job_ids = Vec::new();
-        if new_key != key {
-            let (r2, c2) = self
-                .find_label(&new_key)
-                .await
-                .map_err(WriteError::internal)?;
-            if !r2.is_empty() || !c2.is_empty() {
-                return Err(WriteError::Conflict(format!("the label {name:?} exists")));
-            }
-            let to = encode_label(&name, DEFAULT_KEYWORD_LIMIT)
-                .map_err(|e| WriteError::invalid("name", e.to_string()))?;
-            job_ids = self
-                .replace_label(
-                    &key,
-                    Some((&new_key, &name, &color, to)),
-                    &cached,
-                    &accounts,
-                )
-                .await
-                .map_err(WriteError::internal)?;
-            self.label_event(ChangeOp::Delete, json!({ "key": key.as_str() }))
-                .await
-                .map_err(WriteError::internal)?;
-        } else {
+        let accounts = root.accounts();
+        if new_key == key {
+            // Same key (a case-only rename or a recolour): the display name
+            // only, no job and no cascade.
             let (k, n, c) = (key.to_string(), name.clone(), color.clone());
             let ids: Vec<i64> = accounts.iter().copied().collect();
             self.inner
@@ -723,100 +742,214 @@ impl<F: ConnectorFactory> Engine<F> {
                 })
                 .await
                 .map_err(WriteError::internal)?;
+            let label = LabelDto {
+                key: new_key.to_string(),
+                name,
+                color,
+                account_ids: accounts.iter().copied().collect(),
+            };
+            self.label_event(ChangeOp::Upsert, json!(label))
+                .await
+                .map_err(WriteError::internal)?;
+            for a in accounts {
+                self.mirror_registry(AccountId(a));
+            }
+            return Ok(LabelChangeDto {
+                label: Some(label),
+                job_id: None,
+                job_ids: Vec::new(),
+                deleted: Vec::new(),
+            });
         }
-        let label = LabelDto {
-            key: new_key.to_string(),
-            name,
-            color,
-            account_ids: accounts.iter().copied().collect(),
-        };
-        self.label_event(ChangeOp::Upsert, json!(label))
-            .await
-            .map_err(WriteError::internal)?;
-        for a in accounts {
-            self.mirror_registry(AccountId(a));
-        }
-        Ok(LabelChangeDto {
-            label: Some(label),
-            job_id: job_ids.first().copied(),
-            job_ids,
-        })
-    }
 
-    pub(crate) async fn delete_label(&self, key: String) -> WriteResult<LabelChangeDto> {
-        let key = LabelKey::of(&key);
-        let (registered, cached) = self.find_label(&key).await.map_err(WriteError::internal)?;
-        if registered.is_empty() && cached.is_empty() {
-            return Err(WriteError::NotFound("no such label".to_owned()));
+        // The cascade: the label, then each sub-label with the renamed
+        // prefix and the rest of its own name verbatim.
+        let segments = key.as_str().split('/').count();
+        let mut pairs = vec![Pair {
+            from: key.clone(),
+            to: Target {
+                key: new_key.clone(),
+                keyword: encode_label(&name, DEFAULT_KEYWORD_LIMIT)
+                    .map_err(|e| WriteError::invalid("name", e.to_string()))?,
+                name: name.clone(),
+                color: color.clone(),
+            },
+            cached: root.cached.clone(),
+            accounts: accounts.clone(),
+        }];
+        for (k, node) in &tree {
+            let from = LabelKey::from_stored(k.clone());
+            let to = rebase_label(&node.name(&from), segments, &name);
+            if to.chars().count() > MAX_LABEL_NAME {
+                return Err(WriteError::invalid(
+                    "name",
+                    format!("the sub-label {to:?} would exceed {MAX_LABEL_NAME} characters"),
+                ));
+            }
+            let keyword = encode_label(&to, DEFAULT_KEYWORD_LIMIT)
+                .map_err(|e| WriteError::invalid("name", format!("the sub-label {to:?}: {e}")))?;
+            pairs.push(Pair {
+                to: Target {
+                    key: LabelKey::of(&to),
+                    keyword,
+                    name: to,
+                    color: node.color(),
+                },
+                from,
+                cached: node.cached.clone(),
+                accounts: node.accounts(),
+            });
         }
-        let mut accounts: BTreeSet<i64> = registered.iter().map(|(a, _, _)| *a).collect();
-        accounts.extend(cached.iter().map(|(a, _)| *a));
-        let job_ids = self
-            .replace_label(&key, None, &cached, &accounts)
-            .await
-            .map_err(WriteError::internal)?;
-        self.label_event(ChangeOp::Delete, json!({ "key": key.as_str() }))
-            .await
-            .map_err(WriteError::internal)?;
-        for a in accounts {
-            self.mirror_registry(AccountId(a));
+        let keys: Vec<(LabelKey, LabelKey)> = pairs
+            .iter()
+            .map(|p| (p.from.clone(), p.to.key.clone()))
+            .collect();
+        if rename_overlaps(&key, &new_key, &keys) {
+            return Err(WriteError::Conflict(format!(
+                "renaming the label to {name:?} would overlap with itself"
+            )));
         }
-        Ok(LabelChangeDto {
-            label: None,
-            job_id: job_ids.first().copied(),
-            job_ids,
-        })
-    }
+        for p in &pairs {
+            let (r, c) = self
+                .find_label(&p.to.key)
+                .await
+                .map_err(WriteError::internal)?;
+            if !r.is_empty() || !c.is_empty() {
+                return Err(WriteError::Conflict(format!(
+                    "the label {:?} exists",
+                    p.to.name
+                )));
+            }
+        }
 
-    /// Moves the registry entries of `key` to the new label (or drops
-    /// them) and queues a job per account whose messages carry `key`.
-    async fn replace_label(
-        &self,
-        key: &LabelKey,
-        to: Option<(&LabelKey, &str, &Option<String>, Keyword)>,
-        cached: &[(i64, String)],
-        accounts: &BTreeSet<i64>,
-    ) -> Result<Vec<i64>> {
-        let old = key.to_string();
-        let target = to.map(|(k, n, c, kw)| (k.to_string(), n.to_owned(), c.clone(), kw));
-        let jobs: Vec<(i64, String)> = cached.to_vec();
-        let ids: Vec<i64> = accounts.iter().copied().collect();
+        let work = pairs.clone();
         let job_ids = self
             .inner
             .stores
             .config
             .write(move |tx| {
-                tx.execute("DELETE FROM label_registry WHERE label_key = ?1", [&old])?;
-                if let Some((k, n, c, _)) = &target {
-                    for a in &ids {
-                        tx.execute(
-                            "INSERT INTO label_registry (account_id, label_key, display_name, color) \
-                             VALUES (?1, ?2, ?3, ?4)",
-                            params![a, k, n, c],
-                        )?;
-                    }
-                }
                 let mut out = Vec::new();
-                for (account, from) in jobs {
-                    tx.execute(
-                        "INSERT INTO label_job (account_id, kind, from_kw, to_kw) \
-                         VALUES (?1, ?2, ?3, ?4)",
-                        params![
-                            account,
-                            if target.is_some() { "rename" } else { "delete" },
-                            from,
-                            target.as_ref().map(|t| t.3.as_str().to_owned()),
-                        ],
-                    )?;
-                    out.push(tx.last_insert_rowid());
+                for p in &work {
+                    out.extend(replace_label_tx(
+                        tx,
+                        &p.from,
+                        Some(&p.to),
+                        &p.cached,
+                        &p.accounts,
+                    )?);
                 }
                 Ok(out)
             })
-            .await?;
-        for (account, _) in cached {
-            self.wake(AccountId(*account)).notify_one();
+            .await
+            .map_err(WriteError::internal)?;
+        let deleted: Vec<String> = pairs.iter().map(|p| p.from.to_string()).collect();
+        tracing::info!(renamed = ?keys, jobs = ?job_ids, "label renamed");
+        let mut label = None;
+        let mut touched = BTreeSet::new();
+        for p in pairs {
+            touched.extend(p.accounts.iter().copied());
+            self.label_event(ChangeOp::Delete, json!({ "key": p.from.as_str() }))
+                .await
+                .map_err(WriteError::internal)?;
+            let dto = LabelDto {
+                key: p.to.key.to_string(),
+                name: p.to.name,
+                color: p.to.color,
+                account_ids: p.accounts.into_iter().collect(),
+            };
+            self.label_event(ChangeOp::Upsert, json!(dto))
+                .await
+                .map_err(WriteError::internal)?;
+            label.get_or_insert(dto);
         }
-        Ok(job_ids)
+        self.wake_all(&touched);
+        Ok(LabelChangeDto {
+            label,
+            job_id: job_ids.first().copied(),
+            job_ids,
+            deleted,
+        })
+    }
+
+    /// Deletes `key` and every label below it in one transaction, with one
+    /// job per label and account whose messages carry it.
+    pub(crate) async fn delete_label(&self, key: String) -> WriteResult<LabelChangeDto> {
+        let key = LabelKey::of(&key);
+        let tree = self.find_tree(&key).await.map_err(WriteError::internal)?;
+        if !tree.contains_key(key.as_str()) {
+            return Err(WriteError::NotFound("no such label".to_owned()));
+        }
+        let set: Vec<(LabelKey, Node)> = tree
+            .into_iter()
+            .map(|(k, node)| (LabelKey::from_stored(k), node))
+            .collect();
+        let keys: BTreeSet<String> = set.iter().map(|(k, _)| k.to_string()).collect();
+        let work = set.clone();
+        let job_ids = self
+            .inner
+            .stores
+            .config
+            .write(move |tx| {
+                let mut stmt = tx.prepare("SELECT from_kw, to_kw FROM label_job")?;
+                let busy = stmt
+                    .query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .into_iter()
+                    .flat_map(|(from, to)| [Some(from), to])
+                    .flatten()
+                    .filter_map(|kw| Keyword::new(kw).ok())
+                    .map(|kw| key_of(&kw))
+                    .find(|k| keys.contains(k.as_str()));
+                drop(stmt);
+                if let Some(k) = busy {
+                    return Ok(Err(k));
+                }
+                let mut out = Vec::new();
+                for (k, node) in &work {
+                    out.extend(replace_label_tx(
+                        tx,
+                        k,
+                        None,
+                        &node.cached,
+                        &node.accounts(),
+                    )?);
+                }
+                Ok(Ok(out))
+            })
+            .await
+            .map_err(WriteError::internal)?
+            .map_err(|k| {
+                WriteError::Conflict(format!(
+                    "the label {:?} has a rename or delete still running",
+                    k.as_str()
+                ))
+            })?;
+        let deleted: Vec<String> = set.iter().map(|(k, _)| k.to_string()).collect();
+        tracing::info!(deleted = ?deleted, jobs = ?job_ids, "label deleted");
+        let mut touched = BTreeSet::new();
+        for (k, node) in &set {
+            touched.extend(node.accounts());
+            self.label_event(ChangeOp::Delete, json!({ "key": k.as_str() }))
+                .await
+                .map_err(WriteError::internal)?;
+        }
+        self.wake_all(&touched);
+        Ok(LabelChangeDto {
+            label: None,
+            job_id: job_ids.first().copied(),
+            job_ids,
+            deleted,
+        })
+    }
+
+    /// Wakes each account once to run its new jobs and mirrors its registry.
+    fn wake_all(&self, accounts: &BTreeSet<i64>) {
+        for a in accounts {
+            self.wake(AccountId(*a)).notify_one();
+            self.mirror_registry(AccountId(*a));
+        }
     }
 
     pub(crate) async fn label_job_dtos(&self) -> WriteResult<Vec<LabelJobDto>> {
@@ -831,18 +964,103 @@ impl<F: ConnectorFactory> Engine<F> {
     }
 }
 
-fn valid_name(name: &str) -> WriteResult<String> {
-    let name = name.trim();
-    if name.is_empty()
-        || name.chars().count() > MAX_LABEL_NAME
-        || name.chars().any(char::is_control)
-    {
-        return Err(WriteError::invalid(
-            "name",
-            format!("1 to {MAX_LABEL_NAME} printable characters"),
-        ));
+/// Labels of a cascade by stored key.
+type Tree = std::collections::BTreeMap<String, Node>;
+
+/// Where one label exists: registry entries `(account, name, color)` and
+/// cached keywords `(account, keyword)`.
+#[derive(Debug, Clone, Default)]
+struct Node {
+    registered: Vec<(i64, String, Option<String>)>,
+    cached: Vec<(i64, String)>,
+}
+
+impl Node {
+    /// The display name: the registry's, else the cached keyword's.
+    fn name(&self, key: &LabelKey) -> String {
+        self.registered
+            .first()
+            .map(|(_, n, _)| n.clone())
+            .or_else(|| {
+                self.cached.first().and_then(|(_, kw)| {
+                    Keyword::new(kw.clone())
+                        .ok()
+                        .map(|kw| match classify_keyword(&kw) {
+                            KeywordClass::Label { name, .. } => name,
+                            KeywordClass::Hidden => kw.as_str().to_owned(),
+                        })
+                })
+            })
+            .unwrap_or_else(|| key.to_string())
     }
-    encode_label(name, DEFAULT_KEYWORD_LIMIT)
-        .map_err(|e| WriteError::invalid("name", e.to_string()))?;
-    Ok(name.to_owned())
+
+    fn color(&self) -> Option<String> {
+        self.registered.first().and_then(|(_, _, c)| c.clone())
+    }
+
+    fn accounts(&self) -> BTreeSet<i64> {
+        let mut out: BTreeSet<i64> = self.registered.iter().map(|(a, _, _)| *a).collect();
+        out.extend(self.cached.iter().map(|(a, _)| *a));
+        out
+    }
+}
+
+/// A label after a rename.
+#[derive(Debug, Clone)]
+struct Target {
+    key: LabelKey,
+    name: String,
+    color: Option<String>,
+    keyword: Keyword,
+}
+
+/// One label of a rename cascade.
+#[derive(Debug, Clone)]
+struct Pair {
+    from: LabelKey,
+    to: Target,
+    cached: Vec<(i64, String)>,
+    accounts: BTreeSet<i64>,
+}
+
+/// Moves the registry entries of `key` to `to` (or drops them) and queues a
+/// job per account whose messages carry `key`, inside `tx`.
+fn replace_label_tx(
+    tx: &rusqlite::Transaction<'_>,
+    key: &LabelKey,
+    to: Option<&Target>,
+    cached: &[(i64, String)],
+    accounts: &BTreeSet<i64>,
+) -> rusqlite::Result<Vec<i64>> {
+    tx.execute(
+        "DELETE FROM label_registry WHERE label_key = ?1",
+        [key.as_str()],
+    )?;
+    if let Some(t) = to {
+        for a in accounts {
+            tx.execute(
+                "INSERT INTO label_registry (account_id, label_key, display_name, color) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![a, t.key.as_str(), t.name, t.color],
+            )?;
+        }
+    }
+    let mut out = Vec::new();
+    for (account, from) in cached {
+        tx.execute(
+            "INSERT INTO label_job (account_id, kind, from_kw, to_kw) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                account,
+                if to.is_some() { "rename" } else { "delete" },
+                from,
+                to.map(|t| t.keyword.as_str()),
+            ],
+        )?;
+        out.push(tx.last_insert_rowid());
+    }
+    Ok(out)
+}
+
+fn valid_name(name: &str) -> WriteResult<String> {
+    valid_label_path(name).map_err(|e| WriteError::invalid("name", e.to_string()))
 }

@@ -18,7 +18,7 @@ import type {
 	SendStatusDto
 } from '../../../packages/api-types/src/index.ts';
 import { calOp, calOpList, discardCalOp, hasCalOp, retryCalOp, resetCalOps } from './calOps.ts';
-import { accountState, currentIdentities, isMulti, replyIdentity } from './accounts.ts';
+import { accountState, currentIdentities, isInboxNs, isMulti, replyIdentity } from './accounts.ts';
 import { ACCOUNT_B, LABELS, bPositionOf, messageById, type Address, type Row } from './fixture.ts';
 import { quotedBody } from './render.ts';
 
@@ -130,6 +130,12 @@ function initialLabels(): LabelDto[] {
 		out.push(
 			{ key: 'shared', name: 'Shared', color: '#1f9c95', accountIds: [1] },
 			{ key: 'berg', name: 'Berg', color: '#8a4fd6', accountIds: [ACCOUNT_B] }
+		);
+	}
+	if (isInboxNs()) {
+		out.push(
+			{ key: 'work', name: 'Work', color: null, accountIds: [1] },
+			{ key: 'work/2026', name: 'Work/2026', color: null, accountIds: [1] }
 		);
 	}
 	return out;
@@ -523,8 +529,13 @@ export async function writeApi(
 
 	if (path === '/api/labels' && method === 'POST') {
 		const { name, color } = await json<Partial<NewLabelDto>>();
-		const trimmed = (name ?? '').trim();
-		if (!trimmed) return fail(422, 'invalid', 'a label needs a name');
+		if (!(name ?? '').trim()) return fail(422, 'invalid', 'a label needs a name');
+		// As the server: each `/`-segment trimmed, none empty.
+		const segments = (name ?? '').split('/').map((s) => s.trim());
+		if (segments.some((s) => !s)) {
+			return fail(422, 'invalid', `label name ${JSON.stringify(name)} has an empty path segment`);
+		}
+		const trimmed = segments.join('/');
 		const key = trimmed.toLowerCase();
 		if (labels.some((l) => l.key === key)) return fail(409, 'label_exists', 'that label exists');
 		const label: LabelDto = {
@@ -547,32 +558,65 @@ export async function writeApi(
 			const { name, color } = await json<{ name?: string; color?: string }>();
 			const jobIds: number[] = [];
 			if (color !== undefined) label.color = color === '' ? null : color;
+			const deleted: string[] = [];
 			if (name && name.trim() !== label.name) {
-				const newKey = name.trim().toLowerCase();
-				label.name = name.trim();
+				const newName = name.trim();
+				const newKey = newName.toLowerCase();
 				if (newKey !== key) {
-					label.key = newKey;
-					// Old and new key read as one while the job runs, so views switch at once.
-					renamed.set(key, newKey);
-					for (const [from, to] of renamed) if (to === key) renamed.set(from, newKey);
-					for (const o of overrides.values()) {
-						if (o.labels) o.labels = o.labels.map((l) => (l === key ? newKey : l));
+					// The label and its sub-labels move together, as on the server.
+					const depth = label.name.split('/').length;
+					const pairs = labels
+						.filter((l) => l.key === key || l.key.startsWith(`${key}/`))
+						.map((l) => {
+							const to = [newName, ...l.name.split('/').slice(depth)].join('/');
+							return { label: l, from: l.key, to, toKey: to.toLowerCase() };
+						});
+					const olds = new Set(pairs.map((p) => p.from));
+					if (newKey.startsWith(`${key}/`) || pairs.some((p) => olds.has(p.toKey))) {
+						return fail(
+							409,
+							'conflict',
+							`renaming the label to ${JSON.stringify(newName)} would overlap with itself`
+						);
 					}
-					jobIds.push(startJob(ctx, { kind: 'rename', label: key, to: newKey }, () => {}));
-					labelEvent(ctx, { key }, 'delete');
+					const taken = pairs.find((p) => labels.some((l) => l.key === p.toKey));
+					if (taken) return fail(409, 'conflict', `the label ${JSON.stringify(taken.to)} exists`);
+					for (const p of pairs) {
+						p.label.name = p.to;
+						p.label.key = p.toKey;
+						// Old and new key read as one while the job runs, so views switch at once.
+						renamed.set(p.from, p.toKey);
+						for (const [from, to] of renamed) if (to === p.from) renamed.set(from, p.toKey);
+						for (const o of overrides.values()) {
+							if (o.labels) o.labels = o.labels.map((l) => (l === p.from ? p.toKey : l));
+						}
+						jobIds.push(startJob(ctx, { kind: 'rename', label: p.from, to: p.toKey }, () => {}));
+						labelEvent(ctx, { key: p.from }, 'delete');
+						deleted.push(p.from);
+						if (p.label !== label) labelEvent(ctx, p.label);
+					}
+				} else {
+					label.name = newName;
 				}
 			}
 			labelEvent(ctx, label);
-			const body: LabelChangeDto = { label, jobId: jobIds[0] ?? null, jobIds };
+			const body: LabelChangeDto = { label, jobId: jobIds[0] ?? null, jobIds, deleted };
 			return ok(200, body);
 		}
 		if (method === 'DELETE') {
-			labels = labels.filter((l) => l !== label);
-			const id = startJob(ctx, { kind: 'delete', label: key, to: null }, () =>
-				deletedLabels.add(key)
+			// The label and every sub-label, one job each.
+			const gone = labels.filter((l) => l.key === key || l.key.startsWith(`${key}/`));
+			labels = labels.filter((l) => !gone.includes(l));
+			const jobIds = gone.map((l) =>
+				startJob(ctx, { kind: 'delete', label: l.key, to: null }, () => deletedLabels.add(l.key))
 			);
-			labelEvent(ctx, { key }, 'delete');
-			const body: LabelChangeDto = { label: null, jobId: id, jobIds: [id] };
+			for (const l of gone) labelEvent(ctx, { key: l.key }, 'delete');
+			const body: LabelChangeDto = {
+				label: null,
+				jobId: jobIds[0] ?? null,
+				jobIds,
+				deleted: gone.map((l) => l.key)
+			};
 			return ok(202, body);
 		}
 	}

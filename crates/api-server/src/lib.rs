@@ -13,6 +13,7 @@ pub mod ratelimit;
 mod reminders;
 pub mod replica;
 pub mod session;
+mod settings;
 pub use tagmail_api_core::sqlite_store;
 mod upload;
 pub mod web;

@@ -1075,3 +1075,468 @@ async fn a_run_never_claims_an_op_that_left_pending() {
         ]
     );
 }
+
+/// The keyword of the label `name`.
+fn label_kw(name: &str) -> String {
+    tagmail_core::encode_label(name, tagmail_core::DEFAULT_KEYWORD_LIMIT)
+        .unwrap()
+        .as_str()
+        .to_owned()
+}
+
+fn label_flags(names: &[&str]) -> Vec<Flag> {
+    names.iter().map(|n| Flag::Keyword(label_kw(n))).collect()
+}
+
+/// A fixture synced once with `messages` (mailbox, Message-ID, labels),
+/// every label registered under its own name, and the engine stopped so
+/// jobs only run when a test restarts it.
+async fn label_fixture(srv: &Shared, messages: &[(&str, &str, &[&str])]) -> (Fixture, Vec<u32>) {
+    let mut uids = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
+    for (i, (mailbox, id, labels)) in messages.iter().enumerate() {
+        let date = 1_790_000_000 + i64::try_from(i).unwrap();
+        let uid = lock(srv).append(mailbox, msg(id, "Labelled", date));
+        lock(srv).set_flags(mailbox, uid, &label_flags(labels));
+        uids.push(uid);
+        names.extend(labels.iter().map(|l| (*l).to_owned()));
+    }
+    let f = fixture(srv).await;
+    f.engine.start_all().await.unwrap();
+    eventually("initial sync", || f.all_live()).await;
+    let expected = i64::try_from(names.len()).unwrap();
+    eventually("labels cached", || async {
+        f.query("SELECT count(*) FROM label WHERE kind = 'keyword'", |r| {
+            r.get::<_, i64>(0)
+        })
+        .await[0]
+            == expected
+    })
+    .await;
+    f.engine.shutdown().await;
+    register(&f, &names.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    (f, uids)
+}
+
+/// Registers each name under its own key for account 1.
+async fn register(f: &Fixture, names: &[&str]) {
+    let rows: Vec<(String, String)> = names
+        .iter()
+        .map(|n| (tagmail_core::LabelKey::of(n).to_string(), (*n).to_owned()))
+        .collect();
+    f.stores
+        .config
+        .write(move |tx| {
+            for (key, name) in rows {
+                tx.execute(
+                    "INSERT OR REPLACE INTO label_registry (account_id, label_key, display_name) \
+                     VALUES (1, ?1, ?2)",
+                    [key, name],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// The registry as `(key, display name)`, by key.
+async fn registry_rows(f: &Fixture) -> Vec<(String, String)> {
+    f.stores
+        .config
+        .read(|c| {
+            let mut stmt =
+                c.prepare("SELECT label_key, display_name FROM label_registry ORDER BY label_key")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<tagmail_store::rusqlite::Result<_>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap()
+}
+
+/// Queued label jobs as `(id, kind, from, to)`, by id.
+async fn job_rows(f: &Fixture) -> Vec<(i64, String, String, Option<String>)> {
+    f.stores
+        .config
+        .read(|c| {
+            let mut stmt =
+                c.prepare("SELECT id, kind, from_kw, to_kw FROM label_job ORDER BY id")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<tagmail_store::rusqlite::Result<_>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap()
+}
+
+/// `label` changes since `from` as `(op, key)`.
+async fn label_changes(f: &Fixture, from: ChangeCursor) -> Vec<(&'static str, String)> {
+    let tagmail_store::Changes::Page { changes, .. } = f
+        .stores
+        .cache
+        .changes_since(from, 1000, tagmail_core::ChangeFilter::WithCalendar)
+        .await
+        .unwrap()
+    else {
+        panic!("gone");
+    };
+    changes
+        .into_iter()
+        .filter(|c| c.entity == tagmail_store::Entity::Label)
+        .map(|c| {
+            let payload: serde_json::Value =
+                serde_json::from_str(c.payload.as_deref().unwrap()).unwrap();
+            let op = match c.op {
+                tagmail_store::ChangeOp::Delete => "delete",
+                _ => "upsert",
+            };
+            (op, payload["key"].as_str().unwrap().to_owned())
+        })
+        .collect()
+}
+
+/// Restarts the engine and waits until every label job is done.
+async fn run_jobs(f: Fixture, srv: &Shared) -> Fixture {
+    let f = f.restart(srv, false).await;
+    f.engine.start_all().await.unwrap();
+    eventually("label jobs done", || async {
+        f.engine.label_job_dtos().await.unwrap().is_empty()
+    })
+    .await;
+    f
+}
+
+/// The `$label_` keywords of one message on the server.
+fn server_labels(srv: &Shared, mailbox: &str, uid: u32) -> Vec<String> {
+    lock(srv)
+        .flags_of(mailbox, uid)
+        .into_iter()
+        .filter(|f| f.starts_with("$label_"))
+        .collect()
+}
+
+fn sorted_kws(names: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = names.iter().map(|n| label_kw(n)).collect();
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn label_delete_cascades_to_sub_labels_only() {
+    let srv = server(CAPS);
+    let (f, uids) = label_fixture(
+        &srv,
+        &[
+            (
+                "INBOX",
+                "d1@x",
+                &[
+                    "Work",
+                    "Work/2026",
+                    "Work/2026/Q1",
+                    "Workshop",
+                    "Work_x",
+                    "Work%",
+                ],
+            ),
+            ("Archive", "d2@x", &["Work/2026/Q1", "Workshop"]),
+        ],
+    )
+    .await;
+    // A dormant folder row whose key looks like a sub-label.
+    let archive = f.mailbox_id("Archive").await;
+    f.stores
+        .cache
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO label (account_id, label_key, kind, mailbox_id) \
+                 VALUES (1, 'work/archive', 'folder', ?1)",
+                [archive],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let head = f.stores.cache.head().await.unwrap();
+
+    let change = f.engine.delete_label("Work".into()).await.unwrap();
+    assert_eq!(change.label, None);
+    assert_eq!(change.deleted, ["work", "work/2026", "work/2026/q1"]);
+    let jobs = job_rows(&f).await;
+    assert_eq!(jobs.len(), 3, "one job per label: {jobs:?}");
+    assert_eq!(change.job_ids, jobs.iter().map(|j| j.0).collect::<Vec<_>>());
+    assert!(jobs.iter().all(|j| j.1 == "delete" && j.3.is_none()));
+    let mut from: Vec<String> = jobs.iter().map(|j| j.2.clone()).collect();
+    from.sort();
+    assert_eq!(from, sorted_kws(&["Work", "Work/2026", "Work/2026/Q1"]));
+    assert_eq!(
+        registry_rows(&f).await,
+        [
+            ("work%".to_owned(), "Work%".to_owned()),
+            ("work_x".to_owned(), "Work_x".to_owned()),
+            ("workshop".to_owned(), "Workshop".to_owned()),
+        ]
+    );
+    assert_eq!(
+        f.query("SELECT label_key FROM label WHERE kind = 'folder'", |r| {
+            r.get::<_, String>(0)
+        })
+        .await,
+        ["work/archive"],
+        "the dormant folder row is untouched"
+    );
+    assert_eq!(
+        label_changes(&f, head).await,
+        [
+            ("delete", "work".to_owned()),
+            ("delete", "work/2026".to_owned()),
+            ("delete", "work/2026/q1".to_owned()),
+        ]
+    );
+
+    let f = run_jobs(f, &srv).await;
+    assert_eq!(
+        server_labels(&srv, "INBOX", uids[0]),
+        sorted_kws(&["Workshop", "Work_x", "Work%"])
+    );
+    assert_eq!(
+        server_labels(&srv, "Archive", uids[1]),
+        sorted_kws(&["Workshop"])
+    );
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn label_delete_of_a_leaf_and_its_refusals() {
+    let srv = server(CAPS);
+    let (f, _) = label_fixture(
+        &srv,
+        &[("INBOX", "e1@x", &["Work", "Work/2026", "Work/2026/Q1"])],
+    )
+    .await;
+    assert!(matches!(
+        f.engine.delete_label("Nope".into()).await,
+        Err(tagmail_api_core::WriteError::NotFound(_))
+    ));
+    // `Work/2` is a prefix of a sub-label's key, not a label.
+    assert!(matches!(
+        f.engine.delete_label("Work/2".into()).await,
+        Err(tagmail_api_core::WriteError::NotFound(_))
+    ));
+
+    // An unfinished job on a sub-label refuses the whole cascade.
+    let busy = label_kw("Work/2026/Q1");
+    f.stores
+        .config
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO label_job (account_id, kind, from_kw) VALUES (1, 'delete', ?1)",
+                [busy],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let registry = registry_rows(&f).await;
+    let jobs = job_rows(&f).await;
+    assert!(matches!(
+        f.engine.delete_label("work".into()).await,
+        Err(tagmail_api_core::WriteError::Conflict(_))
+    ));
+    assert_eq!(registry_rows(&f).await, registry, "registry unchanged");
+    assert_eq!(job_rows(&f).await, jobs, "no new jobs");
+    f.stores
+        .config
+        .write(|tx| {
+            tx.execute("DELETE FROM label_job", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let head = f.stores.cache.head().await.unwrap();
+    let change = f.engine.delete_label("work/2026/q1".into()).await.unwrap();
+    assert_eq!(change.deleted, ["work/2026/q1"]);
+    assert_eq!(job_rows(&f).await.len(), 1);
+    assert_eq!(
+        registry_rows(&f).await,
+        [
+            ("work".to_owned(), "Work".to_owned()),
+            ("work/2026".to_owned(), "Work/2026".to_owned()),
+        ]
+    );
+    assert_eq!(
+        label_changes(&f, head).await,
+        [("delete", "work/2026/q1".to_owned())]
+    );
+}
+
+/// Messages of the rename cascade tests: mixed-case sub-labels, a legacy
+/// empty segment and unrelated labels sharing the prefix.
+const RENAME_MESSAGES: &[(&str, &str, &[&str])] = &[
+    ("INBOX", "r1@x", &["Work", "work/ProJects"]),
+    ("INBOX", "r2@x", &["work/ProJects", "WORK/ProJects/qA"]),
+    (
+        "INBOX",
+        "r3@x",
+        &["Work", "work/ProJects", "WORK/ProJects/qA", "Workshop"],
+    ),
+    ("Archive", "r4@x", &["WORK/ProJects/qA", "Work//Legacy"]),
+];
+
+/// Renames `Work` to `Job` and runs the jobs, newest first with
+/// `reverse`; the final `$label_` keywords of each message.
+async fn rename_cascade(reverse: bool) -> Vec<Vec<String>> {
+    let srv = server(CAPS);
+    let (f, uids) = label_fixture(&srv, RENAME_MESSAGES).await;
+    let head = f.stores.cache.head().await.unwrap();
+    let change = f
+        .engine
+        .update_label(
+            "work".into(),
+            LabelPatchDto {
+                name: Some("Job".into()),
+                color: None,
+            },
+        )
+        .await
+        .unwrap();
+    let label = change.label.unwrap();
+    assert_eq!((label.key.as_str(), label.name.as_str()), ("job", "Job"));
+    assert_eq!(
+        change.deleted,
+        ["work", "work//legacy", "work/projects", "work/projects/qa"]
+    );
+    let jobs = job_rows(&f).await;
+    assert_eq!(jobs.len(), 4, "one job per label: {jobs:?}");
+    assert_eq!(change.job_ids, jobs.iter().map(|j| j.0).collect::<Vec<_>>());
+    let mut pairs: Vec<(String, String)> = jobs
+        .iter()
+        .map(|j| (j.2.clone(), j.3.clone().unwrap()))
+        .collect();
+    pairs.sort();
+    let mut expected: Vec<(String, String)> = [
+        ("Work", "Job"),
+        ("work/ProJects", "Job/ProJects"),
+        ("WORK/ProJects/qA", "Job/ProJects/qA"),
+        ("Work//Legacy", "Job//Legacy"),
+    ]
+    .iter()
+    .map(|(a, b)| (label_kw(a), label_kw(b)))
+    .collect();
+    expected.sort();
+    assert_eq!(pairs, expected);
+    assert_eq!(
+        registry_rows(&f).await,
+        [
+            ("job".to_owned(), "Job".to_owned()),
+            ("job//legacy".to_owned(), "Job//Legacy".to_owned()),
+            ("job/projects".to_owned(), "Job/ProJects".to_owned()),
+            ("job/projects/qa".to_owned(), "Job/ProJects/qA".to_owned()),
+            ("workshop".to_owned(), "Workshop".to_owned()),
+        ]
+    );
+    let changes = label_changes(&f, head).await;
+    let mut want = Vec::new();
+    for (old, new) in [
+        ("work", "job"),
+        ("work//legacy", "job//legacy"),
+        ("work/projects", "job/projects"),
+        ("work/projects/qa", "job/projects/qa"),
+    ] {
+        want.push(("delete", old.to_owned()));
+        want.push(("upsert", new.to_owned()));
+    }
+    assert_eq!(changes, want, "one Delete+Upsert per renamed label");
+
+    if reverse {
+        f.stores
+            .config
+            .write(|tx| {
+                tx.execute("UPDATE label_job SET id = 1000 - id", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    let f = run_jobs(f, &srv).await;
+    f.engine.shutdown().await;
+    RENAME_MESSAGES
+        .iter()
+        .zip(&uids)
+        .map(|((mailbox, _, _), uid)| server_labels(&srv, mailbox, *uid))
+        .collect()
+}
+
+#[tokio::test]
+async fn label_rename_cascades_in_any_job_order() {
+    let forward = rename_cascade(false).await;
+    assert_eq!(
+        forward,
+        [
+            sorted_kws(&["Job", "Job/ProJects"]),
+            sorted_kws(&["Job/ProJects", "Job/ProJects/qA"]),
+            sorted_kws(&["Job", "Job/ProJects", "Job/ProJects/qA", "Workshop"]),
+            sorted_kws(&["Job/ProJects/qA", "Job//Legacy"]),
+        ]
+    );
+    assert_eq!(rename_cascade(true).await, forward, "reverse job order");
+}
+
+#[tokio::test]
+async fn label_rename_refusals_change_nothing() {
+    let srv = server(CAPS);
+    let (f, _) = label_fixture(&srv, &[("INBOX", "c1@x", &["Work", "Work/2026"])]).await;
+    let long = format!("W/{}", "a".repeat(189));
+    register(&f, &["Job/2026", "W", &long]).await;
+    let registry = registry_rows(&f).await;
+    let rename = |key: &str, name: &str| {
+        f.engine.update_label(
+            key.to_owned(),
+            LabelPatchDto {
+                name: Some(name.to_owned()),
+                color: None,
+            },
+        )
+    };
+    for (key, name, status) in [
+        // A sub-label's new key exists outside the cascade.
+        ("work", "Job", 409),
+        // The rename overlaps itself.
+        ("work", "Work/Old", 409),
+        ("work", "Work/X", 409),
+        ("work", "work/2026/x", 409),
+        // A sub-label's keyword would exceed 200 bytes.
+        ("w", "Work", 422),
+        ("work", "a//b", 422),
+        ("work", "/a", 422),
+        ("work", "a/", 422),
+        ("work", &"a".repeat(201), 422),
+    ] {
+        let got = match rename(key, name).await {
+            Err(tagmail_api_core::WriteError::Conflict(_)) => 409,
+            Err(tagmail_api_core::WriteError::Invalid { .. }) => 422,
+            other => panic!("{key} -> {name}: {other:?}"),
+        };
+        assert_eq!(got, status, "{key} -> {name}");
+        assert_eq!(registry_rows(&f).await, registry, "{key} -> {name}");
+        assert!(job_rows(&f).await.is_empty(), "{key} -> {name}");
+    }
+
+    // A case-only rename changes the display name only.
+    let head = f.stores.cache.head().await.unwrap();
+    let change = rename("work", "WORK").await.unwrap();
+    assert_eq!(change.label.unwrap().name, "WORK");
+    assert!(change.job_ids.is_empty() && change.deleted.is_empty());
+    assert!(job_rows(&f).await.is_empty());
+    let after = registry_rows(&f).await;
+    assert!(after.contains(&("work".to_owned(), "WORK".to_owned())));
+    assert!(after.contains(&("work/2026".to_owned(), "Work/2026".to_owned())));
+    assert_eq!(
+        label_changes(&f, head).await,
+        [("upsert", "work".to_owned())]
+    );
+}

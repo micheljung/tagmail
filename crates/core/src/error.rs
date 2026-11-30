@@ -6,6 +6,12 @@ pub enum Error {
     EmptyLabel,
     #[error("encoded label keyword is {len} bytes, over the {limit}-byte limit")]
     LabelTooLong { len: usize, limit: usize },
+    #[error("label name {0:?} has an empty path segment")]
+    EmptyLabelSegment(String),
+    #[error("label name is {len} characters, over the {limit}-character limit")]
+    LabelNameTooLong { len: usize, limit: usize },
+    #[error("label name {0:?} contains a control character")]
+    ControlCharInLabel(String),
     #[error("keyword {0:?} is not a $label_ keyword")]
     NotALabelKeyword(String),
     #[error("invalid =HH escape in label keyword {0:?}")]

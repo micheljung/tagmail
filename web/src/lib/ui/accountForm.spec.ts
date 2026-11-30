@@ -23,7 +23,9 @@ const account: AccountDto = {
 	smtpTls: 'tls',
 	username: 'me@example.com',
 	maxConnections: 4,
-	authMethod: 'password'
+	authMethod: 'password',
+	personalNamespace: null,
+	archiveMode: 'move_archive'
 };
 
 const google: AccountDto = { ...account, authMethod: 'oauth_google' };

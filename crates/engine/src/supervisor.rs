@@ -1553,7 +1553,8 @@ async fn run_account<F: ConnectorFactory>(
         id,
     )
     .with_overlays(inner.overlays.clone())
-    .with_blob_writes(inner.blob_writes(id));
+    .with_blob_writes(inner.blob_writes(id))
+    .with_config(stores.config.clone());
     #[cfg(feature = "calendar")]
     let ctx = ctx.with_invites(inner.calendar.invite_hook());
     let account = AccountRun {

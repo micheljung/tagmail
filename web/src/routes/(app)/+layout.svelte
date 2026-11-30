@@ -7,6 +7,7 @@
 	import {
 		accounts,
 		currentAccount,
+		folderSettings,
 		hub,
 		lists,
 		nav,
@@ -172,6 +173,7 @@
 		};
 		void nav.load();
 		void accounts.load();
+		void folderSettings.load();
 		// Outbox and op events matter on every page, not only once a list loaded.
 		if (!hub.running) hub.start(undefined);
 		void ops.load().catch(() => undefined);
@@ -217,6 +219,7 @@
 			void invalidateAll();
 			void nav.load();
 			void accounts.load();
+			void folderSettings.load();
 			for (const list of lists.all()) void list.load();
 		});
 		return () => {

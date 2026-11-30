@@ -312,6 +312,33 @@ pub struct AccountDto {
     /// Absent in data written before OAuth support: `password`.
     #[serde(default)]
     pub auth_method: AuthMethod,
+    /// The server's personal NAMESPACE prefix as last seen; `null` when
+    /// unknown or none. `""` (Dovecot's default) counts as unknown.
+    #[serde(default)]
+    pub personal_namespace: Option<String>,
+    /// How the account archives: the configured mode, else detected from
+    /// its mailboxes.
+    #[serde(default)]
+    pub archive_mode: ArchiveModeDto,
+}
+
+/// [`tagmail_core::ops::ArchiveMode`]: MOVE to the archive folder, or
+/// Gmail-like (`\All`) only leave INBOX.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveModeDto {
+    #[default]
+    MoveArchive,
+    MoveAll,
+}
+
+impl From<tagmail_core::ops::ArchiveMode> for ArchiveModeDto {
+    fn from(m: tagmail_core::ops::ArchiveMode) -> ArchiveModeDto {
+        match m {
+            tagmail_core::ops::ArchiveMode::MoveArchive => ArchiveModeDto::MoveArchive,
+            tagmail_core::ops::ArchiveMode::MoveAll => ArchiveModeDto::MoveAll,
+        }
+    }
 }
 
 /// `GET /api/accounts`.
@@ -440,6 +467,21 @@ pub struct AccountTestDto {
     pub mailboxes: Option<u32>,
 }
 
+/// `GET /api/settings/folders`: whether hidden folders are listed, for
+/// every device of the owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderSettingsDto {
+    pub show_hidden: bool,
+}
+
+/// Body of `PATCH /api/settings/folders`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FolderSettingsPatchDto {
+    pub show_hidden: bool,
+}
+
 /// Body of every error response and of the SSE `reset` event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -493,6 +535,43 @@ pub struct MailboxDto {
     pub name: String,
     pub delimiter: Option<String>,
     pub special_use: Option<SpecialUseDto>,
+    /// The name without the personal namespace (else `INBOX<delimiter>`),
+    /// levels separated by `/`; unique within the account.
+    pub path: String,
+    /// A housekeeping folder (Templates) left out of the folder tree.
+    pub hidden: bool,
+    /// The effective role: special-use, else a well-known name.
+    pub role: Option<MailboxRoleDto>,
+    /// Cached messages not yet expunged, `\Deleted` ones included.
+    pub messages: u32,
+}
+
+/// [`tagmail_core::ops::MailboxRole`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum MailboxRoleDto {
+    Inbox,
+    Sent,
+    Drafts,
+    Trash,
+    Junk,
+    Archive,
+    All,
+}
+
+impl From<tagmail_core::ops::MailboxRole> for MailboxRoleDto {
+    fn from(r: tagmail_core::ops::MailboxRole) -> MailboxRoleDto {
+        use tagmail_core::ops::MailboxRole;
+        match r {
+            MailboxRole::Inbox => MailboxRoleDto::Inbox,
+            MailboxRole::Sent => MailboxRoleDto::Sent,
+            MailboxRole::Drafts => MailboxRoleDto::Drafts,
+            MailboxRole::Trash => MailboxRoleDto::Trash,
+            MailboxRole::Junk => MailboxRoleDto::Junk,
+            MailboxRole::Archive => MailboxRoleDto::Archive,
+            MailboxRole::All => MailboxRoleDto::All,
+        }
+    }
 }
 
 /// `GET /api/labels`, one entry per label key across accounts. The view of

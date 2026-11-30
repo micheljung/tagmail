@@ -15,11 +15,22 @@ use crate::error::{Error, Result};
 use crate::flags::{Flags, Keyword, KeywordSet};
 use crate::ids::{MailboxRef, SpecialUse};
 use crate::label::{KeywordClass, LabelKey, classify_keyword};
+use crate::mailbox_name::decode_mailbox_name;
 
 /// Name of the archive folder created when a server has neither `\Archive`
 /// nor `\All`.
 pub const ARCHIVE_NAME: &str = "Archive";
 const INBOX: &str = "INBOX";
+/// Names Trash and Junk are found by when the server has no special-use
+/// attribute for them; the first is the one created when none exists.
+pub const TRASH_NAMES: &[&str] = &["Trash", "Deleted Items", "Deleted Messages"];
+pub const JUNK_NAMES: &[&str] = &["Junk", "Spam", "Junk E-mail"];
+const SENT_NAMES: &[&str] = &["Sent", "Sent Items", "Sent Messages"];
+const DRAFTS_NAMES: &[&str] = &["Drafts"];
+const ALL_NAMES: &[&str] = &["All Mail"];
+/// Folders other clients keep for themselves (Horde's and Thunderbird's
+/// message templates), hidden unless asked for.
+pub const HOUSEKEEPING_NAMES: &[&str] = &["Templates"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OpKind {
@@ -228,6 +239,129 @@ impl Role {
         } else {
             Role::Folder
         }
+    }
+}
+
+/// What a mailbox is to display and folder guards: [`Role`] plus folders
+/// that only their name marks, for servers without SPECIAL-USE. Ops keep
+/// using [`Role::of`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MailboxRole {
+    Inbox,
+    Sent,
+    Drafts,
+    Trash,
+    Junk,
+    Archive,
+    All,
+}
+
+/// The effective role of a mailbox: `INBOX`, then its special-use
+/// attribute, else a well-known name at the top level, directly under
+/// `INBOX` or directly in the personal `namespace`.
+pub fn role_of(
+    name: &str,
+    special_use: Option<SpecialUse>,
+    delimiter: Option<char>,
+    namespace: Option<&str>,
+) -> Option<MailboxRole> {
+    if name.eq_ignore_ascii_case(INBOX) {
+        return Some(MailboxRole::Inbox);
+    }
+    let by_use = special_use.and_then(|u| match u {
+        SpecialUse::Sent => Some(MailboxRole::Sent),
+        SpecialUse::Drafts => Some(MailboxRole::Drafts),
+        SpecialUse::Trash => Some(MailboxRole::Trash),
+        SpecialUse::Junk => Some(MailboxRole::Junk),
+        SpecialUse::Archive => Some(MailboxRole::Archive),
+        SpecialUse::All => Some(MailboxRole::All),
+        SpecialUse::Flagged | SpecialUse::Important => None,
+    });
+    by_use.or_else(|| {
+        [
+            (SENT_NAMES, MailboxRole::Sent),
+            (DRAFTS_NAMES, MailboxRole::Drafts),
+            (TRASH_NAMES, MailboxRole::Trash),
+            (JUNK_NAMES, MailboxRole::Junk),
+            (&[ARCHIVE_NAME], MailboxRole::Archive),
+            (ALL_NAMES, MailboxRole::All),
+        ]
+        .into_iter()
+        .find(|(leaves, _)| named(leaves, name, delimiter, namespace))
+        .map(|(_, role)| role)
+    })
+}
+
+/// Whether `name` is a housekeeping folder ([`HOUSEKEEPING_NAMES`]) with no
+/// role, at the top level or directly in the personal namespace.
+pub fn is_housekeeping(
+    name: &str,
+    special_use: Option<SpecialUse>,
+    delimiter: Option<char>,
+    namespace: Option<&str>,
+) -> bool {
+    role_of(name, special_use, delimiter, namespace).is_none()
+        && named(HOUSEKEEPING_NAMES, name, delimiter, namespace)
+}
+
+/// Whether `name` is one of `leaves` (see [`folder_named`]) once the
+/// personal `namespace` is stripped.
+fn named(leaves: &[&str], name: &str, delimiter: Option<char>, namespace: Option<&str>) -> bool {
+    let local = personal_namespace(namespace)
+        .and_then(|p| name.strip_prefix(p))
+        .unwrap_or(name);
+    folder_named(leaves, [(local, delimiter)]).is_some()
+}
+
+/// The server's personal namespace prefix; an empty one (Dovecot's
+/// default) says nothing.
+fn personal_namespace(namespace: Option<&str>) -> Option<&str> {
+    namespace.filter(|p| !p.is_empty())
+}
+
+/// How a mailbox is shown: mUTF-7 decoded, without the personal
+/// `namespace` prefix (else without `INBOX<delimiter>`), with `/` between
+/// levels. `INBOX` stays `INBOX`.
+pub fn display_path(raw_name: &str, delimiter: Option<char>, namespace: Option<&str>) -> String {
+    let local = personal_namespace(namespace)
+        .and_then(|p| raw_name.strip_prefix(p))
+        .or_else(|| under_inbox(raw_name, delimiter))
+        .filter(|l| !l.is_empty())
+        .unwrap_or(raw_name);
+    slash_path(local, delimiter)
+}
+
+/// [`display_path`] for all mailboxes `(raw_name, delimiter)` of one
+/// account, in order. Mailboxes whose stripped paths collide keep their
+/// full name, so each path names one mailbox.
+pub fn display_paths<'a, I>(mailboxes: I, namespace: Option<&str>) -> Vec<String>
+where
+    I: IntoIterator<Item = (&'a str, Option<char>)>,
+{
+    let mailboxes: Vec<_> = mailboxes.into_iter().collect();
+    let stripped: Vec<_> = mailboxes
+        .iter()
+        .map(|(n, d)| display_path(n, *d, namespace))
+        .collect();
+    stripped
+        .iter()
+        .zip(&mailboxes)
+        .map(|(path, (n, d))| {
+            if stripped.iter().filter(|p| *p == path).count() > 1 {
+                slash_path(n, *d)
+            } else {
+                path.clone()
+            }
+        })
+        .collect()
+}
+
+/// `name` decoded, with the server's delimiter replaced by `/`.
+fn slash_path(name: &str, delimiter: Option<char>) -> String {
+    let decoded = decode_mailbox_name(name);
+    match delimiter {
+        Some(d) if d != '/' => decoded.replace(d, "/"),
+        _ => decoded,
     }
 }
 
@@ -975,5 +1109,136 @@ mod tests {
             message_search(&gmail, Some("g@x")),
             MessageSearch::MessageId("g@x".into())
         );
+    }
+
+    #[test]
+    fn role_of_uses_inbox_then_special_use_then_names() {
+        let role = |n, u, d, ns| role_of(n, u, d, ns);
+        assert_eq!(
+            role("inbox", None, Some('.'), None),
+            Some(MailboxRole::Inbox)
+        );
+        assert_eq!(
+            role("Papierkorb", Some(SpecialUse::Trash), Some('/'), None),
+            Some(MailboxRole::Trash)
+        );
+        assert_eq!(
+            role("[Gmail]/All Mail", Some(SpecialUse::All), Some('/'), None),
+            Some(MailboxRole::All)
+        );
+        assert_eq!(
+            role("INBOX.Trash", None, Some('.'), None),
+            Some(MailboxRole::Trash)
+        );
+        assert_eq!(
+            role("INBOX.Trash", None, Some('.'), Some("INBOX.")),
+            Some(MailboxRole::Trash)
+        );
+        assert_eq!(role("Projects/Trash", None, Some('/'), None), None);
+        assert_eq!(role("Projects", None, Some('/'), None), None);
+        for (name, want) in [
+            ("Sent Items", MailboxRole::Sent),
+            ("INBOX/Sent Messages", MailboxRole::Sent),
+            ("Drafts", MailboxRole::Drafts),
+            ("Deleted Items", MailboxRole::Trash),
+            ("spam", MailboxRole::Junk),
+            ("INBOX/Junk E-mail", MailboxRole::Junk),
+            ("Archive", MailboxRole::Archive),
+            ("All Mail", MailboxRole::All),
+        ] {
+            assert_eq!(role(name, None, Some('/'), Some("")), Some(want), "{name}");
+        }
+        assert_eq!(
+            role("Mail/Sent", None, Some('/'), Some("Mail/")),
+            Some(MailboxRole::Sent)
+        );
+        assert_eq!(role("Mail/Sent", None, Some('/'), None), None);
+        assert_eq!(
+            role("Starred", Some(SpecialUse::Flagged), Some('/'), None),
+            None
+        );
+    }
+
+    #[test]
+    fn role_semantics_for_ops_are_unchanged() {
+        assert_eq!(Role::of("INBOX.Trash", None), Role::Folder);
+        assert_eq!(
+            Role::of("Bin", Some(SpecialUse::Trash)),
+            Role::Special(SpecialUse::Trash)
+        );
+        assert_eq!(Role::of("Inbox", None), Role::Inbox);
+    }
+
+    #[test]
+    fn display_path_strips_the_personal_namespace() {
+        assert_eq!(
+            display_path("INBOX.Projects.Foo", Some('.'), None),
+            "Projects/Foo"
+        );
+        assert_eq!(
+            display_path("INBOX.Projects.Foo", Some('.'), Some("INBOX.")),
+            "Projects/Foo"
+        );
+        assert_eq!(
+            display_path("INBOX/Projects/Foo", Some('/'), Some("")),
+            "Projects/Foo"
+        );
+        assert_eq!(
+            display_path("Mail/Projects/Foo", Some('/'), Some("Mail/")),
+            "Projects/Foo"
+        );
+        assert_eq!(display_path("Mail/Foo", Some('/'), None), "Mail/Foo");
+        assert_eq!(
+            display_path("Mailbox/Foo", Some('/'), Some("Mail/")),
+            "Mailbox/Foo"
+        );
+        assert_eq!(
+            display_path("Projects.Foo", Some('.'), None),
+            "Projects/Foo"
+        );
+        assert_eq!(display_path("INBOX", Some('.'), Some("INBOX.")), "INBOX");
+        assert_eq!(display_path("INBOX", None, None), "INBOX");
+    }
+
+    #[test]
+    fn display_path_decodes_mutf7_once() {
+        assert_eq!(display_path("INBOX.&AOQ-", Some('.'), None), "ä");
+        assert_eq!(display_path("INBOX.&-AOQ-", Some('.'), None), "&AOQ-");
+        assert_eq!(
+            display_path("Entw&APw-rfe/A", Some('/'), Some("")),
+            "Entwürfe/A"
+        );
+    }
+
+    #[test]
+    fn display_paths_keep_the_full_name_on_collision() {
+        assert_eq!(
+            display_paths(
+                [
+                    ("INBOX.Foo", Some('.')),
+                    ("Foo", Some('.')),
+                    ("INBOX.Bar", Some('.')),
+                ],
+                None
+            ),
+            ["INBOX/Foo", "Foo", "Bar"]
+        );
+        assert_eq!(
+            display_paths([("INBOX/Foo", Some('/')), ("Bar", Some('/'))], Some("")),
+            ["Foo", "Bar"]
+        );
+    }
+
+    #[test]
+    fn templates_is_housekeeping_only_near_the_top() {
+        let hk = |n, u, d, ns| is_housekeeping(n, u, d, ns);
+        assert!(hk("Templates", None, Some('/'), None));
+        assert!(hk("templates", None, Some('/'), Some("")));
+        assert!(hk("INBOX.Templates", None, Some('.'), None));
+        assert!(hk("INBOX.Templates", None, Some('.'), Some("INBOX.")));
+        assert!(hk("Mail/Templates", None, Some('/'), Some("Mail/")));
+        assert!(!hk("Projects/Templates", None, Some('/'), None));
+        assert!(!hk("Templates", Some(SpecialUse::Drafts), Some('/'), None));
+        assert!(!hk("Drafts", None, Some('/'), None));
     }
 }

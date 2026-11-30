@@ -1,5 +1,6 @@
 //! What one account's sync needs from the outside: the cache, the blob
-//! store and the change feed it publishes to after each commit.
+//! store, the change feed it publishes to after each commit and, when the
+//! account row is kept up to date, the config database.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -8,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tagmail_api_core::ChangeFeed;
 use tagmail_core::AccountId;
 use tagmail_store::rusqlite::Connection;
-use tagmail_store::{BlobStore, CacheDb, changes};
+use tagmail_store::{BlobStore, CacheDb, ConfigDb, changes};
 use tokio::sync::Semaphore;
 
 use crate::cache::{InboxCandidates, W};
@@ -37,6 +38,9 @@ pub struct Ctx {
     pub feed: Arc<ChangeFeed>,
     pub account: AccountId,
     pub overlays: Arc<Overlays>,
+    /// Where [`crate::sync::list`] records the account's personal
+    /// namespace; `None` skips it.
+    pub config: Option<Arc<ConfigDb>>,
     blob_writes: Arc<Semaphore>,
     clock: Arc<AtomicI64>,
     candidates: Arc<Mutex<InboxCandidates>>,
@@ -62,6 +66,7 @@ impl Ctx {
             feed,
             account,
             overlays: Arc::default(),
+            config: None,
             blob_writes: Arc::new(Semaphore::new(MAX_BLOB_WRITES)),
             clock: Arc::new(AtomicI64::new(0)),
             candidates: Arc::default(),
@@ -73,6 +78,12 @@ impl Ctx {
     #[cfg(feature = "calendar")]
     pub(crate) fn with_invites(mut self, hook: Arc<dyn InviteHook>) -> Ctx {
         self.invites = Some(hook);
+        self
+    }
+
+    /// Keeps `account.personal_namespace` in `config` current on each LIST.
+    pub fn with_config(mut self, config: Arc<ConfigDb>) -> Ctx {
+        self.config = Some(config);
         self
     }
 

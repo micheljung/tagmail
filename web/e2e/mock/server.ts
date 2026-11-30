@@ -257,6 +257,8 @@ const OUTSIDE_THREAD_ID = 888_888;
 let syncMode: SyncMode = 'none';
 /** The server's `--render-author-css`; set with `POST /__mock/render-author-css`. */
 let authorCss = false;
+/** `GET`/`PATCH /api/settings/folders`: the server-synced "show hidden folders". */
+let showHiddenFolders = false;
 /** Decoded view ids of the sync requests, in order. */
 const syncCalls: string[] = [];
 
@@ -367,6 +369,15 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL) {
 		return statusWithEngineError(req, res, url);
 	}
 	if (await accountsApi(req, res, url, writeContext)) return;
+	if (path === '/api/settings/folders' && method === 'GET') {
+		return send(res, 200, { showHidden: showHiddenFolders });
+	}
+	if (path === '/api/settings/folders' && method === 'PATCH') {
+		const { showHidden } = (await body(req)) as { showHidden?: unknown };
+		if (typeof showHidden !== 'boolean') return error(res, 400, 'bad_request', 'invalid JSON');
+		showHiddenFolders = showHidden;
+		return send(res, 200, { showHidden: showHiddenFolders });
+	}
 	if (await pushApi(req, res, url, writeContext)) return;
 	if (await calendarApi(req, res, url, writeContext)) return;
 	if (await writeApi(req, res, url, writeContext)) return;
@@ -525,7 +536,8 @@ async function mock(req: IncomingMessage, res: ServerResponse, url: URL) {
 	}
 	if (url.pathname === '/__mock/scenario' && req.method === 'POST') {
 		const { name } = await body(req);
-		setScenario(name === 'multi' ? 'multi' : 'single');
+		setScenario(name === 'multi' || name === 'inboxns' ? name : 'single');
+		showHiddenFolders = false;
 		resetWrites();
 		resetCalendar();
 		return send(res, 204, '');
@@ -542,6 +554,7 @@ async function mock(req: IncomingMessage, res: ServerResponse, url: URL) {
 		imageSenders.clear();
 		extraOrder.length = 0;
 		syncMode = 'none';
+		showHiddenFolders = false;
 		authorCss = false;
 		syncCalls.length = 0;
 		resetWrites();

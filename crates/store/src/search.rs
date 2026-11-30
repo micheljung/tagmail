@@ -10,9 +10,11 @@
 //! `rowid IN` lookup would rescan the doclist per rowid). Results are
 //! threads, newest first.
 
+use std::collections::{BTreeMap, HashMap};
+
 use rusqlite::types::Value;
 use rusqlite::{Connection, params_from_iter};
-use tagmail_core::ops::folder_named;
+use tagmail_core::ops::{JUNK_NAMES, TRASH_NAMES, display_paths, folder_named};
 use tagmail_core::query::{Location, Query, Status, Term, Text, day_start};
 use tagmail_core::{AccountId, LabelKey, SpecialUse, ThreadId, decode_mailbox_name};
 
@@ -20,6 +22,10 @@ use crate::error::Result;
 
 /// Search results share the id-index cap of plan §3.11.
 pub const MAX_HITS: usize = 100_000;
+
+/// `account.personal_namespace` by account id, from `config.db`; a missing
+/// account strips only `INBOX<delimiter>`.
+pub type Namespaces = HashMap<i64, Option<String>>;
 
 /// Selectivity cut-offs for [`search_threads_with`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,14 +67,22 @@ pub struct SearchResult {
 }
 
 /// Threads matching `query`, newest first; with `account`, only that
-/// account's.
+/// account's. `in:` folder paths are shown without the `namespaces`.
 pub fn search_threads(
     conn: &Connection,
     query: &Query,
     account: Option<AccountId>,
     limit: usize,
+    namespaces: &Namespaces,
 ) -> Result<SearchResult> {
-    search_in(conn, query, account, limit, Thresholds::default())
+    search_in(
+        conn,
+        query,
+        account,
+        limit,
+        Thresholds::default(),
+        namespaces,
+    )
 }
 
 pub fn search_threads_with(
@@ -76,8 +90,9 @@ pub fn search_threads_with(
     query: &Query,
     limit: usize,
     thresholds: Thresholds,
+    namespaces: &Namespaces,
 ) -> Result<SearchResult> {
-    search_in(conn, query, None, limit, thresholds)
+    search_in(conn, query, None, limit, thresholds, namespaces)
 }
 
 fn search_in(
@@ -86,8 +101,9 @@ fn search_in(
     account: Option<AccountId>,
     limit: usize,
     thresholds: Thresholds,
+    namespaces: &Namespaces,
 ) -> Result<SearchResult> {
-    let mailboxes = mailboxes(conn)?;
+    let mailboxes = mailboxes(conn, namespaces)?;
     let node = simplify(lower(query, &mailboxes));
     let excluded: Vec<i64> = if query.mentions_location() {
         Vec::new()
@@ -246,21 +262,23 @@ struct Mailbox {
     id: i64,
     /// Decoded, with the server's delimiter replaced by `/`.
     path: String,
+    /// `path` without the personal namespace, as the folder list shows it.
+    display: String,
     special_use: Option<SpecialUse>,
 }
-
-const TRASH_OR_JUNK_NAMES: [&str; 3] = ["trash", "junk", "spam"];
 
 impl Mailbox {
     fn trash_or_junk(&self) -> bool {
         match self.special_use {
             Some(u) => matches!(u, SpecialUse::Trash | SpecialUse::Junk),
-            None => folder_named(&TRASH_OR_JUNK_NAMES, [(self.path.as_str(), Some('/'))]).is_some(),
+            None => [TRASH_NAMES, JUNK_NAMES]
+                .iter()
+                .any(|names| folder_named(names, [(self.path.as_str(), Some('/'))]).is_some()),
         }
     }
 
     /// `in:` matches a special-use name (Gmail's `in:spam` too), `inbox`,
-    /// or the folder path compared case-insensitively.
+    /// or the folder path, shown or full, compared case-insensitively.
     fn matches(&self, name: &str) -> bool {
         let special = match name.to_lowercase().as_str() {
             "sent" => Some(SpecialUse::Sent),
@@ -273,29 +291,61 @@ impl Mailbox {
             "flagged" => Some(SpecialUse::Flagged),
             _ => None,
         };
+        let name = name.to_lowercase();
         (special.is_some() && self.special_use == special)
-            || self.path.to_lowercase() == name.to_lowercase()
+            || self.path.to_lowercase() == name
+            || self.display.to_lowercase() == name
     }
 }
 
-fn mailboxes(conn: &Connection) -> Result<Vec<Mailbox>> {
-    let mut stmt = conn.prepare_cached("SELECT id, name, delimiter, special_use FROM mailbox")?;
+fn mailboxes(conn: &Connection, namespaces: &Namespaces) -> Result<Vec<Mailbox>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT id, account_id, name, delimiter, special_use FROM mailbox")?;
     let rows = stmt.query_map([], |r| {
-        let name: String = r.get(1)?;
-        let delimiter: Option<String> = r.get(2)?;
-        let special: Option<String> = r.get(3)?;
-        let decoded = decode_mailbox_name(&name);
-        let path = match delimiter.as_deref() {
-            Some(d) if !d.is_empty() && d != "/" => decoded.replace(d, "/"),
-            _ => decoded,
-        };
-        Ok(Mailbox {
-            id: r.get(0)?,
-            path,
-            special_use: special.and_then(|s| s.parse().ok()),
-        })
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+        ))
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut accounts: BTreeMap<i64, Vec<_>> = BTreeMap::new();
+    for row in rows {
+        let (id, account, name, delimiter, special) = row?;
+        accounts
+            .entry(account)
+            .or_default()
+            .push((id, name, delimiter, special));
+    }
+    let mut out = Vec::new();
+    for (account, rows) in accounts {
+        let namespace = namespaces.get(&account).and_then(Option::as_deref);
+        let shown = display_paths(
+            rows.iter()
+                .map(|(_, name, d, _)| (name.as_str(), delimiter_char(d.as_deref()))),
+            namespace,
+        );
+        for ((id, name, delimiter, special), display) in rows.into_iter().zip(shown) {
+            let decoded = decode_mailbox_name(&name);
+            let path = match delimiter.as_deref() {
+                Some(d) if !d.is_empty() && d != "/" => decoded.replace(d, "/"),
+                _ => decoded,
+            };
+            out.push(Mailbox {
+                id,
+                path,
+                display,
+                special_use: special.and_then(|s| s.parse().ok()),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// A cached `mailbox.delimiter` as the char IMAP gave.
+pub fn delimiter_char(delimiter: Option<&str>) -> Option<char> {
+    delimiter.and_then(|d| d.chars().next())
 }
 
 /// A query lowered to FTS atoms and SQL predicates over `message m`.
@@ -560,6 +610,7 @@ mod tests {
         Mailbox {
             id: 1,
             path: path.to_owned(),
+            display: path.to_owned(),
             special_use: None,
         }
     }
@@ -572,5 +623,18 @@ mod tests {
         for path in ["Projects/Trash", "INBOX/Projects/Junk", "Inbox"] {
             assert!(!folder(path).trash_or_junk(), "{path}");
         }
+    }
+
+    #[test]
+    fn trash_and_junk_by_name_use_the_executor_fallback_names() {
+        for path in [
+            "Deleted Items",
+            "INBOX/Deleted Messages",
+            "junk e-mail",
+            "INBOX/Spam",
+        ] {
+            assert!(folder(path).trash_or_junk(), "{path}");
+        }
+        assert!(!folder("Projects/Deleted Items").trash_or_junk());
     }
 }
