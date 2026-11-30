@@ -9,7 +9,8 @@ use tagmail_imap::{
     FetchSpec, ImapSession, MessageMeta, QresyncParams, SearchCriteria, SelectOptions,
     SelectedMailbox, Uid, UidSet, UidValidity, WINDOW, windows_newest_first,
 };
-use tagmail_store::BlobKey;
+use tagmail_store::rusqlite::params;
+use tagmail_store::{BlobKey, ChangeOp, Entity};
 
 use crate::cache::{self, ListedMailbox, MailboxRow, SyncState};
 use crate::ctx::Ctx;
@@ -36,6 +37,7 @@ pub enum Progress {
 
 /// LISTs the account's mailboxes, reconciles the cache and returns the
 /// selectable ones in sync order: INBOX, Sent, Archive/All, Drafts, others.
+/// With a config database, also records the personal namespace.
 pub async fn list<S: ImapSession>(s: &mut S, ctx: &Ctx) -> Result<Vec<MailboxRow>> {
     let listed: Vec<ListedMailbox> = s
         .list()
@@ -50,7 +52,41 @@ pub async fn list<S: ImapSession>(s: &mut S, ctx: &Ctx) -> Result<Vec<MailboxRow
         .collect();
     ctx.write(move |w| cache::sync_mailbox_list(w, &listed))
         .await?;
+    if ctx.config.is_some() {
+        // Best effort: a server that fails NAMESPACE keeps the stored value
+        // and must not stop the account from syncing.
+        match s.personal_namespace().await {
+            Ok(namespace) => record_namespace(ctx, namespace).await?,
+            Err(e) => tracing::debug!("NAMESPACE unavailable: {e}"),
+        }
+    }
     ordered(ctx).await
+}
+
+/// Stores `namespace` as `account.personal_namespace`; a change is logged
+/// as an account upsert, so clients (and the replica) fetch the account.
+async fn record_namespace(ctx: &Ctx, namespace: Option<String>) -> Result<()> {
+    let Some(config) = &ctx.config else {
+        return Ok(());
+    };
+    let account = ctx.account.0;
+    let changed = config
+        .write(move |tx| {
+            Ok(tx.execute(
+                "UPDATE account SET personal_namespace = ?2 \
+                 WHERE id = ?1 AND personal_namespace IS NOT ?2",
+                params![account, namespace],
+            )? > 0)
+        })
+        .await?;
+    if changed {
+        ctx.write(move |w| {
+            w.emit(Entity::Account, account, ChangeOp::Upsert, None);
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
 }
 
 /// The account's mailbox rows in sync order.

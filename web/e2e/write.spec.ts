@@ -202,7 +202,7 @@ test('the conversation view takes the same shortcuts', async ({ page }) => {
 });
 
 test('labels can be created, colored, renamed and deleted in settings', async ({ page }) => {
-	await page.getByRole('link', { name: 'Manage labels' }).click();
+	await page.getByRole('link', { name: 'Labels & folders' }).click();
 	await page.getByLabel('New label name').fill('Invoices');
 	await page.getByRole('radiogroup', { name: 'New label color' }).getByRole('radio').nth(4).click();
 	await page.getByRole('button', { name: 'Create' }).click();
@@ -238,7 +238,7 @@ test('renaming a label keeps its conversations under the new name', async ({ pag
 	const view = page.getByRole('listbox', { name: `Label ${label.name}` });
 	await expect(view.locator('[data-loaded]').first()).toBeVisible();
 	const count = await page.locator('.total').textContent();
-	await page.getByRole('link', { name: 'Manage labels' }).click();
+	await page.getByRole('link', { name: 'Labels & folders' }).click();
 	const item = page.locator(`li[data-label="${label.key}"]`);
 	await item.getByRole('button', { name: 'Rename' }).click();
 	await item.getByLabel(`New name for ${label.name}`).fill('Money');

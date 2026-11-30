@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::calendar_dto::{CalEventDto, CaldavSettingsDto, CalendarDto};
 use crate::dto::{
-    AccountDto, AccountStateDto, AddressDto, AuthMethod, ChangeDto, ChangeOpDto, EntityDto,
-    LabelDto, MailboxDto, SpecialUseDto, ThreadRowDto, TlsMode,
+    AccountDto, AccountStateDto, AddressDto, ArchiveModeDto, AuthMethod, ChangeDto, ChangeOpDto,
+    EntityDto, LabelDto, MailboxDto, SpecialUseDto, ThreadRowDto, TlsMode,
 };
 use crate::mime::reduce::CalendarParts;
 use crate::signing::{KEY_LEN, UrlKeys};
@@ -18,6 +18,7 @@ use crate::{
     InvitationContext, MarkDeleting, MessageRecord, NewAccount, Secret, Store, StoreResult,
     ThreadDetail, ThreadRows, View, ViewIndex,
 };
+use tagmail_core::ops::{self, ArchiveMode};
 use tagmail_core::query::{Query, Term};
 use tagmail_core::{
     AccountId, ChangeCursor, ChangeFilter, EmailId, Flags, KeywordClass, LabelKey, MessageRowId,
@@ -53,7 +54,8 @@ pub struct SqliteStore {
 }
 
 const ACCOUNT_COLUMNS: &str = "id, name, imap_host, imap_port, imap_tls, smtp_host, smtp_port, \
-     smtp_tls, username, max_connections, email, status, auth_method";
+     smtp_tls, username, max_connections, email, status, auth_method, personal_namespace, \
+     archive_mode";
 
 fn tls_mode(value: &str) -> rusqlite::Result<TlsMode> {
     match value {
@@ -67,10 +69,12 @@ fn tls_mode(value: &str) -> rusqlite::Result<TlsMode> {
     }
 }
 
-/// A row selected with [`ACCOUNT_COLUMNS`].
+/// A row selected with [`ACCOUNT_COLUMNS`]; an archive mode left to the
+/// mailboxes reads as `MoveArchive` until [`SqliteStore::detect_archive_modes`].
 fn account_dto(r: &rusqlite::Row<'_>) -> rusqlite::Result<AccountDto> {
     let status: String = r.get(11)?;
     let auth_method: String = r.get(12)?;
+    let archive_mode: Option<String> = r.get(14)?;
     Ok(AccountDto {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -91,6 +95,11 @@ fn account_dto(r: &rusqlite::Row<'_>) -> rusqlite::Result<AccountDto> {
                 rusqlite::types::Type::Text,
             )
         })?,
+        personal_namespace: r.get(13)?,
+        archive_mode: archive_mode
+            .and_then(|m| m.parse::<ArchiveMode>().ok())
+            .map(ArchiveModeDto::from)
+            .unwrap_or_default(),
     })
 }
 
@@ -164,8 +173,46 @@ impl SqliteStore {
         let _ = self.feed.set(feed);
     }
 
+    /// Sets the archive mode of `accounts` without a configured one from
+    /// their mailboxes (`ArchiveMode::detect`).
+    async fn detect_archive_modes(&self, accounts: &mut [AccountDto]) -> StoreResult<()> {
+        let unset: HashSet<i64> = self
+            .config
+            .read(|conn| {
+                let mut stmt =
+                    conn.prepare_cached("SELECT id FROM account WHERE archive_mode IS NULL")?;
+                let rows = stmt.query_map([], |r| r.get(0))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+            .await?;
+        let with_all: HashSet<i64> = self
+            .cache
+            .read(|conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT account_id, special_use FROM mailbox WHERE special_use IS NOT NULL",
+                )?;
+                let rows =
+                    stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+                let mut out = HashSet::new();
+                for row in rows {
+                    let (account, special) = row?;
+                    if special.parse::<SpecialUse>().ok() == Some(SpecialUse::All) {
+                        out.insert(account);
+                    }
+                }
+                Ok(out)
+            })
+            .await?;
+        for a in accounts.iter_mut().filter(|a| unset.contains(&a.id)) {
+            a.archive_mode = ArchiveMode::detect(None, with_all.contains(&a.id)).into();
+        }
+        Ok(())
+    }
+
     /// Logs an account upsert and wakes the event streams.
-    async fn emit_account(&self, account: &AccountDto) -> StoreResult<()> {
+    async fn emit_account(&self, account: &mut AccountDto) -> StoreResult<()> {
+        self.detect_archive_modes(std::slice::from_mut(account))
+            .await?;
         self.emit(NewChange {
             entity: Entity::Account,
             entity_id: account.id,
@@ -607,6 +654,18 @@ impl SqliteStore {
             .collect())
     }
 
+    /// `account.personal_namespace` of every account.
+    async fn namespaces(&self) -> StoreResult<search::Namespaces> {
+        Ok(self
+            .config
+            .read(|conn| {
+                let mut stmt = conn.prepare_cached("SELECT id, personal_namespace FROM account")?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+            .await?)
+    }
+
     /// The blob key of message `id`'s raw message; `None` if no such row.
     async fn raw_key(&self, id: MessageRowId) -> StoreResult<Option<BlobKey>> {
         let identity: Option<(i64, String)> = self
@@ -650,6 +709,10 @@ impl Store for SqliteStore {
                 .collect(),
             _ => Vec::new(),
         };
+        let namespaces = match &view {
+            View::Label(_) | View::Search(_) => self.namespaces().await?,
+            _ => search::Namespaces::new(),
+        };
         Ok(self
             .cache
             .read(move |conn| {
@@ -677,10 +740,24 @@ impl Store for SqliteStore {
                             } else {
                                 Query::Or(label)
                             };
-                            search::search_threads(conn, &label, account, search::MAX_HITS)?.threads
+                            search::search_threads(
+                                conn,
+                                &label,
+                                account,
+                                search::MAX_HITS,
+                                &namespaces,
+                            )?
+                            .threads
                         }
                         View::Search(query) => {
-                            search::search_threads(conn, &query, account, search::MAX_HITS)?.threads
+                            search::search_threads(
+                                conn,
+                                &query,
+                                account,
+                                search::MAX_HITS,
+                                &namespaces,
+                            )?
+                            .threads
                         }
                         View::Mailbox(mailbox) => {
                             let mut stmt = conn.prepare_cached(
@@ -699,28 +776,64 @@ impl Store for SqliteStore {
     }
 
     async fn mailboxes(&self) -> StoreResult<Vec<MailboxDto>> {
-        Ok(self
+        let namespaces = self.namespaces().await?;
+        let (rows, counts) = self
             .cache
             .read(|conn| {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT id, account_id, name, delimiter, special_use FROM mailbox \
-                     ORDER BY account_id, id",
-                )?;
-                let rows = stmt.query_map([], |r| {
-                    Ok(MailboxDto {
-                        id: r.get(0)?,
-                        account_id: r.get(1)?,
-                        name: decode_mailbox_name(&r.get::<_, String>(2)?),
-                        delimiter: r.get(3)?,
-                        special_use: r
-                            .get::<_, Option<String>>(4)?
-                            .and_then(|s| s.parse().ok())
-                            .map(special_use_dto),
-                    })
-                })?;
-                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+                snapshot(conn, |conn| {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT id, account_id, name, delimiter, special_use FROM mailbox \
+                         ORDER BY account_id, id",
+                    )?;
+                    let rows = stmt
+                        .query_map([], |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, Option<String>>(3)?,
+                                r.get::<_, Option<String>>(4)?
+                                    .and_then(|s| s.parse::<SpecialUse>().ok()),
+                            ))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    // Expunged messages lose their location; `\Deleted` ones
+                    // keep it, as IMAP STATUS MESSAGES counts them.
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT mailbox_id, count(*) FROM location GROUP BY mailbox_id",
+                    )?;
+                    let counts = stmt
+                        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?)))?
+                        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+                    Ok((rows, counts))
+                })
             })
-            .await?)
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for account in rows.chunk_by(|a, b| a.1 == b.1) {
+            let namespace = namespaces.get(&account[0].1).and_then(Option::as_deref);
+            let paths = ops::display_paths(
+                account.iter().map(|(_, _, name, delimiter, _)| {
+                    (name.as_str(), search::delimiter_char(delimiter.as_deref()))
+                }),
+                namespace,
+            );
+            for ((id, account_id, name, delimiter, special), path) in account.iter().zip(paths) {
+                let delim = search::delimiter_char(delimiter.as_deref());
+                out.push(MailboxDto {
+                    id: *id,
+                    account_id: *account_id,
+                    name: decode_mailbox_name(name),
+                    delimiter: delimiter.clone(),
+                    special_use: special.map(special_use_dto),
+                    path,
+                    hidden: ops::is_housekeeping(name, *special, delim, namespace),
+                    role: ops::role_of(name, *special, delim, namespace).map(Into::into),
+                    messages: counts.get(id).copied().unwrap_or(0),
+                });
+            }
+        }
+        Ok(out)
     }
 
     async fn labels(&self) -> StoreResult<Vec<LabelDto>> {
@@ -1105,13 +1218,13 @@ impl Store for SqliteStore {
                 Ok(read_account(tx, AccountId(id))?)
             })
             .await?;
-        let account = account.ok_or("the new account vanished")?;
-        self.emit_account(&account).await?;
+        let mut account = account.ok_or("the new account vanished")?;
+        self.emit_account(&mut account).await?;
         Ok(AccountId(account.id))
     }
 
     async fn accounts_full(&self) -> StoreResult<Vec<AccountDto>> {
-        Ok(self
+        let mut accounts = self
             .config
             .read(|conn| {
                 let mut stmt = conn.prepare_cached(&format!(
@@ -1120,7 +1233,9 @@ impl Store for SqliteStore {
                 let rows = stmt.query_map([], account_dto)?;
                 Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
             })
-            .await?)
+            .await?;
+        self.detect_archive_modes(&mut accounts).await?;
+        Ok(accounts)
     }
 
     async fn account_settings(&self, id: AccountId) -> StoreResult<Option<NewAccount>> {
@@ -1139,8 +1254,8 @@ impl Store for SqliteStore {
                             Ok((
                                 account_dto(r)?,
                                 Sealed {
-                                    ciphertext: r.get(13)?,
-                                    nonce: r.get(14)?,
+                                    ciphertext: r.get(15)?,
+                                    nonce: r.get(16)?,
                                 },
                             ))
                         },
@@ -1179,7 +1294,7 @@ impl Store for SqliteStore {
             .as_ref()
             .map(|p| self.vault.seal(id, p.expose()))
             .transpose()?;
-        let account = self
+        let mut account = self
             .config
             .write(move |tx| {
                 let status: Option<String> = tx
@@ -1224,7 +1339,7 @@ impl Store for SqliteStore {
                 Ok(read_account(tx, id)?)
             })
             .await?;
-        if let Some(account) = &account {
+        if let Some(account) = &mut account {
             self.emit_account(account).await?;
         }
         Ok(account)
@@ -1247,14 +1362,14 @@ impl Store for SqliteStore {
             (Some(_), Some(password)) => Some(self.vault.seal_caldav(id, password.expose())?),
             _ => None,
         };
-        let (config, account) = self
+        let (config, mut account) = self
             .config
             .write(move |tx| {
                 let config = sqlite_calendar::save_settings(tx, id, update, sealed)?;
                 Ok((config, read_account(tx, id)?))
             })
             .await?;
-        if let (Some(_), Some(account)) = (&config, &account) {
+        if let (Some(_), Some(account)) = (&config, &mut account) {
             self.emit_account(account).await?;
         }
         Ok(config.as_ref().map(sqlite_calendar::settings_dto))
@@ -1410,8 +1525,8 @@ impl Store for SqliteStore {
             })
             .await?;
         Ok(match (marked, account) {
-            (true, Some(account)) => {
-                self.emit_account(&account).await?;
+            (true, Some(mut account)) => {
+                self.emit_account(&mut account).await?;
                 MarkDeleting::Marked
             }
             (false, Some(_)) => MarkDeleting::AlreadyDeleting,

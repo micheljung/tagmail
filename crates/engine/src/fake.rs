@@ -177,6 +177,8 @@ pub struct FakeServer {
     pub delimiter: char,
     /// The personal namespace prefix NAMESPACE reports.
     pub namespace: Option<String>,
+    /// NAMESPACE fails with NO.
+    pub fail_namespace: bool,
     /// CREATEs fail with NO.
     pub fail_creates: bool,
     /// APPENDs fail with NO.
@@ -278,6 +280,7 @@ pub fn server(caps: &[&str]) -> Shared {
         reject_login: false,
         delimiter: '/',
         namespace: None,
+        fail_namespace: false,
         fail_creates: false,
         fail_appends: false,
         fail_stores: false,
@@ -568,7 +571,14 @@ impl ImapSession for FakeSession {
     }
 
     async fn personal_namespace(&mut self) -> Result<Option<String>> {
-        Ok(self.server().namespace.clone())
+        let server = self.server();
+        if server.fail_namespace {
+            return Err(Error::No {
+                code: None,
+                text: "namespace refused".into(),
+            });
+        }
+        Ok(server.namespace.clone())
     }
 
     async fn create_mailbox(&mut self, name: &str) -> Result<()> {

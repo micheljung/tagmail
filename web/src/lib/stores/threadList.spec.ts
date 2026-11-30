@@ -133,8 +133,28 @@ function fixture(view: ViewId = 'inbox', options: { unreadFirst?: boolean } = {}
 			if (path === '/api/mailboxes') {
 				return Promise.resolve(
 					Response.json([
-						{ id: INBOX, accountId: 1, name: 'INBOX', delimiter: '/', specialUse: null },
-						{ id: ARCHIVE, accountId: 1, name: 'Archive', delimiter: '/', specialUse: 'archive' }
+						{
+							id: INBOX,
+							accountId: 1,
+							name: 'INBOX',
+							delimiter: '/',
+							specialUse: null,
+							path: 'INBOX',
+							hidden: false,
+							role: 'inbox',
+							messages: 1
+						},
+						{
+							id: ARCHIVE,
+							accountId: 1,
+							name: 'Archive',
+							delimiter: '/',
+							specialUse: 'archive',
+							path: 'Archive',
+							hidden: false,
+							role: 'archive',
+							messages: 1
+						}
 					])
 				);
 			}

@@ -9,7 +9,9 @@ use proptest::prelude::*;
 use tagmail_core::query::{Location, Query, Status, Term, Text, and_of, day_start, or_of, parse};
 use tagmail_core::{LabelKey, MessageRowId, ThreadId};
 use tagmail_store::rusqlite::{Connection, OpenFlags, params};
-use tagmail_store::search::{Strategy as Plan, Thresholds, search_threads_with};
+use tagmail_store::search::{
+    Namespaces, Strategy as Plan, Thresholds, search_threads, search_threads_with,
+};
 use tagmail_store::{CacheDb, FtsDocument, fts};
 use tempfile::TempDir;
 use time::{Date, Month};
@@ -365,7 +367,7 @@ fn expected(q: &Query, limit: usize) -> Vec<ThreadId> {
 
 fn run(q: &str, t: Thresholds) -> (Vec<ThreadId>, Plan) {
     let query = parse(q).unwrap();
-    let r = search_threads_with(&connect(), &query, 100_000, t).unwrap();
+    let r = search_threads_with(&connect(), &query, 100_000, t, &Namespaces::new()).unwrap();
     assert_eq!(r.threads, expected(&query, 100_000), "{q} with {t:?}");
     (r.threads, r.strategy)
 }
@@ -433,10 +435,78 @@ fn locations_and_default_exclusion() {
     );
 }
 
+/// `in:` finds a folder by its shown path (namespace stripped) and by its
+/// full path: account 1 has `INBOX.` folders, account 2 a `Mail/`
+/// namespace; thread `n` lives in mailbox `n`.
+#[tokio::test]
+async fn in_matches_the_shown_and_the_full_folder_path() {
+    let dir = TempDir::new().unwrap();
+    let db = CacheDb::open(&dir.path().join("cache.db")).unwrap();
+    db.write(|tx| {
+        for (id, account, name, delim) in [
+            (1, 1, "INBOX", "."),
+            (2, 1, "INBOX.Projects.Foo", "."),
+            (3, 2, "INBOX", "/"),
+            (4, 2, "Mail/Projects/Bar", "/"),
+        ] {
+            tx.execute(
+                "INSERT INTO mailbox (id, account_id, name, delimiter, uidvalidity) \
+                 VALUES (?1, ?2, ?3, ?4, 1)",
+                params![id, account, name, delim],
+            )?;
+            tx.execute(
+                "INSERT INTO thread (id, account_id, last_date) VALUES (?1, ?2, ?1)",
+                params![id, account],
+            )?;
+            tx.execute(
+                "INSERT INTO message (id, account_id, email_id, thread_id, date) \
+                 VALUES (?1, ?2, ?1, ?1, ?1)",
+                params![id, account],
+            )?;
+            tx.execute(
+                "INSERT INTO location (mailbox_id, uid, message_id) VALUES (?1, 1, ?1)",
+                [id],
+            )?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let namespaces: Namespaces = [
+        (1, Some("INBOX.".to_owned())),
+        (2, Some("Mail/".to_owned())),
+    ]
+    .into_iter()
+    .collect();
+    let find = |q: &'static str, namespaces: Namespaces| {
+        db.read(move |c| Ok(search_threads(c, &parse(q).unwrap(), None, 100, &namespaces)?.threads))
+    };
+    for (q, want) in [
+        ("in:Projects/Foo", vec![ThreadId(2)]),
+        ("in:projects/foo", vec![ThreadId(2)]),
+        ("in:INBOX/Projects/Foo", vec![ThreadId(2)]),
+        ("in:Projects/Bar", vec![ThreadId(4)]),
+        ("in:Mail/Projects/Bar", vec![ThreadId(4)]),
+    ] {
+        assert_eq!(find(q, namespaces.clone()).await.unwrap(), want, "{q}");
+    }
+    assert_eq!(
+        find("in:Projects/Foo", Namespaces::new()).await.unwrap(),
+        [ThreadId(2)],
+        "an unknown namespace still strips INBOX."
+    );
+    assert_eq!(
+        find("in:Projects/Bar", Namespaces::new()).await.unwrap(),
+        Vec::<ThreadId>::new(),
+        "Mail/ is only stripped once known"
+    );
+    db.close().await.unwrap();
+}
+
 #[test]
 fn limit_keeps_newest() {
     let query = parse("alpha OR beta").unwrap();
-    let r = search_threads_with(&connect(), &query, 5, DEFAULT).unwrap();
+    let r = search_threads_with(&connect(), &query, 5, DEFAULT, &Namespaces::new()).unwrap();
     assert_eq!(r.threads, expected(&query, 5));
 }
 
@@ -527,15 +597,21 @@ proptest! {
 
     #[test]
     fn planner_matches_brute_force(q in arb_query(), t in arb_thresholds()) {
-        let r = search_threads_with(&connect(), &q, 100_000, t).unwrap();
+        let r = search_threads_with(&connect(), &q, 100_000, t, &Namespaces::new()).unwrap();
         prop_assert_eq!(r.threads, expected(&q, 100_000), "{} ({:?})", q, r.strategy);
     }
 
     #[test]
     fn canonical_text_searches_the_same(q in arb_query()) {
         let reparsed = parse(&q.to_string()).unwrap();
-        let a = search_threads_with(&connect(), &q, 100_000, DEFAULT).unwrap();
-        let b = search_threads_with(&connect(), &reparsed, 100_000, DEFAULT).unwrap();
+        let a = search_threads_with(&connect(), &q, 100_000, DEFAULT, &Namespaces::new()).unwrap();
+        let b = search_threads_with(
+            &connect(),
+            &reparsed,
+            100_000,
+            DEFAULT,
+            &Namespaces::new(),
+        ).unwrap();
         prop_assert_eq!(a, b);
     }
 }

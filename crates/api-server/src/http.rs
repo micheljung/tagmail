@@ -111,6 +111,8 @@ server_routes! {
     post "/api/reminders/{key}/dismiss" => crate::reminders::dismiss,
     get "/api/reminders/settings" => crate::reminders::settings,
     patch "/api/reminders/settings" => crate::reminders::update_settings,
+    get "/api/settings/folders" => crate::settings::folders,
+    patch "/api/settings/folders" => crate::settings::update_folders,
     get "/api/oauth/providers" => oauth::providers,
     post "/api/oauth/google/start" => oauth::start,
     post "/api/oauth/google/finish" => oauth::finish,

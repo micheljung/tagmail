@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { pickers, runOp } from '../ops/actions.svelte';
 	import { isInbox, mailboxLabel, nav } from '../stores';
+	import { treeRows, type PickerRow } from '../stores/tree';
 	import type { MailboxDto } from '../transport';
 	import Icon, { type IconName } from './Icon.svelte';
 
@@ -15,27 +16,51 @@
 	);
 	/** Accounts of the threads being moved; folders of other accounts can't take them. */
 	const targetAccounts = $derived(new Set(target?.rows.map((r) => r.accountId)));
-	const matches = $derived.by(() => {
+	/**
+	 * Per account: its system mailboxes, then its folders as an indented tree
+	 * by path (`nav.treeOf` leaves hidden ones out unless they are shown). A
+	 * filter lists the matches flat, by their whole path.
+	 */
+	const rows = $derived.by((): PickerRow<MailboxDto>[] => {
 		const f = filter.trim().toLowerCase();
-		return nav.mailboxes.filter(
-			(m) =>
-				m.id !== current &&
-				(targetAccounts.size === 0 || targetAccounts.has(m.accountId)) &&
-				(!f || displayName(m).toLowerCase().includes(f))
+		const allowed = (m: MailboxDto) =>
+			m.id !== current && (targetAccounts.size === 0 || targetAccounts.has(m.accountId));
+		const system = nav.mailboxes.filter((m) => (isInbox(m) || m.role !== null) && allowed(m));
+		const flat = (m: MailboxDto): PickerRow<MailboxDto> => ({
+			key: `${m.accountId}:#${m.id}`,
+			text: mailboxLabel(m),
+			path: mailboxLabel(m),
+			depth: 0,
+			item: m
+		});
+		if (f) {
+			return [...system, ...nav.folders.filter(allowed)]
+				.filter((m) => mailboxLabel(m).toLowerCase().includes(f))
+				.map(flat);
+		}
+		const accounts = [...new Set(nav.mailboxes.map((m) => m.accountId))].filter(
+			(a) => targetAccounts.size === 0 || targetAccounts.has(a)
 		);
+		return accounts.flatMap((account) => [
+			...system.filter((m) => m.accountId === account).map(flat),
+			...treeRows(
+				nav.treeOf(account),
+				(n) => (n.folder && allowed(n.folder) ? n.folder : null),
+				`${account}:`
+			)
+		]);
 	});
-
-	function displayName(m: MailboxDto): string {
-		return mailboxLabel(m);
-	}
+	/** The rows a move can go to, in list order; `active` indexes these. */
+	const options = $derived(rows.filter((r) => r.item !== null));
+	const optionIndex = $derived(new Map(options.map((r, i) => [r.key, i])));
 
 	function icon(m: MailboxDto): IconName {
 		if (isInbox(m)) return 'inbox';
-		if (m.specialUse === 'trash') return 'trash';
-		if (m.specialUse === 'archive' || m.specialUse === 'all') return 'archive';
-		if (m.specialUse === 'junk') return 'alert';
-		if (m.specialUse === 'drafts') return 'pencil';
-		if (m.specialUse === 'sent') return 'send';
+		if (m.role === 'trash') return 'trash';
+		if (m.role === 'archive' || m.role === 'all') return 'archive';
+		if (m.role === 'junk') return 'alert';
+		if (m.role === 'drafts') return 'pencil';
+		if (m.role === 'sent') return 'send';
 		return 'folder';
 	}
 
@@ -57,10 +82,15 @@
 		pickers.move = null;
 	}
 
+	/** A close event can arrive after the picker opened again; only a real close counts. */
+	function onclose() {
+		if (!dialog.open) close();
+	}
+
 	function move(m: MailboxDto) {
 		const t = target;
 		if (!t) return;
-		const kind = isInbox(m) ? 'unarchive' : m.specialUse === 'trash' ? 'trash' : 'move';
+		const kind = isInbox(m) ? 'unarchive' : m.role === 'trash' ? 'trash' : 'move';
 		if (kind !== 'move') runOp({ kind }, t);
 		else {
 			const own = new Set(t.rows.filter((r) => r.accountId === m.accountId).map((r) => r.id));
@@ -72,9 +102,10 @@
 	}
 
 	function onkeydown(event: KeyboardEvent) {
-		if (event.key === 'ArrowDown') active = Math.min(matches.length - 1, active + 1);
+		const chosen = options[active]?.item;
+		if (event.key === 'ArrowDown') active = Math.min(options.length - 1, active + 1);
 		else if (event.key === 'ArrowUp') active = Math.max(0, active - 1);
-		else if (event.key === 'Enter' && matches[active]) move(matches[active]);
+		else if (event.key === 'Enter' && chosen) move(chosen);
 		else return;
 		event.preventDefault();
 	}
@@ -83,7 +114,7 @@
 <dialog
 	bind:this={dialog}
 	aria-labelledby="move-picker-title"
-	onclose={close}
+	{onclose}
 	onclick={(e) => {
 		if (e.target === dialog) close();
 	}}
@@ -106,25 +137,37 @@
 			role="combobox"
 			aria-expanded="true"
 			aria-controls="move-picker-list"
-			aria-activedescendant={matches[active] ? `move-${active}` : undefined}
+			aria-activedescendant={options[active] ? `move-${active}` : undefined}
 			autocomplete="off"
 			{onkeydown}
 		/>
 	</div>
 	<ul id="move-picker-list" role="listbox" aria-label="Folders">
-		{#each matches as box, i (box.id)}
-			<li
-				id="move-{i}"
-				role="option"
-				aria-selected={i === active}
-				class:active={i === active}
-				onmousedown={(e) => e.preventDefault()}
-				onclick={() => move(box)}
-				onkeydown={() => {}}
-			>
-				<Icon name={icon(box)} size={18} />
-				<span>{displayName(box)}</span>
-			</li>
+		{#each rows as row (row.key)}
+			{@const i = optionIndex.get(row.key)}
+			{#if row.item && i !== undefined}
+				{@const box = row.item}
+				<li
+					id="move-{i}"
+					role="option"
+					aria-selected={i === active}
+					aria-label={row.path}
+					class:active={i === active}
+					style:--depth={row.depth}
+					data-depth={row.depth}
+					onmousedown={(e) => e.preventDefault()}
+					onclick={() => move(box)}
+					onkeydown={() => {}}
+				>
+					<Icon name={icon(box)} size={18} />
+					<span class="name">{row.text}</span>
+				</li>
+			{:else}
+				<li class="group" role="presentation" style:--depth={row.depth} data-depth={row.depth}>
+					<Icon name="folder" size={18} />
+					<span class="name">{row.text}</span>
+				</li>
+			{/if}
 		{:else}
 			<li class="none" role="presentation">No folder matches</li>
 		{/each}
@@ -205,7 +248,7 @@
 		align-items: center;
 		gap: 12px;
 		height: 38px;
-		padding: 0 10px;
+		padding: 0 10px 0 calc(10px + var(--depth, 0) * 20px);
 		border-radius: 8px;
 		color: var(--ink-2);
 		cursor: pointer;
@@ -217,6 +260,13 @@
 		color: var(--ink);
 	}
 
+	.name {
+		overflow: hidden;
+		white-space: nowrap;
+		text-overflow: ellipsis;
+	}
+
+	.group,
 	.none {
 		color: var(--muted);
 		cursor: default;

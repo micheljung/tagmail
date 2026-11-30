@@ -28,6 +28,8 @@ import type {
 	DevicesDto,
 	EventDetailDto,
 	EventInstanceDto,
+	FolderSettingsDto,
+	FolderSettingsPatchDto,
 	ImageSendersDto,
 	InvitationDto,
 	LabelDto,
@@ -331,6 +333,14 @@ export class Api {
 
 	updateReminderSettings(patch: ReminderSettingsPatchDto): Promise<ReminderSettingsDto> {
 		return this.#post<ReminderSettingsDto>('/api/reminders/settings', patch, 'PATCH');
+	}
+
+	folderSettings(): Promise<FolderSettingsDto> {
+		return this.#json<FolderSettingsDto>('/api/settings/folders');
+	}
+
+	updateFolderSettings(patch: FolderSettingsPatchDto): Promise<FolderSettingsDto> {
+		return this.#post<FolderSettingsDto>('/api/settings/folders', patch, 'PATCH');
 	}
 
 	passkeyLoginStart(): Promise<PasskeyChallengeDto> {

@@ -4,10 +4,15 @@ import type { LabelDto } from "./LabelDto";
 /**
  * Answer of `PATCH` and `DELETE /api/labels/{key}`: the label afterwards
  * (`None` when deleted; a rename changes the key) and the jobs re-flagging
- * messages, one per account carrying the label.
+ * messages, one per account carrying each label of the cascade.
  */
 export type LabelChangeDto = { label: LabelDto | null, 
 /**
  * The first of `jobIds`.
  */
-jobId: number | null, jobIds: Array<number>, };
+jobId: number | null, jobIds: Array<number>, 
+/**
+ * Keys that no longer exist: the label and its sub-labels after a
+ * delete, their old keys after a rename; empty when the key is kept.
+ */
+deleted: Array<string>, };

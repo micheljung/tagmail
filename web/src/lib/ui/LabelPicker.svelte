@@ -3,7 +3,8 @@
 	import { pickers, runOp } from '../ops/actions.svelte';
 	import { findByName, labelChanges, labelState, nextState, type TriState } from '../ops/labels';
 	import { nav, toasts } from '../stores';
-	import { api } from '../transport';
+	import { buildTree, treeRows, type PickerRow } from '../stores/tree';
+	import { api, type LabelDto } from '../transport';
 	import { errorText } from './errors';
 	import Icon from './Icon.svelte';
 
@@ -17,10 +18,20 @@
 	let current = $state.raw(new Map<string, TriState>());
 
 	const target = $derived(pickers.label);
-	const matches = $derived.by(() => {
+	/** The labels as an indented tree by `/`; a filter lists the matches flat, by name. */
+	const rows = $derived.by((): PickerRow<LabelDto>[] => {
 		const f = filter.trim().toLowerCase();
-		return f ? nav.labels.filter((l) => l.name.toLowerCase().includes(f)) : nav.labels;
+		if (f) {
+			return nav.labels
+				.filter((l) => l.name.toLowerCase().includes(f))
+				.map((l) => ({ key: l.key, text: l.name, path: l.name, depth: 0, item: l }));
+		}
+		const tree = buildTree({ mailboxes: [], labels: nav.labels, showHidden: false });
+		return treeRows(tree, (n) => n.label ?? null);
 	});
+	/** The labels in list order; `active` indexes these, then "Create". */
+	const matches = $derived(rows.flatMap((r) => (r.item ? [r.item] : [])));
+	const optionIndex = $derived(new Map(matches.map((l, i) => [l.key, i])));
 	const canCreate = $derived(filter.trim() !== '' && !findByName(nav.labels, filter));
 	const optionCount = $derived(matches.length + (canCreate ? 1 : 0));
 	const changes = $derived(labelChanges(initial, current));
@@ -49,6 +60,11 @@
 
 	function close() {
 		pickers.label = null;
+	}
+
+	/** A close event can arrive after the picker opened again; only a real close counts. */
+	function onclose() {
+		if (!dialog.open) close();
 	}
 
 	function toggle(key: string) {
@@ -112,7 +128,7 @@
 	bind:this={dialog}
 	aria-labelledby="label-picker-title"
 	class="picker"
-	onclose={close}
+	{onclose}
 	onclick={(e) => {
 		if (e.target === dialog) close();
 	}}
@@ -141,30 +157,43 @@
 		/>
 	</div>
 	<ul id="label-picker-list" role="listbox" aria-label="Labels" aria-multiselectable="true">
-		{#each matches as label, i (label.key)}
-			{@const state = current.get(label.key) ?? 'none'}
-			<li
-				id="pick-{i}"
-				role="option"
-				aria-selected={state === 'all'}
-				aria-checked={state === 'all' ? 'true' : state === 'some' ? 'mixed' : 'false'}
-				class:active={i === active}
-				onmousedown={(e) => e.preventDefault()}
-				onclick={() => {
-					active = i;
-					toggle(label.key);
-				}}
-				onkeydown={() => {}}
-			>
-				<span class="box {state}" aria-hidden="true">
-					{#if state === 'all'}<Icon name="check" size={14} />{:else if state === 'some'}<span
-							class="dash"
-						></span>{/if}
-				</span>
-				<span class="dot" style:--c={labelColor(label.key, label.color)}></span>
-				<span class="name">{label.name}</span>
-				{#if state !== (initial.get(label.key) ?? 'none')}<span class="changed">changed</span>{/if}
-			</li>
+		{#each rows as row (row.key)}
+			{@const label = row.item}
+			{@const i = label ? optionIndex.get(label.key) : undefined}
+			{#if label && i !== undefined}
+				{@const state = current.get(label.key) ?? 'none'}
+				<li
+					id="pick-{i}"
+					role="option"
+					aria-selected={state === 'all'}
+					aria-checked={state === 'all' ? 'true' : state === 'some' ? 'mixed' : 'false'}
+					aria-label={row.path}
+					class:active={i === active}
+					style:--depth={row.depth}
+					data-depth={row.depth}
+					onmousedown={(e) => e.preventDefault()}
+					onclick={() => {
+						active = i;
+						toggle(label.key);
+					}}
+					onkeydown={() => {}}
+				>
+					<span class="box {state}" aria-hidden="true">
+						{#if state === 'all'}<Icon name="check" size={14} />{:else if state === 'some'}<span
+								class="dash"
+							></span>{/if}
+					</span>
+					<span class="dot" style:--c={labelColor(label.key, label.color)}></span>
+					<span class="name">{row.text}</span>
+					{#if state !== (initial.get(label.key) ?? 'none')}<span class="changed">
+							changed
+						</span>{/if}
+				</li>
+			{:else}
+				<li class="group" role="presentation" style:--depth={row.depth} data-depth={row.depth}>
+					<span class="name">{row.text}</span>
+				</li>
+			{/if}
 		{/each}
 		{#if canCreate}
 			<li
@@ -277,7 +306,7 @@
 		align-items: center;
 		gap: 10px;
 		height: 38px;
-		padding: 0 10px;
+		padding: 0 10px 0 calc(10px + var(--depth, 0) * 20px);
 		border-radius: 8px;
 		cursor: pointer;
 		user-select: none;
@@ -347,6 +376,7 @@
 		width: 18px;
 	}
 
+	.group,
 	.none {
 		color: var(--muted);
 		cursor: default;

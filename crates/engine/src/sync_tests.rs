@@ -899,3 +899,89 @@ async fn a_rolled_back_transaction_publishes_no_arrivals() {
     assert_eq!(drain(&mut rx), []);
     assert_eq!(messages(&t).await, []);
 }
+
+#[tokio::test]
+async fn list_records_a_changed_personal_namespace() {
+    let t = open();
+    let dir = tempfile::TempDir::new().unwrap();
+    let config =
+        std::sync::Arc::new(tagmail_store::ConfigDb::open(&dir.path().join("config.db")).unwrap());
+    config
+        .write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO account (id, name, imap_host, imap_port, imap_tls, smtp_host, \
+                 smtp_port, smtp_tls, username, secret_ct, secret_nonce) VALUES \
+                 (1, 'a', 'i', 993, 'tls', 's', 465, 'tls', 'u', x'00', x'00')",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let ctx = t.ctx.clone().with_config(config.clone());
+    let srv = server(QRESYNC);
+    lock(&srv).namespace = Some("INBOX.".into());
+    let stored = || {
+        config.read(|c| {
+            Ok(c.query_row(
+                "SELECT personal_namespace FROM account WHERE id = 1",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )?)
+        })
+    };
+    let account_upserts = |since| {
+        let cache = ctx.cache.clone();
+        async move {
+            let tagmail_store::Changes::Page { changes, .. } = cache
+                .changes_since(since, 1000, tagmail_core::ChangeFilter::WithCalendar)
+                .await
+                .unwrap()
+            else {
+                panic!("gone");
+            };
+            changes
+                .iter()
+                .filter(|c| {
+                    c.entity == tagmail_store::Entity::Account
+                        && c.entity_id == 1
+                        && c.op == tagmail_store::ChangeOp::Upsert
+                })
+                .count()
+        }
+    };
+
+    let head = ctx.cache.head().await.unwrap();
+    let mut s = session(&srv);
+    sync::list(&mut s, &ctx).await.unwrap();
+    assert_eq!(stored().await.unwrap().as_deref(), Some("INBOX."));
+    assert_eq!(account_upserts(head).await, 1);
+
+    let head = ctx.cache.head().await.unwrap();
+    sync::list(&mut s, &ctx).await.unwrap();
+    assert_eq!(
+        account_upserts(head).await,
+        0,
+        "unchanged: no change logged"
+    );
+
+    lock(&srv).namespace = Some(String::new());
+    sync::list(&mut s, &ctx).await.unwrap();
+    assert_eq!(stored().await.unwrap().as_deref(), Some(""));
+    assert_eq!(account_upserts(head).await, 1);
+
+    // A failing NAMESPACE keeps the stored value and does not fail the sync.
+    lock(&srv).fail_namespace = true;
+    lock(&srv).namespace = Some("Mail/".into());
+    let head = ctx.cache.head().await.unwrap();
+    sync::list(&mut s, &ctx).await.unwrap();
+    assert_eq!(stored().await.unwrap().as_deref(), Some(""));
+    assert_eq!(account_upserts(head).await, 0);
+
+    let before = t.ctx.cache.head().await.unwrap();
+    sync::list(&mut s, &t.ctx).await.unwrap();
+    assert_eq!(
+        account_upserts(before).await,
+        0,
+        "without a config database nothing is recorded"
+    );
+}

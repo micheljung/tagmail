@@ -174,6 +174,8 @@ mod tests {
                 email: Some("ann@example.org".into()),
                 status: AccountStateDto::Active,
                 auth_method: Default::default(),
+                personal_namespace: None,
+                archive_mode: Default::default(),
             }),
             ReplicaRecord::Mailbox(MailboxRecord {
                 id: 10,

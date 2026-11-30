@@ -1,9 +1,11 @@
-import type { LabelDto, MailboxDto, SpecialUseDto } from '@tagmail/api-types';
+import type { LabelDto, MailboxDto, MailboxRoleDto } from '@tagmail/api-types';
 import type { Api } from '../transport';
+import { buildTree, isTreeFolder, type TreeNode } from './tree';
 
-const MORE_ORDER: readonly SpecialUseDto[] = ['drafts', 'archive', 'all', 'junk', 'trash'];
+const MORE_ORDER: readonly MailboxRoleDto[] = ['drafts', 'archive', 'all', 'junk', 'trash'];
 
-const SPECIAL_NAMES: Partial<Record<SpecialUseDto, string>> = {
+const ROLE_NAMES: Record<MailboxRoleDto, string> = {
+	inbox: 'Inbox',
 	all: 'All mail',
 	archive: 'Archive',
 	drafts: 'Drafts',
@@ -12,29 +14,32 @@ const SPECIAL_NAMES: Partial<Record<SpecialUseDto, string>> = {
 	trash: 'Trash'
 };
 
-/** How the UI names a mailbox: special-use folders by role, others by their path. */
+/** How the UI names a mailbox: system mailboxes by role, others by their path. */
 export function mailboxLabel(m: MailboxDto): string {
 	if (isInbox(m)) return 'Inbox';
-	return (m.specialUse && SPECIAL_NAMES[m.specialUse]) || m.name;
+	return m.role ? ROLE_NAMES[m.role] : m.path;
 }
 
 /** IMAP reserves the name INBOX, case-insensitively, for the inbox. */
 export function isInbox(m: MailboxDto): boolean {
-	return m.name.toUpperCase() === 'INBOX';
+	return m.role === 'inbox' || m.name.toUpperCase() === 'INBOX';
 }
 
 /** Mailboxes and labels for the left nav and for mapping change payloads to views. */
 export class NavStore {
+	readonly #api: Api;
+	readonly #showHidden: () => boolean;
+	#loading: Promise<void> | null = null;
+
 	mailboxes = $state<MailboxDto[]>([]);
 	labels = $state<LabelDto[]>([]);
 	loaded = $state(false);
 	error = $state<string | null>(null);
 
-	readonly #api: Api;
-	#loading: Promise<void> | null = null;
-
-	constructor(api: Api) {
+	/** `showHidden` reads the server-synced "Show hidden folders" setting. */
+	constructor(api: Api, showHidden: () => boolean = () => false) {
 		this.#api = api;
+		this.#showHidden = showHidden;
 	}
 
 	inboxIds = $derived(new Set(this.mailboxes.filter(isInbox).map((m) => m.id)));
@@ -52,19 +57,36 @@ export class NavStore {
 		return box ? mailboxLabel(box) : 'another folder';
 	}
 
-	/** The player's own folders: neither the Inbox nor a special-use mailbox. */
+	/** The player's own folders: no role, and hidden ones only when asked for. */
 	folders = $derived(
 		this.mailboxes
-			.filter((m) => !isInbox(m) && m.specialUse === null)
-			.sort((a, b) => a.name.localeCompare(b.name))
+			.filter((m) => !isInbox(m) && isTreeFolder(m, this.#showHidden()))
+			.sort((a, b) => a.path.localeCompare(b.path))
 	);
 
-	/** Special-use mailboxes for the "More" section, in Gmail's order. */
+	/** System mailboxes for the "More" section, in Gmail's order. */
 	specials = $derived(
 		this.mailboxes
-			.filter((m) => m.specialUse !== null && MORE_ORDER.includes(m.specialUse))
-			.sort((a, b) => MORE_ORDER.indexOf(a.specialUse!) - MORE_ORDER.indexOf(b.specialUse!))
+			.filter((m) => m.role !== null && MORE_ORDER.includes(m.role))
+			.sort((a, b) => MORE_ORDER.indexOf(a.role!) - MORE_ORDER.indexOf(b.role!))
 	);
+
+	/**
+	 * Folders and labels as one tree (a single account's sidebar). `folders`
+	 * already left the hidden ones out unless they are shown.
+	 */
+	tree: TreeNode[] = $derived(
+		buildTree({ mailboxes: this.folders, labels: this.labels, showHidden: true })
+	);
+
+	/** One account's folder tree, without labels. */
+	treeOf(accountId: number): TreeNode[] {
+		return buildTree({
+			mailboxes: this.folders.filter((m) => m.accountId === accountId),
+			labels: [],
+			showHidden: true
+		});
+	}
 
 	load(): Promise<void> {
 		this.#loading ??= this.#fetch().finally(() => (this.#loading = null));

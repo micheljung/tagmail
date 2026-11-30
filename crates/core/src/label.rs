@@ -18,6 +18,9 @@ pub const LABEL_PREFIX: &str = "$label_";
 /// Server-safe encoded keyword length unless a server overrides it.
 pub const DEFAULT_KEYWORD_LIMIT: usize = 200;
 
+/// Characters of a label name.
+pub const MAX_LABEL_NAME: usize = 200;
+
 /// Set and cleared again by the engine to learn whether a server keeps
 /// custom keywords.
 pub const PROBE_KEYWORD: &str = "$tagmail_probe";
@@ -176,6 +179,73 @@ pub fn canonical_label_keyword(keyword: &Keyword) -> Option<Keyword> {
     encode_label(&name, usize::MAX).ok()
 }
 
+/// The name of the label one `/`-level up, if `name` has a parent.
+pub fn label_parent(name: &str) -> Option<&str> {
+    name.rsplit_once('/').map(|(parent, _)| parent)
+}
+
+/// Whether `key` lies strictly below `ancestor` in the `/` hierarchy,
+/// compared segment-wise (`work/x` is below `work`, `workx` is not).
+pub fn is_descendant(key: &LabelKey, ancestor: &LabelKey) -> bool {
+    key.as_str()
+        .strip_prefix(ancestor.as_str())
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// A new label name with each `/`-segment trimmed: no empty segments
+/// (`a//b`, `/a`, `a/`), no control characters, at most
+/// [`MAX_LABEL_NAME`] characters and an encoded keyword within
+/// [`DEFAULT_KEYWORD_LIMIT`] bytes.
+pub fn valid_label_path(name: &str) -> Result<String> {
+    if name.trim().is_empty() {
+        return Err(Error::EmptyLabel);
+    }
+    let segments: Vec<&str> = name.split('/').map(str::trim).collect();
+    if segments.iter().any(|s| s.is_empty()) {
+        return Err(Error::EmptyLabelSegment(name.to_owned()));
+    }
+    let path = segments.join("/");
+    let len = path.chars().count();
+    if len > MAX_LABEL_NAME {
+        return Err(Error::LabelNameTooLong {
+            len,
+            limit: MAX_LABEL_NAME,
+        });
+    }
+    if path.chars().any(char::is_control) {
+        return Err(Error::ControlCharInLabel(path));
+    }
+    encode_label(&path, DEFAULT_KEYWORD_LIMIT)?;
+    Ok(path)
+}
+
+/// `name` with its first `old_prefix_segments` `/`-segments replaced by
+/// `new_prefix`; the rest is kept verbatim, empty segments included.
+pub fn rebase_label(name: &str, old_prefix_segments: usize, new_prefix: &str) -> String {
+    let mut out = new_prefix.to_owned();
+    for segment in name.split('/').skip(old_prefix_segments) {
+        out.push('/');
+        out.push_str(segment);
+    }
+    out
+}
+
+/// Whether renaming `old_key` to `new_key`, with the `(old, new)` key
+/// `pairs` of its whole cascade, would collide with itself: the new key is
+/// below the old one, or some new key is also an old key of the cascade.
+/// A case-only rename keeps its key and so counts as overlapping; callers
+/// treat it as a display-name change before asking.
+pub fn rename_overlaps(
+    old_key: &LabelKey,
+    new_key: &LabelKey,
+    pairs: &[(LabelKey, LabelKey)],
+) -> bool {
+    is_descendant(new_key, old_key)
+        || pairs
+            .iter()
+            .any(|(_, new)| pairs.iter().any(|(old, _)| old == new))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,6 +389,84 @@ mod tests {
             "$label_a=2Fb=2Bc"
         );
         assert_eq!(canonical_label_keyword(&kw("Work")), None);
+    }
+
+    fn key(s: &str) -> LabelKey {
+        LabelKey::of(s)
+    }
+
+    #[test]
+    fn label_parent_is_one_level_up() {
+        assert_eq!(label_parent("Work/2026/Q1"), Some("Work/2026"));
+        assert_eq!(label_parent("Work/2026"), Some("Work"));
+        assert_eq!(label_parent("Work"), None);
+    }
+
+    #[test]
+    fn descendants_are_segment_wise_and_case_blind() {
+        assert!(is_descendant(&key("Work/2026"), &key("work")));
+        assert!(is_descendant(&key("work/2026/q1"), &key("WORK")));
+        assert!(!is_descendant(&key("Workshop"), &key("Work")));
+        assert!(!is_descendant(&key("Work"), &key("Work")));
+        assert!(!is_descendant(&key("Work"), &key("Work/2026")));
+    }
+
+    #[test]
+    fn valid_label_path_trims_segments_and_rejects_bad_names() {
+        assert_eq!(valid_label_path(" Work / 2026 ").unwrap(), "Work/2026");
+        assert_eq!(valid_label_path("   "), Err(Error::EmptyLabel));
+        for bad in ["a//b", "/a", "a/", "a/ /b"] {
+            assert_eq!(
+                valid_label_path(bad),
+                Err(Error::EmptyLabelSegment(bad.into())),
+                "{bad}"
+            );
+        }
+        assert!(matches!(
+            valid_label_path("a\u{7}b"),
+            Err(Error::ControlCharInLabel(_))
+        ));
+        assert_eq!(
+            valid_label_path(&"a".repeat(MAX_LABEL_NAME + 1)),
+            Err(Error::LabelNameTooLong {
+                len: 201,
+                limit: 200
+            })
+        );
+        // 100 characters, but 600 encoded bytes.
+        assert!(matches!(
+            valid_label_path(&"é".repeat(100)),
+            Err(Error::LabelTooLong { limit: 200, .. })
+        ));
+    }
+
+    #[test]
+    fn rebase_replaces_the_prefix_and_keeps_the_rest_verbatim() {
+        assert_eq!(rebase_label("WORK/Sub", 1, "Job"), "Job/Sub");
+        assert_eq!(rebase_label("a//b", 1, "x"), "x//b");
+        assert_eq!(rebase_label("Work", 1, "Job/Old"), "Job/Old");
+        assert_eq!(rebase_label("Work/2026/Q1", 2, "Y"), "Y/Q1");
+    }
+
+    #[test]
+    fn rename_overlaps_itself_when_new_keys_meet_old_ones() {
+        let into_child = [(key("work"), key("work/old"))];
+        assert!(rename_overlaps(&key("work"), &key("work/old"), &into_child));
+        let into_child = [
+            (key("work"), key("work/x")),
+            (key("work/x"), key("work/x/x")),
+        ];
+        assert!(rename_overlaps(&key("work"), &key("work/x"), &into_child));
+        let up = [(key("work/2026"), key("work"))];
+        assert!(!rename_overlaps(&key("work/2026"), &key("work"), &up));
+        let disjoint = [
+            (key("work"), key("job")),
+            (key("work/2026"), key("job/2026")),
+        ];
+        assert!(!rename_overlaps(&key("work"), &key("job"), &disjoint));
+        // A case-only rename keeps its key; callers handle it before this.
+        let same = [(key("work"), key("Work"))];
+        assert!(rename_overlaps(&key("work"), &key("Work"), &same));
     }
 
     proptest! {

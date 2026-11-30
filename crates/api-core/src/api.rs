@@ -528,6 +528,8 @@ impl<S: Store> Api<S> {
             email: Some(account.email.clone()),
             status: AccountStateDto::Active,
             auth_method: account.auth_method,
+            personal_namespace: None,
+            archive_mode: Default::default(),
         };
         let id = self.store.create_account(account).await?;
         tracing::info!(account = id.0, "account added");

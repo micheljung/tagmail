@@ -2,17 +2,19 @@
 	import { APP_NAME } from '#lib/document-title.ts';
 	import { labelColor } from '#lib/format.ts';
 	import { findByName } from '#lib/ops/labels.ts';
-	import { hub, nav, toasts } from '#lib/stores/index.ts';
 	import {
-		api,
-		type LabelDto,
-		type LabelExportDto,
-		type LabelJobDto
-	} from '#lib/transport/index.ts';
+		deleteConfirmText,
+		deletedText,
+		folderSettings,
+		hub,
+		nav,
+		toasts
+	} from '#lib/stores/index.ts';
+	import { LabelJobs, progress } from '#lib/stores/labelJobs.svelte.ts';
+	import { api, type LabelDto, type LabelExportDto } from '#lib/transport/index.ts';
 	import { errorText } from '#lib/ui/errors.ts';
 	import Icon from '#lib/ui/Icon.svelte';
 	import { onMount } from 'svelte';
-	import { SvelteMap } from 'svelte/reactivity';
 
 	const EXPORT_FILE = 'tagmail-labels.json';
 
@@ -40,58 +42,14 @@
 	let confirmDelete = $state<string | null>(null);
 	let importInput: HTMLInputElement;
 	let importErrors = $state<{ name: string; message: string }[]>([]);
-	/** Running label jobs by job id; `label_job` change events keep them current. */
-	const jobs = new SvelteMap<number, LabelJobDto>();
+	/** Running label jobs; `label_job` change events keep them current. */
+	const labelJobs = new LabelJobs(api, nav, (text) => (error = text));
 
 	onMount(() => {
 		void nav.load();
-		void loadJobs();
-		return hub.subscribe({
-			changes(page) {
-				for (const c of page.changes) {
-					if (c.entity !== 'label_job' || !c.payload) continue;
-					track(c.payload as LabelJobDto);
-				}
-			},
-			async reset() {
-				await loadJobs();
-				return undefined;
-			}
-		});
+		void folderSettings.load();
+		return labelJobs.follow(hub);
 	});
-
-	async function loadJobs() {
-		try {
-			const list = await api.labelJobs();
-			jobs.clear();
-			for (const job of list) track(job);
-		} catch (e) {
-			error = errorText(e);
-		}
-	}
-
-	function track(job: LabelJobDto) {
-		if (job.status === 'running') {
-			jobs.set(job.id, job);
-			return;
-		}
-		jobs.delete(job.id);
-		if (job.status === 'failed') {
-			error = `Couldn't ${job.kind} “${nav.labelName(job.label)}”: ${job.error ?? 'the server stopped the job'}`;
-		}
-		void nav.load();
-	}
-
-	/** The job working on the label shown under `key` (a rename's new key). */
-	function jobFor(key: string): LabelJobDto | undefined {
-		for (const job of jobs.values()) if ((job.to ?? job.label) === key) return job;
-		return undefined;
-	}
-
-	/** Several accounts carry a label: one job each, shown summed. */
-	function jobsFor(key: string): LabelJobDto[] {
-		return [...jobs.values()].filter((job) => (job.to ?? job.label) === key);
-	}
 
 	async function create(event: SubmitEvent) {
 		event.preventDefault();
@@ -132,7 +90,7 @@
 		error = null;
 		try {
 			await api.updateLabel(label.key, { name });
-			await Promise.all([nav.load(), loadJobs()]);
+			await Promise.all([nav.load(), labelJobs.load()]);
 		} catch (e) {
 			error = errorText(e);
 		} finally {
@@ -158,9 +116,9 @@
 		busy = label.key;
 		error = null;
 		try {
-			await api.deleteLabel(label.key);
-			await Promise.all([nav.load(), loadJobs()]);
-			toasts.show(`Deleted label “${label.name}”`);
+			const change = await api.deleteLabel(label.key);
+			await Promise.all([nav.load(), labelJobs.load()]);
+			toasts.show(deletedText(label, change.deleted));
 		} catch (e) {
 			error = errorText(e);
 		} finally {
@@ -210,29 +168,35 @@
 			busy = null;
 		}
 	}
-
-	function progress(list: LabelJobDto[]): { done: number; total: number; text: string } {
-		const done = list.reduce((n, j) => n + j.done, 0);
-		const total = list.reduce((n, j) => n + j.total, 0);
-		return {
-			done,
-			total,
-			text: total === 0 ? 'Starting…' : `${Math.round((done / total) * 100)}%`
-		};
-	}
 </script>
 
 <svelte:head>
-	<title>Labels · {APP_NAME}</title>
+	<title>Labels & folders · {APP_NAME}</title>
 </svelte:head>
 
 <div class="settings">
-	<h1 tabindex="-1">Labels</h1>
+	<h1 tabindex="-1">Labels & folders</h1>
 	<p class="lead">
 		Labels are IMAP keywords, so they follow your mail into every client that shows them.
 	</p>
 
 	{#if error}<p class="error" role="alert">{error}</p>{/if}
+
+	<section aria-labelledby="folders-title">
+		<h2 id="folders-title">Folders</h2>
+		<label class="check">
+			<input
+				type="checkbox"
+				checked={folderSettings.showHidden}
+				onchange={(e) => void folderSettings.setShowHidden(e.currentTarget.checked)}
+			/>
+			<span>Show hidden folders</span>
+		</label>
+		<p class="muted">
+			Housekeeping folders such as Templates stay out of the folder list and “Move to”. This applies
+			on every device.
+		</p>
+	</section>
 
 	<section aria-labelledby="new-title">
 		<h2 id="new-title">New label</h2>
@@ -311,8 +275,8 @@
 		{:else}
 			<ul class="items">
 				{#each nav.labels as label (label.key)}
-					{@const job = jobFor(label.key)}
-					{@const running = jobsFor(label.key)}
+					{@const job = labelJobs.jobFor(label.key)}
+					{@const running = labelJobs.jobsFor(label.key)}
 					<li data-label={label.key}>
 						<div class="pick">
 							<button
@@ -374,7 +338,8 @@
 							{/if}
 						</div>
 						{#if confirmDelete === label.key}
-							<span class="confirm">Remove it from every conversation?</span>
+							{@const text = deleteConfirmText(label, nav.labels)}
+							<span class="confirm" role="alert">{text.question} {text.detail}</span>
 							<button class="btn danger" onclick={() => remove(label)}>Delete</button>
 							<button class="btn" onclick={() => (confirmDelete = null)}>Keep</button>
 						{:else}
@@ -571,6 +536,12 @@
 
 	.muted {
 		color: var(--muted);
+	}
+
+	label.check {
+		display: flex;
+		align-items: center;
+		gap: 10px;
 	}
 
 	.error {

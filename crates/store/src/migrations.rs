@@ -15,6 +15,7 @@ pub(crate) const CONFIG: &[&str] = &[
     include_str!("../migrations/config/V10__cal_op.sql"),
     include_str!("../migrations/config/V11__cal_op_dtstamp.sql"),
     include_str!("../migrations/config/V12__oauth.sql"),
+    include_str!("../migrations/config/V13__personal_namespace.sql"),
 ];
 pub(crate) const CACHE: &[&str] = &[
     include_str!("../migrations/cache/V1__init.sql"),

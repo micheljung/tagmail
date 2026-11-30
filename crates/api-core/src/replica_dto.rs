@@ -330,6 +330,8 @@ mod tests {
                 email: Some("me@example.com".into()),
                 status: AccountStateDto::Active,
                 auth_method: Default::default(),
+                personal_namespace: Some("INBOX.".into()),
+                archive_mode: Default::default(),
             }),
             ReplicaRecord::Identity(IdentityDto {
                 id: 3,

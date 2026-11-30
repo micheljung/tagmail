@@ -9,12 +9,16 @@ import { accountParam, viewScope } from '../views';
 import { AccountsStore } from './accounts.svelte';
 import { CalendarsStore } from './calendars.svelte';
 import { EventHub } from './events.svelte';
+import { FolderSettingsStore } from './folderSettings.svelte';
 import { NavStore } from './nav.svelte';
 import { ThreadList, ThreadLists } from './threadList.svelte';
 import { Toasts } from './toasts.svelte';
 
 export const hub = new EventHub(api.transport);
-export const nav = new NavStore(api);
+export const folderSettings = new FolderSettingsStore(api, (text) =>
+	toasts.show(text, { tone: 'error' })
+);
+export const nav = new NavStore(api, () => folderSettings.showHidden);
 export const accounts = new AccountsStore(api);
 export const calendars = new CalendarsStore(api);
 export const lists: ThreadLists = new ThreadLists(

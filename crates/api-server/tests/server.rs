@@ -1150,3 +1150,59 @@ async fn caldav_routes_need_the_calendar_feature() {
     }
     server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn folder_settings_default_off_and_follow_the_patch() {
+    let dirs = Dirs::new();
+    let server = Server::start(&dirs.config(&dirs.key()), None)
+        .await
+        .unwrap();
+    let c = owner(&server).await;
+    let get = || async {
+        c.get(url(&server, "/api/settings/folders"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    assert_eq!(get().await, json!({ "showHidden": false }));
+    let patched = c
+        .patch(url(&server, "/api/settings/folders"))
+        .json(&json!({ "showHidden": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patched.status(), 200);
+    assert_eq!(
+        patched.json::<Value>().await.unwrap(),
+        json!({ "showHidden": true })
+    );
+    assert_eq!(get().await, json!({ "showHidden": true }));
+    for bad in [
+        json!({ "showHidden": "yes" }),
+        json!({}),
+        json!({ "showHidden": true, "extra": 1 }),
+    ] {
+        let resp = c
+            .patch(url(&server, "/api/settings/folders"))
+            .json(&bad)
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_client_error(), "{bad}: {}", resp.status());
+    }
+    assert_eq!(
+        get().await,
+        json!({ "showHidden": true }),
+        "bad bodies change nothing"
+    );
+    let anonymous = reqwest::Client::new()
+        .get(url(&server, "/api/settings/folders"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), 401);
+    server.shutdown().await.unwrap();
+}

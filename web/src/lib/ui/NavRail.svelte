@@ -1,15 +1,29 @@
 <script lang="ts">
 	import { page } from '$app/state';
+	import { onDestroy } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { calendarColor, swatchValue } from '../calendar/views';
-	import { labelColor } from '../format';
-	import { accounts, calendars, isInbox, mailboxLabel, nav, theme, toasts } from '../stores';
-	import type { CalendarDto } from '@tagmail/api-types';
-	import { isDesktop, type MailboxDto } from '../transport';
+	import {
+		accounts,
+		buildTree,
+		calendars,
+		deleteConfirmText,
+		deletedText,
+		hub,
+		isInbox,
+		mailboxLabel,
+		nav,
+		theme,
+		toasts
+	} from '../stores';
+	import { LabelJobs } from '../stores/labelJobs.svelte';
+	import type { CalendarDto, LabelDto } from '@tagmail/api-types';
+	import { api, isDesktop, type MailboxDto } from '../transport';
 	import { accountParam, withAccount } from '../views';
 	import AccountMarker from './AccountMarker.svelte';
 	import { errorText } from './errors';
 	import Icon, { type IconName } from './Icon.svelte';
+	import TreeItem, { type LabelAction } from './TreeItem.svelte';
 
 	const inApp = isDesktop();
 
@@ -61,19 +75,15 @@
 	/** Collapsed account groups. */
 	const collapsed = new SvelteSet<number>();
 
-	function folderIcon(m: MailboxDto): IconName {
-		if (isInbox(m)) return 'inbox';
-		return m.specialUse === null ? 'folder' : specialIcon(m);
-	}
+	/** The global label tree (several accounts; each group has its own folder tree). */
+	const labelTree = $derived(buildTree({ mailboxes: [], labels: nav.labels, showHidden: false }));
 
-	/** An account's Inbox, its own folders, then its special-use ones. */
-	function mailboxesOf(account: number): MailboxDto[] {
-		const own = (m: MailboxDto) => m.accountId === account;
-		return [
-			...nav.mailboxes.filter((m) => own(m) && isInbox(m)),
-			...nav.folders.filter(own),
-			...nav.specials.filter(own)
-		];
+	function labelTreeOf(account: number) {
+		return buildTree({
+			mailboxes: [],
+			labels: nav.labels.filter((l) => l.accountIds.includes(account)),
+			showHidden: false
+		});
 	}
 
 	let moreOpen = $state(false);
@@ -83,7 +93,7 @@
 	);
 
 	function specialIcon(m: MailboxDto): IconName {
-		switch (m.specialUse) {
+		switch (m.role) {
 			case 'trash':
 				return 'trash';
 			case 'junk':
@@ -106,6 +116,74 @@
 	const currentLabel = $derived(
 		page.url.pathname.startsWith('/label/') ? decodeURIComponent(page.params.name ?? '') : null
 	);
+
+	/** Rename/delete jobs of labels changed from the tree; followed once the first one starts. */
+	const labelJobs = new LabelJobs(api, nav, (text) => toasts.show(text, { tone: 'error' }));
+	let stopJobs: (() => void) | null = null;
+	onDestroy(() => stopJobs?.());
+
+	async function refreshJobs(): Promise<void> {
+		if (stopJobs) await labelJobs.load();
+		else stopJobs = labelJobs.follow(hub);
+	}
+
+	const labelBusy = (key: string) => labelJobs.jobFor(key) !== undefined;
+
+	let action = $state<{ kind: LabelAction; label: LabelDto } | null>(null);
+	let draft = $state('');
+	let actionError = $state<string | null>(null);
+	let actionBusy = $state(false);
+	let actionDialog = $state<HTMLDialogElement>();
+	const confirmText = $derived(
+		action?.kind === 'delete' ? deleteConfirmText(action.label, nav.labels) : null
+	);
+
+	$effect(() => {
+		if (!actionDialog) return;
+		if (action && !actionDialog.open) actionDialog.showModal();
+		else if (!action && actionDialog.open) actionDialog.close();
+	});
+
+	function startAction(kind: LabelAction, label: LabelDto) {
+		draft = kind === 'rename' ? label.name : '';
+		actionError = null;
+		action = { kind, label };
+	}
+
+	async function submitAction(event: SubmitEvent) {
+		event.preventDefault();
+		if (!action || actionBusy) return;
+		const { kind, label } = action;
+		const name = draft.trim();
+		if (kind !== 'delete' && !name) {
+			actionError = kind === 'add' ? 'Enter a name for the sub-label.' : 'Enter a name.';
+			return;
+		}
+		actionBusy = true;
+		actionError = null;
+		try {
+			if (kind === 'add') {
+				const created = await api.createLabel({ name: `${label.name}/${name}` });
+				await nav.load();
+				toasts.show(`Created label “${created.name}”`);
+			} else if (kind === 'rename') {
+				if (name !== label.name) {
+					await api.updateLabel(label.key, { name });
+					await Promise.all([nav.load(), refreshJobs()]);
+					toasts.show(`Renamed label “${label.name}” to “${name}”`);
+				}
+			} else {
+				const change = await api.deleteLabel(label.key);
+				await Promise.all([nav.load(), refreshJobs()]);
+				toasts.show(deletedText(label, change.deleted));
+			}
+			action = null;
+		} catch (e) {
+			actionError = errorText(e);
+		} finally {
+			actionBusy = false;
+		}
+	}
 </script>
 
 <nav class="rail" class:open aria-label={onCalendar ? 'Calendars' : 'Mailboxes'}>
@@ -161,18 +239,6 @@
 					</a>
 				</li>
 			{/each}
-			{#each accounts.multi ? [] : nav.folders as box (box.id)}
-				<li>
-					<a
-						href="/mailbox/{box.id}"
-						aria-current={currentMailbox === box.id ? 'page' : undefined}
-						onclick={onnavigate}
-					>
-						<Icon name="folder" />
-						<span>{box.name}</span>
-					</a>
-				</li>
-			{/each}
 			{#if !accounts.multi && nav.specials.length > 0}
 				<li>
 					<button
@@ -207,20 +273,19 @@
 		{/if}
 
 		<h2 class="heading">Labels</h2>
-		{#if nav.labels.length > 0}
-			<ul class="labels">
-				{#each nav.labels as label (label.key)}
-					<li>
-						<a
-							href="/label/{encodeURIComponent(label.key)}"
-							aria-current={currentLabel === label.key && scope === null ? 'page' : undefined}
-							onclick={onnavigate}
-						>
-							<span class="tag" style:--c={labelColor(label.key, label.color)} aria-hidden="true"
-							></span>
-							<span>{label.name}</span>
-						</a>
-					</li>
+		{@const tree = accounts.multi ? labelTree : nav.tree}
+		{#if tree.length > 0}
+			<ul class="tree" aria-label={accounts.multi ? 'Labels' : 'Folders and labels'}>
+				{#each tree as node (node.path)}
+					<TreeItem
+						{node}
+						scope={accounts.multi ? 'labels' : 'all'}
+						{currentMailbox}
+						currentLabel={scope === null ? currentLabel : null}
+						{onnavigate}
+						onlabelaction={startAction}
+						busy={labelBusy}
+					/>
 				{/each}
 			</ul>
 		{:else if nav.loaded}
@@ -243,37 +308,52 @@
 				</button>
 				{#if open}
 					<ul class="primary nested" id="nav-account-{account.id}" aria-label={account.name}>
-						{#each mailboxesOf(account.id) as box (box.id)}
-							{@const href = isInbox(box)
-								? withAccount('/inbox', account.id)
-								: `/mailbox/${box.id}`}
-							{@const current = isInbox(box)
-								? page.url.pathname === '/inbox' && scope === account.id
-								: currentMailbox === box.id}
-							<li>
-								<a {href} aria-current={current ? 'page' : undefined} onclick={onnavigate}>
-									<Icon name={folderIcon(box)} />
-									<span>{isInbox(box) || box.specialUse ? mailboxLabel(box) : box.name}</span>
-								</a>
-							</li>
-						{/each}
-						{#each nav.labels.filter((l) => l.accountIds.includes(account.id)) as label (label.key)}
+						{#each nav.mailboxes.filter((m) => m.accountId === account.id && isInbox(m)) as box (box.id)}
 							<li>
 								<a
-									href={withAccount(`/label/${encodeURIComponent(label.key)}`, account.id)}
-									aria-current={currentLabel === label.key && scope === account.id
+									href={withAccount('/inbox', account.id)}
+									aria-current={page.url.pathname === '/inbox' && scope === account.id
 										? 'page'
 										: undefined}
 									onclick={onnavigate}
 								>
-									<span
-										class="tag"
-										style:--c={labelColor(label.key, label.color)}
-										aria-hidden="true"
-									></span>
-									<span>{label.name}</span>
+									<Icon name="inbox" />
+									<span>{mailboxLabel(box)}</span>
 								</a>
 							</li>
+						{/each}
+						{#each nav.treeOf(account.id) as node (node.path)}
+							<TreeItem
+								{node}
+								scope="account:{account.id}"
+								indent={28}
+								{currentMailbox}
+								currentLabel={null}
+								{onnavigate}
+							/>
+						{/each}
+						{#each nav.specials.filter((m) => m.accountId === account.id) as box (box.id)}
+							<li>
+								<a
+									href="/mailbox/{box.id}"
+									aria-current={currentMailbox === box.id ? 'page' : undefined}
+									onclick={onnavigate}
+								>
+									<Icon name={specialIcon(box)} />
+									<span>{mailboxLabel(box)}</span>
+								</a>
+							</li>
+						{/each}
+						{#each labelTreeOf(account.id) as node (node.path)}
+							<TreeItem
+								{node}
+								scope="account-labels:{account.id}"
+								indent={28}
+								account={account.id}
+								{currentMailbox}
+								currentLabel={scope === account.id ? currentLabel : null}
+								{onnavigate}
+							/>
 						{/each}
 					</ul>
 				{/if}
@@ -300,7 +380,7 @@
 				onclick={onnavigate}
 			>
 				<Icon name="tag" />
-				<span>Manage labels</span>
+				<span>Labels & folders</span>
 			</a>
 		</li>
 		<li>
@@ -347,6 +427,44 @@
 			{/if}
 		</li>
 	</ul>
+
+	<dialog
+		bind:this={actionDialog}
+		class="label-action"
+		aria-labelledby="label-action-title"
+		onclose={() => (action = null)}
+	>
+		{#if action}
+			<form onsubmit={submitAction}>
+				{#if confirmText}
+					<h2 id="label-action-title">{confirmText.question}</h2>
+					<p>{confirmText.detail}</p>
+				{:else}
+					<h2 id="label-action-title">
+						{action.kind === 'add'
+							? `New label under ${action.label.name}`
+							: `Rename label ${action.label.name}`}
+					</h2>
+					<label class="field">
+						<span>{action.kind === 'add' ? 'Sub-label name' : 'New name'}</span>
+						<!-- svelte-ignore a11y_autofocus -->
+						<input bind:value={draft} maxlength="200" spellcheck="false" autofocus />
+					</label>
+				{/if}
+				{#if actionError}<p class="error" role="alert">{actionError}</p>{/if}
+				<div class="actions">
+					<button class="btn" type="button" onclick={() => (action = null)}>Cancel</button>
+					<button
+						class="btn {action.kind === 'delete' ? 'danger' : 'primary'}"
+						type="submit"
+						disabled={actionBusy}
+					>
+						{action.kind === 'delete' ? 'Delete' : action.kind === 'add' ? 'Create' : 'Rename'}
+					</button>
+				</div>
+			</form>
+		{/if}
+	</dialog>
 </nav>
 
 <style>
@@ -557,14 +675,69 @@
 		padding-left: 28px;
 	}
 
-	.tag {
-		flex: none;
-		width: 16px;
-		height: 12px;
-		margin: 0 2px;
-		clip-path: polygon(5px 0, 100% 0, 100% 100%, 5px 100%, 0 50%);
-		border-radius: 0 3px 3px 0;
-		background: var(--c);
+	dialog {
+		width: min(460px, calc(100vw - 32px));
+		padding: 20px 24px;
+		border: 1px solid var(--line);
+		border-radius: var(--radius-lg);
+		background: var(--surface-raised);
+		color: var(--ink);
+		box-shadow: var(--shadow-lg);
+	}
+
+	dialog::backdrop {
+		background: rgb(8 10 14 / 0.45);
+	}
+
+	@media (prefers-color-scheme: dark) {
+		dialog::backdrop {
+			background: rgb(0 0 0 / 0.7);
+		}
+	}
+
+	dialog h2 {
+		margin: 0 0 8px;
+		font-size: 18px;
+		font-weight: 650;
+		overflow-wrap: anywhere;
+	}
+
+	dialog p {
+		margin: 0 0 12px;
+		overflow-wrap: anywhere;
+	}
+
+	.field {
+		display: grid;
+		gap: 5px;
+		color: var(--muted);
+		font-size: 13px;
+	}
+
+	.field input {
+		height: 36px;
+		padding: 0 12px;
+		border: 1px solid var(--line-strong);
+		border-radius: 10px;
+		background: var(--surface-2);
+		color: var(--ink);
+		font-size: 14px;
+	}
+
+	dialog .error {
+		margin: 12px 0 0;
+		padding: 10px 12px;
+		border-radius: 10px;
+		background: var(--danger-soft);
+		color: var(--danger);
+		font-size: 13px;
+	}
+
+	dialog .actions {
+		display: flex;
+		justify-content: flex-end;
+		gap: 10px;
+		margin-top: 16px;
 	}
 
 	.none {

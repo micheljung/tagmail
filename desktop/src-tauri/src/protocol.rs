@@ -27,7 +27,8 @@ pub enum Route {
     /// Browser credential management and the SSE stream; they belong to
     /// the server and are managed on the web.
     ServerOnly,
-    /// Reminder settings and dismissals, passed on to the server.
+    /// Reminder settings and dismissals and the folder settings, passed on
+    /// to the server.
     Server,
     NotFound,
     Api,
@@ -48,6 +49,8 @@ pub fn classify(path: &str) -> Route {
         "auth" | "passkeys" | "sessions" | "devices" | "pairing" | "events" => Route::ServerOnly,
         "reminders" if forwarded(rest) => Route::Server,
         "reminders" => Route::NotFound,
+        "settings" if rest == "settings/folders" => Route::Server,
+        "settings" => Route::NotFound,
         _ => Route::Api,
     }
 }
@@ -401,6 +404,9 @@ mod tests {
             ),
             ("/api/reminders/settings/x", Route::NotFound),
             ("/api/reminders", Route::NotFound),
+            ("/api/settings/folders", Route::Server),
+            ("/api/settings/folders/x", Route::NotFound),
+            ("/api/settings", Route::NotFound),
         ] {
             assert_eq!(classify(path), route, "{path}");
         }

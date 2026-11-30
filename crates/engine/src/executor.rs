@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use tagmail_api_core::ops_dto::{OpDto, OpKindDto, OpStatusDto};
 use tagmail_api_core::{OpMailbox, OpRequest, Submitted, WriteError, WriteResult};
 use tagmail_core::ops::{
-    self, ARCHIVE_NAME, ArchiveMode, Candidate, Destination, LabelArg, MailboxView, MessageSearch,
-    Op, OpKind, OpState, Role,
+    self, ARCHIVE_NAME, ArchiveMode, Candidate, Destination, JUNK_NAMES, LabelArg, MailboxView,
+    MessageSearch, Op, OpKind, OpState, Role, TRASH_NAMES,
 };
 use tagmail_core::{
     AccountId, DEFAULT_KEYWORD_LIMIT, EmailId, Flags, Keyword, KeywordSet, LabelKey, MailboxRef,
@@ -51,10 +51,6 @@ const RETRY_MAX: Duration = Duration::from_secs(300);
 const NOT_READY_POLL: Duration = Duration::from_secs(1);
 /// Upper bound on an idle executor's sleep.
 const IDLE_WAIT: Duration = Duration::from_secs(3600);
-/// Mailboxes Trash and Junk are found by when the server has no
-/// special-use attribute for them.
-const TRASH_NAMES: &[&str] = &["Trash", "Deleted Items", "Deleted Messages"];
-const JUNK_NAMES: &[&str] = &["Junk", "Spam", "Junk E-mail"];
 
 /// Names `u` is found by without a special-use attribute; the first is
 /// the one created when none exists.
