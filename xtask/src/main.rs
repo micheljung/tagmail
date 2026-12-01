@@ -182,8 +182,12 @@ enum DovecotAction {
         /// Also start the Gmail-mode variant with a virtual \All mailbox
         #[arg(long)]
         gmail: bool,
+        /// Also start the `INBOX.`-namespace variant without special-use
+        /// mailboxes
+        #[arg(long)]
+        inboxns: bool,
     },
-    /// Stop Dovecot and delete its mail
+    /// Stop Dovecot (all variants) and delete its mail
     Down,
     /// Copy a seeded Maildir into a test user's mailbox
     Load {
@@ -192,8 +196,11 @@ enum DovecotAction {
         #[arg(long, default_value = "user1")]
         user: String,
         /// Load into the Gmail-mode variant instead
-        #[arg(long)]
+        #[arg(long, conflicts_with = "inboxns")]
         gmail: bool,
+        /// Load into the `INBOX.`-namespace variant instead
+        #[arg(long)]
+        inboxns: bool,
     },
 }
 
@@ -246,17 +253,31 @@ fn main() -> Result<()> {
             );
         }
         Command::Dovecot { action } => match action {
-            DovecotAction::Up { gmail } => {
+            DovecotAction::Up { gmail, inboxns } => {
                 let mut services = vec![harness::DOVECOT];
                 if gmail {
                     services.push(harness::DOVECOT_GMAIL);
                 }
+                if inboxns {
+                    services.push(harness::DOVECOT_INBOXNS);
+                }
                 harness::up(&services)?;
             }
-            DovecotAction::Down => harness::down(&[harness::DOVECOT, harness::DOVECOT_GMAIL])?,
-            DovecotAction::Load { from, user, gmail } => {
+            DovecotAction::Down => harness::down(&[
+                harness::DOVECOT,
+                harness::DOVECOT_GMAIL,
+                harness::DOVECOT_INBOXNS,
+            ])?,
+            DovecotAction::Load {
+                from,
+                user,
+                gmail,
+                inboxns,
+            } => {
                 let service = if gmail {
                     harness::DOVECOT_GMAIL
+                } else if inboxns {
+                    harness::DOVECOT_INBOXNS
                 } else {
                     harness::DOVECOT
                 };

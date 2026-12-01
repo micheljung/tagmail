@@ -66,6 +66,7 @@ async fn config_migrations_apply_to_fresh_db_and_reopen() {
             "device",
             "draft",
             "draft_purge",
+            "folder_job",
             "identity",
             "image_sender",
             "label_job",
@@ -737,9 +738,170 @@ async fn config_v13_adds_an_unknown_personal_namespace() {
     db.close().await.unwrap();
 }
 
+const ACCOUNT_INSERT: &str = "INSERT INTO account (id, name, imap_host, imap_port, imap_tls, \
+     smtp_host, smtp_port, smtp_tls, username, secret_ct, secret_nonce, email) VALUES \
+     (1, 'a', 'i', 993, 'tls', 's', 465, 'tls', 'u', x'00', x'00', 'a@example.com')";
+
+const FOLDER_JOB_INSERT: &str = "INSERT INTO folder_job (account_id, kind, mailbox_name, \
+     expected_messages, label_name, phase) VALUES (1, ?1, ?2, 3, ?3, ?4)";
+
+#[tokio::test]
+async fn config_v14_adds_folder_job() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("config.db");
+    {
+        let conn = open_raw(&path);
+        for sql in [
+            include_str!("../migrations/config/V1__init.sql"),
+            include_str!("../migrations/config/V2__image_sender.sql"),
+            include_str!("../migrations/config/V3__compose.sql"),
+            include_str!("../migrations/config/V4__outbox_file.sql"),
+            include_str!("../migrations/config/V5__multi_account.sql"),
+            include_str!("../migrations/config/V6__default_identity.sql"),
+            include_str!("../migrations/config/V7__draft_client_id.sql"),
+            include_str!("../migrations/config/V8__push_subscription.sql"),
+            include_str!("../migrations/config/V9__caldav.sql"),
+            include_str!("../migrations/config/V10__cal_op.sql"),
+            include_str!("../migrations/config/V11__cal_op_dtstamp.sql"),
+            include_str!("../migrations/config/V12__oauth.sql"),
+            include_str!("../migrations/config/V13__personal_namespace.sql"),
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 13).unwrap();
+        conn.execute_batch(ACCOUNT_INSERT).unwrap();
+    }
+    let db = ConfigDb::open(&path).unwrap();
+    assert_eq!(user_version(&db).await, CONFIG_SCHEMA);
+    assert!(tables(&db).await.contains(&"folder_job".to_string()));
+    let accounts = db
+        .read(|c| Ok(c.query_row("SELECT count(*) FROM account", [], |r| r.get::<_, i64>(0))?))
+        .await
+        .unwrap();
+    assert_eq!(accounts, 1, "existing row survives");
+    let defaults = db
+        .write(|c| {
+            c.execute(
+                FOLDER_JOB_INSERT,
+                ("delete", "Old", None::<String>, "pending"),
+            )?;
+            Ok(c.query_row(
+                "SELECT progress, attempts, created_at > 0 FROM folder_job",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(defaults, ("{}".to_string(), 0, true));
+    integrity(&db).await;
+    db.close().await.unwrap();
+}
+
+async fn folder_job_db(dir: &TempDir) -> ConfigDb {
+    let db = ConfigDb::open(&dir.path().join("config.db")).unwrap();
+    db.write(|c| Ok(c.execute_batch(ACCOUNT_INSERT)?))
+        .await
+        .unwrap();
+    db
+}
+
+async fn add_folder_job(
+    db: &ConfigDb,
+    kind: &'static str,
+    mailbox: &'static str,
+    label: Option<&'static str>,
+    phase: &'static str,
+) -> Result<usize, Error> {
+    db.write(move |c| Ok(c.execute(FOLDER_JOB_INSERT, (kind, mailbox, label, phase))?))
+        .await
+}
+
+#[tokio::test]
+async fn folder_job_active_index_allows_one_active_job_per_mailbox() {
+    let dir = TempDir::new().unwrap();
+    let db = folder_job_db(&dir).await;
+    add_folder_job(&db, "delete", "Old", None, "transfer")
+        .await
+        .unwrap();
+    assert!(
+        add_folder_job(&db, "delete", "Old", None, "pending")
+            .await
+            .is_err(),
+        "second active job for the same mailbox accepted"
+    );
+    add_folder_job(&db, "delete", "Other", None, "pending")
+        .await
+        .unwrap();
+    for terminal in ["done", "kept", "failed"] {
+        add_folder_job(&db, "delete", "Old", None, terminal)
+            .await
+            .unwrap();
+    }
+    db.write(|c| {
+        Ok(c.execute(
+            "UPDATE folder_job SET phase = 'done' WHERE phase = 'transfer'",
+            [],
+        )?)
+    })
+    .await
+    .unwrap();
+    add_folder_job(&db, "delete", "Old", None, "pending")
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn folder_job_checks_reject_bad_rows() {
+    let dir = TempDir::new().unwrap();
+    let db = folder_job_db(&dir).await;
+    for (kind, label, phase) in [
+        ("convert", None, "pending"),
+        ("delete", Some("l"), "pending"),
+        ("move", None, "pending"),
+        ("delete", None, "running"),
+    ] {
+        assert!(
+            add_folder_job(&db, kind, "A", label, phase).await.is_err(),
+            "{kind} {label:?} {phase} accepted"
+        );
+    }
+    add_folder_job(&db, "convert", "A", Some("l"), "pending")
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn folder_jobs_go_with_their_account() {
+    let dir = TempDir::new().unwrap();
+    let db = folder_job_db(&dir).await;
+    add_folder_job(&db, "delete", "Old", None, "pending")
+        .await
+        .unwrap();
+    let left = db
+        .write(|c| {
+            c.execute("DELETE FROM account WHERE id = 1", [])?;
+            Ok(c.query_row("SELECT count(*) FROM folder_job", [], |r| {
+                r.get::<_, i64>(0)
+            })?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    db.close().await.unwrap();
+}
+
 #[test]
 fn schema_constants_count_the_migrations() {
-    assert_eq!((CONFIG_SCHEMA, CACHE_SCHEMA), (13, 8));
+    assert_eq!((CONFIG_SCHEMA, CACHE_SCHEMA), (14, 8));
 }
 
 #[tokio::test]

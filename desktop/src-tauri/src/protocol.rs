@@ -381,6 +381,10 @@ mod tests {
             ("/api", Route::Api),
             ("/api/views/inbox/index", Route::Api),
             ("/api/labels", Route::Api),
+            // Through the replica router, which passes them to the server.
+            ("/api/mailboxes/3/delete", Route::Api),
+            ("/api/mailboxes/3/convert", Route::Api),
+            ("/api/folder-jobs", Route::Api),
             ("/api/messages/1/render", Route::Api),
             ("/api/version", Route::Api),
             ("/api/desktop/events/start", Route::Desktop),

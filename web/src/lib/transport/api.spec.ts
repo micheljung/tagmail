@@ -114,6 +114,39 @@ describe('Api', () => {
 		expect(onUnauthorized).toHaveBeenCalledTimes(1);
 	});
 
+	it('posts folder deletes and converts and reads a changed count', async () => {
+		const seen: [string, string | undefined, unknown][] = [];
+		const client = api((path, init) => {
+			const body = init?.body
+				? (JSON.parse(init.body as string) as { expectedMessages?: number })
+				: undefined;
+			seen.push([path, init?.method, body]);
+			if (path === '/api/folder-jobs') return new Response(JSON.stringify([]));
+			return body?.expectedMessages === 3
+				? new Response(JSON.stringify({ jobId: 7 }))
+				: new Response(
+						JSON.stringify({ error: 'changed', message: 'now 3 messages', messages: 3 }),
+						{ status: 409 }
+					);
+		});
+		expect(await client.deleteMailbox(4, { expectedMessages: 3 })).toEqual({ jobId: 7 });
+		expect(await client.convertMailbox(4, { labelName: 'Work/Old', expectedMessages: 3 })).toEqual({
+			jobId: 7
+		});
+		await expect(client.deleteMailbox(4, { expectedMessages: 2 })).rejects.toMatchObject({
+			status: 409,
+			code: 'changed',
+			messages: 3
+		});
+		expect(await client.folderJobs()).toEqual([]);
+		expect(seen).toEqual([
+			['/api/mailboxes/4/delete', 'POST', { expectedMessages: 3 }],
+			['/api/mailboxes/4/convert', 'POST', { labelName: 'Work/Old', expectedMessages: 3 }],
+			['/api/mailboxes/4/delete', 'POST', { expectedMessages: 2 }],
+			['/api/folder-jobs', undefined, undefined]
+		]);
+	});
+
 	it('survives error responses without a JSON body', async () => {
 		const client = api(
 			() => new Response('bad gateway', { status: 502, statusText: 'Bad Gateway' })

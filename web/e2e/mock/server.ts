@@ -30,6 +30,7 @@ import {
 	resetCalendar
 } from './calendar.ts';
 import { pushApi, pushMock, resetPush } from './push.ts';
+import { folderApi, folderMock, resetFolders } from './folders.ts';
 import { encodeIdIndex } from './idIndex.ts';
 import { RENDER_CSP, WEB_APP_CSP, renderMessage } from './render.ts';
 import {
@@ -380,6 +381,7 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL) {
 	}
 	if (await pushApi(req, res, url, writeContext)) return;
 	if (await calendarApi(req, res, url, writeContext)) return;
+	if (await folderApi(req, res, url, writeContext)) return;
 	if (await writeApi(req, res, url, writeContext)) return;
 	if (path === '/api/mailboxes') return send(res, 200, mailboxes());
 	if (path === '/api/labels') return send(res, 200, currentLabels());
@@ -539,6 +541,7 @@ async function mock(req: IncomingMessage, res: ServerResponse, url: URL) {
 		setScenario(name === 'multi' || name === 'inboxns' ? name : 'single');
 		showHiddenFolders = false;
 		resetWrites();
+		resetFolders();
 		resetCalendar();
 		return send(res, 204, '');
 	}
@@ -558,6 +561,7 @@ async function mock(req: IncomingMessage, res: ServerResponse, url: URL) {
 		authorCss = false;
 		syncCalls.length = 0;
 		resetWrites();
+		resetFolders();
 		resetCalendar();
 		return send(res, 204, '');
 	}
@@ -567,6 +571,7 @@ async function mock(req: IncomingMessage, res: ServerResponse, url: URL) {
 	}
 	if (await desktopMock(req, res, url, writeContext)) return;
 	if (await writeMock(req, res, url, writeContext)) return;
+	if (await folderMock(req, res, url, writeContext)) return;
 	if (await calendarOutcomeMock(req, res, url, writeContext)) return;
 	if (await accountsMock(req, res, url, writeContext)) return;
 	if (await calendarMock(req, res, url, writeContext)) return;

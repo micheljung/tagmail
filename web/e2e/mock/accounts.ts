@@ -29,6 +29,8 @@ let multi = false;
 /** `inboxns`: the one account keeps its folders under the `INBOX.` namespace. */
 let inboxNs = false;
 let accounts: AccountDto[] = [];
+/** The `inboxns` mailboxes as folder jobs leave them. */
+let inboxNsBoxes: MailboxDto[] = [];
 let identities: IdentityDto[] = [];
 const degraded = new Map<number, string[]>();
 const tests: { imapHost: string; username: string }[] = [];
@@ -70,6 +72,8 @@ export function setScenario(name: Scenario): void {
 	inboxNs = name === 'inboxns';
 	accounts = [account(ACCOUNT_A, 'Personal', ME.email, 'tagmail.test')];
 	if (inboxNs) accounts[0].personalNamespace = 'INBOX.';
+	// Not at module start: INBOXNS_MAILBOXES is defined further down.
+	inboxNsBoxes = inboxNs ? INBOXNS_MAILBOXES.map((m) => ({ ...m })) : [];
 	identities = [
 		{
 			id: IDENTITY_A1,
@@ -160,8 +164,23 @@ export const INBOXNS_MAILBOXES: MailboxDto[] = [
 ];
 
 export function mailboxes() {
-	if (inboxNs) return INBOXNS_MAILBOXES;
+	if (inboxNs) return inboxNsBoxes;
 	return multi ? [...MAILBOXES, ...B_MAILBOXES] : MAILBOXES;
+}
+
+/** A folder job deleted mailbox `id` (`inboxns` only). */
+export function removeMailbox(id: number): void {
+	inboxNsBoxes = inboxNsBoxes.filter((m) => m.id !== id);
+}
+
+/** Another client changed what mailbox `id` holds (`inboxns` only). */
+export function setMailboxMessages(id: number, messages: number): void {
+	const box = inboxNsBoxes.find((m) => m.id === id);
+	if (box) box.messages = messages;
+}
+
+export function setArchiveMode(mode: AccountDto['archiveMode']): void {
+	for (const a of accounts) a.archiveMode = mode;
 }
 
 /** The identity a reply from `accountId` to `recipients` is sent from. */

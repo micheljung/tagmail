@@ -7,18 +7,23 @@
 		accounts,
 		buildTree,
 		calendars,
+		changedText,
 		deleteConfirmText,
 		deletedText,
+		folderJobs,
 		hub,
 		isInbox,
+		labelPath,
 		mailboxLabel,
+		mergeTarget,
 		nav,
 		theme,
 		toasts
 	} from '../stores';
 	import { LabelJobs } from '../stores/labelJobs.svelte';
 	import type { CalendarDto, LabelDto } from '@tagmail/api-types';
-	import { api, isDesktop, type MailboxDto } from '../transport';
+	import { desktop } from '../desktop/desktop.svelte';
+	import { ApiError, api, isDesktop, type MailboxDto } from '../transport';
 	import { accountParam, withAccount } from '../views';
 	import AccountMarker from './AccountMarker.svelte';
 	import { errorText } from './errors';
@@ -128,6 +133,70 @@
 	}
 
 	const labelBusy = (key: string) => labelJobs.jobFor(key) !== undefined;
+
+	/** The desktop replica passes folder jobs to the server: not while offline (AC9). */
+	const offline = $derived(inApp && desktop.offlineText !== null);
+
+	/** Convert is offered on custom folders of accounts that archive by moving (AC7). */
+	function convertible(m: MailboxDto): boolean {
+		if (m.role !== null || isInbox(m) || offline) return false;
+		return accounts.accounts.find((a) => a.id === m.accountId)?.archiveMode !== 'move_all';
+	}
+
+	let converting = $state<MailboxDto | null>(null);
+	/** The count the player confirms; a 409 `changed` replaces it with the live one. */
+	let convertCount = $state(0);
+	let convertChanged = $state(false);
+	let labelDraft = $state('');
+	let convertError = $state<{ text: string; field: boolean } | null>(null);
+	let convertBusy = $state(false);
+	let convertDialog = $state<HTMLDialogElement>();
+	const merges = $derived(converting ? mergeTarget(labelDraft, nav.labels) : undefined);
+
+	$effect(() => {
+		if (!convertDialog) return;
+		if (converting && !convertDialog.open) convertDialog.showModal();
+		else if (!converting && convertDialog.open) convertDialog.close();
+	});
+
+	function startConvert(m: MailboxDto) {
+		labelDraft = m.path;
+		convertCount = m.messages;
+		convertChanged = false;
+		convertError = null;
+		converting = m;
+	}
+
+	async function submitConvert(event: SubmitEvent) {
+		event.preventDefault();
+		if (!converting || convertBusy) return;
+		const folder = converting;
+		const path = labelPath(labelDraft);
+		if ('error' in path) {
+			convertError = { text: path.error, field: true };
+			return;
+		}
+		convertBusy = true;
+		convertError = null;
+		try {
+			const queued = await api.convertMailbox(folder.id, {
+				labelName: path.name,
+				expectedMessages: convertCount
+			});
+			folderJobs.queued(queued.jobId, folder.id);
+			converting = null;
+			toasts.show(`Converting ${folder.path} to the label ${path.name}…`);
+		} catch (e) {
+			if (e instanceof ApiError && e.code === 'changed' && e.messages !== undefined) {
+				convertCount = e.messages;
+				convertChanged = true;
+			} else {
+				convertError = { text: errorText(e), field: e instanceof ApiError && e.status === 422 };
+			}
+		} finally {
+			convertBusy = false;
+		}
+	}
 
 	let action = $state<{ kind: LabelAction; label: LabelDto } | null>(null);
 	let draft = $state('');
@@ -285,6 +354,9 @@
 						{onnavigate}
 						onlabelaction={startAction}
 						busy={labelBusy}
+						onconvert={startConvert}
+						{convertible}
+						folderBusy={(m) => folderJobs.busy(m)}
 					/>
 				{/each}
 			</ul>
@@ -330,6 +402,9 @@
 								{currentMailbox}
 								currentLabel={null}
 								{onnavigate}
+								onconvert={startConvert}
+								{convertible}
+								folderBusy={(m) => folderJobs.busy(m)}
 							/>
 						{/each}
 						{#each nav.specials.filter((m) => m.accountId === account.id) as box (box.id)}
@@ -461,6 +536,55 @@
 					>
 						{action.kind === 'delete' ? 'Delete' : action.kind === 'add' ? 'Create' : 'Rename'}
 					</button>
+				</div>
+			</form>
+		{/if}
+	</dialog>
+
+	<dialog
+		bind:this={convertDialog}
+		class="label-action"
+		aria-labelledby="convert-title"
+		onclose={() => (converting = null)}
+	>
+		{#if converting}
+			<form onsubmit={submitConvert} novalidate>
+				<h2 id="convert-title">Convert {converting.path} to a label</h2>
+				<label class="field">
+					<span>Label name</span>
+					<!-- svelte-ignore a11y_autofocus -->
+					<input
+						bind:value={labelDraft}
+						maxlength="200"
+						spellcheck="false"
+						autofocus
+						aria-invalid={convertError?.field || undefined}
+						aria-describedby={convertError?.field ? 'convert-error' : undefined}
+					/>
+				</label>
+				{#if convertError?.field}
+					<p class="error" id="convert-error" role="alert">{convertError.text}</p>
+				{/if}
+				{#if convertChanged}
+					<p class="error" role="alert">{changedText(convertCount)}</p>
+				{/if}
+				<p class="count">
+					{convertCount === 1 ? '1 message gets' : `${convertCount} messages get`} the label and move
+					to Archive, then the folder is deleted.
+				</p>
+				{#if merges}
+					<p class="merge" role="status">This merges into existing label “{merges.name}”.</p>
+				{/if}
+				<p class="help">
+					Messages flagged \Deleted move to Archive still flagged. Horde and Thunderbird show the
+					label as a keyword (tag). If the folder changes while it is converted, it is kept.
+				</p>
+				{#if convertError && !convertError.field}
+					<p class="error" role="alert">{convertError.text}</p>
+				{/if}
+				<div class="actions">
+					<button class="btn" type="button" onclick={() => (converting = null)}>Cancel</button>
+					<button class="btn primary" type="submit" disabled={convertBusy}>Convert</button>
 				</div>
 			</form>
 		{/if}
@@ -731,6 +855,19 @@
 		background: var(--danger-soft);
 		color: var(--danger);
 		font-size: 13px;
+	}
+
+	dialog .count {
+		margin-top: 14px;
+	}
+
+	dialog :is(.help, .merge) {
+		color: var(--muted);
+		font-size: 13px;
+	}
+
+	dialog .merge {
+		color: var(--accent);
 	}
 
 	dialog .actions {

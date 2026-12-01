@@ -333,3 +333,182 @@ pub struct LabelJobDto {
 pub struct LabelJobsDto {
     pub jobs: Vec<LabelJobDto>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderJobKindDto {
+    Delete,
+    Convert,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderJobPhaseDto {
+    Pending,
+    Transfer,
+    Verify,
+    Delete,
+    Done,
+    /// Stopped without deleting: the folder is kept (e.g. it changed).
+    Kept,
+    Failed,
+}
+
+/// A folder delete or convert-to-label job; it survives restarts. Its
+/// `folder_job` change events carry this DTO.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderJobDto {
+    pub id: i64,
+    pub account_id: i64,
+    pub kind: FolderJobKindDto,
+    /// The mailbox's wire name (mUTF-7).
+    pub mailbox_name: String,
+    /// The mailbox's display path.
+    pub path: String,
+    /// The label a convert creates.
+    pub label_name: Option<String>,
+    pub phase: FolderJobPhaseDto,
+    /// Messages processed so far.
+    pub done: u32,
+    pub total: u32,
+    pub error: Option<String>,
+}
+
+/// `POST /api/mailboxes/{id}/delete`: a hard IMAP `DELETE` of a
+/// housekeeping folder the user confirmed with `expectedMessages` in it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeleteMailboxDto {
+    /// `MailboxDto.messages` as the confirmation showed it.
+    pub expected_messages: u32,
+}
+
+/// `POST /api/mailboxes/{id}/convert`: the folder's messages get the label
+/// `labelName` and move to the archive, then the folder is deleted.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConvertMailboxDto {
+    pub label_name: String,
+    /// `MailboxDto.messages` as the confirmation showed it.
+    pub expected_messages: u32,
+}
+
+/// The answer of a folder delete or convert: the queued job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderJobQueuedDto {
+    pub job_id: i64,
+}
+
+/// 409 `changed`: the folder no longer holds `expectedMessages`;
+/// `messages` is its current cached count to confirm again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct MailboxChangedDto {
+    /// Always `changed`.
+    pub error: String,
+    pub message: String,
+    pub messages: u32,
+}
+
+/// The columns of a `folder_job` row a [`FolderJobDto`] is built from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderJobRow {
+    pub id: i64,
+    pub account_id: i64,
+    pub kind: FolderJobKindDto,
+    pub mailbox_name: String,
+    pub label_name: Option<String>,
+    pub phase: FolderJobPhaseDto,
+    /// The `progress` JSON, `{"uids":[..],"cursor":n,..}`.
+    pub progress: String,
+    pub error: Option<String>,
+}
+
+/// `(done, total)` from a job's progress JSON: `total` is the frozen UID
+/// count, `done` the cursor clamped to it. Missing or malformed progress
+/// (a job not yet started) is `(0, 0)`.
+pub fn folder_job_progress(progress: &str) -> (u32, u32) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(progress) else {
+        return (0, 0);
+    };
+    let total = v["uids"].as_array().map_or(0, |u| u.len() as u64);
+    let done = v["cursor"].as_u64().unwrap_or(0).min(total);
+    (done as u32, total as u32)
+}
+
+impl FolderJobRow {
+    /// The DTO for this row; `path` is the mailbox's display path.
+    pub fn into_dto(self, path: String) -> FolderJobDto {
+        let (mut done, total) = folder_job_progress(&self.progress);
+        if self.phase == FolderJobPhaseDto::Done {
+            done = total;
+        }
+        FolderJobDto {
+            id: self.id,
+            account_id: self.account_id,
+            kind: self.kind,
+            mailbox_name: self.mailbox_name,
+            path,
+            label_name: self.label_name,
+            phase: self.phase,
+            done,
+            total,
+            error: self.error,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(phase: FolderJobPhaseDto, progress: &str) -> FolderJobRow {
+        FolderJobRow {
+            id: 4,
+            account_id: 1,
+            kind: FolderJobKindDto::Convert,
+            mailbox_name: "INBOX.&AOQ-".into(),
+            label_name: Some("ä".into()),
+            phase,
+            progress: progress.into(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn folder_job_progress_counts_the_cursor_over_the_frozen_uids() {
+        assert_eq!(
+            folder_job_progress(r#"{"uids":[3,5,9,12],"cursor":2}"#),
+            (2, 4)
+        );
+        assert_eq!(folder_job_progress(r#"{"uids":[3,5],"cursor":9}"#), (2, 2));
+        assert_eq!(folder_job_progress(r#"{"uids":[3,5]}"#), (0, 2));
+        assert_eq!(folder_job_progress("{}"), (0, 0));
+        assert_eq!(folder_job_progress("not json"), (0, 0));
+    }
+
+    #[test]
+    fn folder_job_dto_derives_counts_and_serializes_snake_case() {
+        let dto = row(
+            FolderJobPhaseDto::Transfer,
+            r#"{"uids":[1,2,3],"cursor":1,"copyuids":[]}"#,
+        )
+        .into_dto("Ä".into());
+        assert_eq!((dto.done, dto.total), (1, 3));
+        assert_eq!(dto.path, "Ä");
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["kind"], "convert");
+        assert_eq!(json["phase"], "transfer");
+        assert_eq!(json["mailboxName"], "INBOX.&AOQ-");
+        assert_eq!(json["labelName"], "ä");
+    }
+
+    #[test]
+    fn a_done_job_reports_all_messages_processed() {
+        let dto =
+            row(FolderJobPhaseDto::Done, r#"{"uids":[1,2,3],"cursor":1}"#).into_dto("Ä".into());
+        assert_eq!((dto.done, dto.total), (3, 3));
+    }
+}

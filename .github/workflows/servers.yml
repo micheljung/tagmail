@@ -61,11 +61,11 @@ jobs:
       matrix:
         include:
           - server: dovecot
-            up: dovecot up --gmail
+            up: dovecot up --gmail --inboxns
             port: 10143
             user: user2
             password: pass2
-            services: dovecot dovecot-gmail
+            services: dovecot dovecot-gmail dovecot-inboxns
           - server: stalwart
             up: stalwart up
             port: 10145
@@ -86,7 +86,7 @@ jobs:
       - name: Build the IMAP and sync suites
         run: |
           cargo test -p tagmail-imap --features dovecot-tests --test dovecot --no-run
-          cargo test -p tagmail-engine --features dovecot-tests --test dovecot --test labels --test rebuild --no-run
+          cargo test -p tagmail-engine --features dovecot-tests --test dovecot --test labels --test rebuild --test label_tree --no-run
       - name: IMAP suite
         run: cargo test -p tagmail-imap --features dovecot-tests --test dovecot
       - name: Probe
@@ -97,8 +97,14 @@ jobs:
           cargo xtask probe-server --host 127.0.0.1 --port ${{ matrix.port }} --security plain --user ${{ matrix.user }} --json > probe.json
           { echo '```json'; cat probe.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           jq -e --argjson objectid "$OBJECTID" '.features.objectid == $objectid and .keyword_persistence.persisted_after_reconnect and (.copy.size_differs | not) and (($objectid | not) or .copy.email_id_equal)' probe.json
-      - name: Sync suite (engine sync, labels and ops, cache rebuild)
-        run: cargo test -p tagmail-engine --features dovecot-tests --test dovecot --test labels --test rebuild -- --nocapture
+      - name: Sync suite (engine sync, labels and ops, cache rebuild, label tree)
+        run: |
+          set -o pipefail
+          cargo test -p tagmail-engine --features dovecot-tests --test dovecot --test labels --test rebuild --test label_tree -- --nocapture 2>&1 | tee sync.log
+      # Only Stalwart may skip: on Dovecot a skipped test proved nothing.
+      - name: No skipped tests
+        if: matrix.server != 'stalwart'
+        run: "! grep -q 'skipped on Stalwart' sync.log"
       - name: Server logs
         if: failure()
         run: docker compose -f test/compose.yml logs ${{ matrix.services }}

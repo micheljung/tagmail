@@ -1,58 +1,6 @@
 import type { Page } from '@playwright/test';
 import { idAt } from './mock/fixture.ts';
-import { expect, signIn, test } from './helpers.ts';
-
-declare global {
-	interface Window {
-		__tauriEmit(event: string, payload: unknown): void;
-		__tauriListening(event: string): number;
-	}
-}
-
-/**
- * Runs the SPA as the desktop app does: fake Tauri globals (event listen
- * only, like the `core:event:default` capability) and the mock's
- * `/api/desktop/*` routes.
- */
-async function asDesktop(page: Page, state: Record<string, unknown> = {}): Promise<void> {
-	await page.request.post('/__mock/desktop', { data: state });
-	await page.addInitScript(() => {
-		const callbacks = new Map<number, (event: unknown) => void>();
-		const listeners = new Map<string, number[]>();
-		let next = 1;
-		const w = window as unknown as Record<string, unknown>;
-		w.__TAURI_INTERNALS__ = {
-			transformCallback(callback: (event: unknown) => void) {
-				const id = next++;
-				callbacks.set(id, callback);
-				return id;
-			},
-			unregisterCallback(id: number) {
-				callbacks.delete(id);
-			},
-			invoke(cmd: string, args: { event: string; handler: number }) {
-				if (cmd === 'plugin:event|listen') {
-					listeners.set(args.event, [...(listeners.get(args.event) ?? []), args.handler]);
-					return Promise.resolve(args.handler);
-				}
-				if (cmd === 'plugin:event|unlisten') return Promise.resolve();
-				return Promise.reject(new Error(`unexpected command ${cmd}`));
-			}
-		};
-		w.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
-			unregisterListener(event: string, id: number) {
-				listeners.set(
-					event,
-					(listeners.get(event) ?? []).filter((h) => h !== id)
-				);
-			}
-		};
-		w.__tauriListening = (event: string) => (listeners.get(event) ?? []).length;
-		w.__tauriEmit = (event: string, payload: unknown) => {
-			for (const id of listeners.get(event) ?? []) callbacks.get(id)?.({ event, id, payload });
-		};
-	});
-}
+import { asDesktop, expect, signIn, test } from './helpers.ts';
 
 async function emit(page: Page, event: string, payload: unknown): Promise<void> {
 	await expect.poll(() => page.evaluate((e) => window.__tauriListening(e), event)).toBe(1);

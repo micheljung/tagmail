@@ -84,6 +84,9 @@ impl ImapSession for SinkSession {
     async fn create_mailbox(&mut self, _: &str) -> Result<()> {
         unsupported("CREATE")
     }
+    async fn delete_mailbox(&mut self, _: &str) -> Result<()> {
+        unsupported("DELETE")
+    }
     async fn personal_namespace(&mut self) -> Result<Option<String>> {
         unsupported("NAMESPACE")
     }

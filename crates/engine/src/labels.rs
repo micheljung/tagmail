@@ -54,6 +54,56 @@ pub(crate) async fn display_name(config: &ConfigDb, key: &LabelKey) -> Result<Op
         .await?)
 }
 
+/// How a label is spelled when it is written in an account.
+pub(crate) enum Spelling {
+    /// The keyword the account's messages already carry.
+    Keyword(Keyword),
+    /// No message of the account carries it: encode this name, the
+    /// registered display name or another account's spelling.
+    Name(String),
+}
+
+/// The spelling of `key` in `ctx`'s account: its cached keyword, else the
+/// registered display name, else another account's cached spelling;
+/// `None` for an unknown label. Label ops and folder converts share it so
+/// both write the same keyword.
+pub(crate) async fn spelling(
+    ctx: &Ctx,
+    config: &ConfigDb,
+    key: &LabelKey,
+) -> Result<Option<Spelling>> {
+    let (k, a) = (key.as_str().to_owned(), ctx.account.0);
+    let cached: Vec<(i64, String)> = ctx
+        .read(move |c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT account_id, keyword FROM label \
+                 WHERE label_key = ?1 AND kind = 'keyword' ORDER BY account_id != ?2, id",
+            )?;
+            let rows = stmt
+                .query_map(params![k, a], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })
+        .await?;
+    if let Some((owner, keyword)) = cached.first()
+        && *owner == a
+        && let Ok(keyword) = Keyword::new(keyword.clone())
+    {
+        return Ok(Some(Spelling::Keyword(keyword)));
+    }
+    if let Some(name) = display_name(config, key).await? {
+        return Ok(Some(Spelling::Name(name)));
+    }
+    Ok(cached.first().and_then(|(_, kw)| {
+        Keyword::new(kw.clone())
+            .ok()
+            .and_then(|kw| match classify_keyword(&kw) {
+                KeywordClass::Label { name, .. } => Some(Spelling::Name(name)),
+                KeywordClass::Hidden => None,
+            })
+    }))
+}
+
 pub(crate) async fn has_jobs(config: &ConfigDb, account: AccountId) -> Result<bool> {
     Ok(config
         .read(move |c| {

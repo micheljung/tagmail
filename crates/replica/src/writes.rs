@@ -9,7 +9,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 use tagmail_api_core::dto::{ChangeDto, ChangeOpDto, EntityDto, LabelDto, SpecialUseDto};
 use tagmail_api_core::ops_dto::{
-    LabelChangeDto, LabelJobDto, LabelPatchDto, MailboxRefDto, NewLabelDto, OpDto, OpStatusDto,
+    FolderJobDto, LabelChangeDto, LabelJobDto, LabelPatchDto, MailboxRefDto, NewLabelDto, OpDto,
+    OpStatusDto,
 };
 use tagmail_api_core::store::BoxFuture;
 use tagmail_api_core::writes::{
@@ -17,7 +18,8 @@ use tagmail_api_core::writes::{
 };
 use tagmail_core::ops::{LabelArg, Op, Overlay};
 use tagmail_core::{
-    DEFAULT_KEYWORD_LIMIT, EmailId, Keyword, LabelKey, MailboxRef, SpecialUse, encode_label,
+    DEFAULT_KEYWORD_LIMIT, EmailId, Keyword, LabelKey, MailboxRef, MailboxRowId, SpecialUse,
+    encode_label,
 };
 use tagmail_store::changes::{self, ChangeOp, Entity, NewChange};
 
@@ -627,14 +629,23 @@ fn targets(
     run().map_err(WriteError::internal)?
 }
 
-/// [`WriteService`] of the desktop over the replica's intents. Label
-/// management needs the server and is passed through before it gets here.
+/// [`WriteService`] of the desktop over the replica's intents. Label and
+/// folder management needs the server and is passed through before it
+/// gets here.
 pub struct DesktopWrites(pub Arc<Replica>);
 
 fn server_only<T: Send + 'static>() -> BoxFuture<WriteResult<T>> {
     Box::pin(async {
         Err(WriteError::Conflict(
             "labels are managed on the server".into(),
+        ))
+    })
+}
+
+fn folders_on_server<T: Send + 'static>() -> BoxFuture<WriteResult<T>> {
+    Box::pin(async {
+        Err(WriteError::Conflict(
+            "folders are managed on the server".into(),
         ))
     })
 }
@@ -679,6 +690,23 @@ impl WriteService for DesktopWrites {
 
     fn label_jobs(&self) -> BoxFuture<WriteResult<Vec<LabelJobDto>>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn delete_mailbox(&self, _: MailboxRowId, _: u32) -> BoxFuture<WriteResult<FolderJobDto>> {
+        folders_on_server()
+    }
+
+    fn convert_mailbox(
+        &self,
+        _: MailboxRowId,
+        _: String,
+        _: u32,
+    ) -> BoxFuture<WriteResult<FolderJobDto>> {
+        folders_on_server()
+    }
+
+    fn folder_jobs(&self) -> BoxFuture<WriteResult<Vec<FolderJobDto>>> {
+        folders_on_server()
     }
 }
 

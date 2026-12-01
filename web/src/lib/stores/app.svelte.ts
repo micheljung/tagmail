@@ -9,6 +9,7 @@ import { accountParam, viewScope } from '../views';
 import { AccountsStore } from './accounts.svelte';
 import { CalendarsStore } from './calendars.svelte';
 import { EventHub } from './events.svelte';
+import { FolderJobs } from './folderJobs.svelte';
 import { FolderSettingsStore } from './folderSettings.svelte';
 import { NavStore } from './nav.svelte';
 import { ThreadList, ThreadLists } from './threadList.svelte';
@@ -30,6 +31,8 @@ export const lists: ThreadLists = new ThreadLists(
 		})
 );
 export const toasts = new Toasts();
+/** Folder delete/convert jobs; the app layout starts following them. */
+export const folderJobs = new FolderJobs(api, nav, (text) => toasts.show(text, { tone: 'error' }));
 export const listNames: ListNames = {
 	account: (id) => accounts.name(id),
 	label: (key) => nav.labelName(key),

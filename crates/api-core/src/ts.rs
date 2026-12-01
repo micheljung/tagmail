@@ -141,6 +141,13 @@ pub fn bindings() -> Result<BTreeMap<String, String>, ExportError> {
     file::<LabelJobKindDto>(&cfg, &mut files)?;
     file::<LabelJobStatusDto>(&cfg, &mut files)?;
     file::<LabelJobsDto>(&cfg, &mut files)?;
+    file::<FolderJobDto>(&cfg, &mut files)?;
+    file::<FolderJobKindDto>(&cfg, &mut files)?;
+    file::<FolderJobPhaseDto>(&cfg, &mut files)?;
+    file::<FolderJobQueuedDto>(&cfg, &mut files)?;
+    file::<DeleteMailboxDto>(&cfg, &mut files)?;
+    file::<ConvertMailboxDto>(&cfg, &mut files)?;
+    file::<MailboxChangedDto>(&cfg, &mut files)?;
     file::<LabelPatchDto>(&cfg, &mut files)?;
     file::<NewLabelDto>(&cfg, &mut files)?;
     file::<NewOpDto>(&cfg, &mut files)?;

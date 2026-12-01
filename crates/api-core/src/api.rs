@@ -308,6 +308,9 @@ impl<S: Store> Api<S> {
                 RouteId::UpdateLabel => self.update_label(params[0], req.body).await,
                 RouteId::DeleteLabel => self.delete_label(params[0]).await,
                 RouteId::LabelJobs => self.label_jobs().await,
+                RouteId::DeleteMailbox => self.delete_mailbox(params[0], req.body).await,
+                RouteId::ConvertMailbox => self.convert_mailbox(params[0], req.body).await,
+                RouteId::FolderJobs => self.folder_jobs().await,
                 RouteId::CaldavSettings
                 | RouteId::UpdateCaldavSettings
                 | RouteId::DiscoverCaldav

@@ -12,13 +12,14 @@ use std::time::Duration;
 
 use tagmail_api_core::dto::{AccountTestDto, AuthMethod, LabelDto, TestStepDto, TlsMode};
 use tagmail_api_core::ops_dto::{
-    LabelChangeDto, LabelJobDto, LabelPatchDto, NewLabelDto, OpDto, OpStatusDto,
+    FolderJobDto, FolderJobKindDto, LabelChangeDto, LabelJobDto, LabelPatchDto, NewLabelDto, OpDto,
+    OpStatusDto,
 };
 use tagmail_api_core::{
     AccountRegistry, BoxFuture, ChangeFeed, FetchRawError, NewAccount, OpRequest, RuntimeStatus,
     Secret, Submitted, WriteResult, WriteService,
 };
-use tagmail_core::{AccountId, MessageRowId};
+use tagmail_core::{AccountId, MailboxRowId, MessageRowId};
 use tagmail_imap::{
     Capabilities, CapabilityOverride, Connector, IdleStop, ImapSession, Password, Pool, PoolConfig,
     Pooled, Sasl, Security, SelectOptions, ServerConfig,
@@ -1282,6 +1283,43 @@ impl<F: ConnectorFactory> WriteService for Engine<F> {
     fn label_jobs(&self) -> BoxFuture<WriteResult<Vec<LabelJobDto>>> {
         let engine = self.clone();
         Box::pin(async move { engine.label_job_dtos().await })
+    }
+
+    fn delete_mailbox(
+        &self,
+        id: MailboxRowId,
+        expected_messages: u32,
+    ) -> BoxFuture<WriteResult<FolderJobDto>> {
+        let engine = self.clone();
+        Box::pin(async move {
+            engine
+                .request_folder_job(id, FolderJobKindDto::Delete, expected_messages, None)
+                .await
+        })
+    }
+
+    fn convert_mailbox(
+        &self,
+        id: MailboxRowId,
+        label_name: String,
+        expected_messages: u32,
+    ) -> BoxFuture<WriteResult<FolderJobDto>> {
+        let engine = self.clone();
+        Box::pin(async move {
+            engine
+                .request_folder_job(
+                    id,
+                    FolderJobKindDto::Convert,
+                    expected_messages,
+                    Some(label_name),
+                )
+                .await
+        })
+    }
+
+    fn folder_jobs(&self) -> BoxFuture<WriteResult<Vec<FolderJobDto>>> {
+        let engine = self.clone();
+        Box::pin(async move { engine.folder_job_dtos().await })
     }
 }
 

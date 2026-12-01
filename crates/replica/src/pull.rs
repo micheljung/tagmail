@@ -200,6 +200,7 @@ fn local_entity(entity: EntityDto) -> Option<Entity> {
         EntityDto::Outbox
         | EntityDto::Op
         | EntityDto::LabelJob
+        | EntityDto::FolderJob
         | EntityDto::CalOp
         | EntityDto::Reminder
         | EntityDto::Unknown => return None,

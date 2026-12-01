@@ -364,6 +364,7 @@ fn entity_dto(e: Entity) -> EntityDto {
         Entity::Outbox => EntityDto::Outbox,
         Entity::Op => EntityDto::Op,
         Entity::LabelJob => EntityDto::LabelJob,
+        Entity::FolderJob => EntityDto::FolderJob,
         Entity::Identity => EntityDto::Identity,
         Entity::Calendar => EntityDto::Calendar,
         Entity::Event => EntityDto::Event,

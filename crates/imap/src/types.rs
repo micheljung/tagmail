@@ -462,6 +462,13 @@ pub enum SearchCriteria {
     EmailId(String),
     /// Messages with `\Deleted`.
     Deleted,
+    /// Messages carrying the keyword.
+    Keyword(String),
+    /// Messages of `uids` carrying the keyword.
+    UidsKeyword {
+        uids: UidSet,
+        keyword: String,
+    },
 }
 
 #[cfg(test)]
