@@ -3,15 +3,30 @@
 	import { labelColor } from '#lib/format.ts';
 	import { findByName } from '#lib/ops/labels.ts';
 	import {
+		accounts,
+		changedCount,
+		changedText,
 		deleteConfirmText,
+		deleteFolderText,
 		deletedText,
+		folderJobs,
+		folderProgress,
 		folderSettings,
 		hub,
+		isActive,
 		nav,
 		toasts
 	} from '#lib/stores/index.ts';
+	import { desktop } from '#lib/desktop/desktop.svelte.ts';
 	import { LabelJobs, progress } from '#lib/stores/labelJobs.svelte.ts';
-	import { api, type LabelDto, type LabelExportDto } from '#lib/transport/index.ts';
+	import {
+		ApiError,
+		api,
+		isDesktop,
+		type LabelDto,
+		type LabelExportDto,
+		type MailboxDto
+	} from '#lib/transport/index.ts';
 	import { errorText } from '#lib/ui/errors.ts';
 	import Icon from '#lib/ui/Icon.svelte';
 	import { onMount } from 'svelte';
@@ -45,11 +60,42 @@
 	/** Running label jobs; `label_job` change events keep them current. */
 	const labelJobs = new LabelJobs(api, nav, (text) => (error = text));
 
+	/** Hidden (housekeeping) folders, listed even while they are not shown. */
+	const hidden = $derived(nav.mailboxes.filter((m) => m.hidden));
+	/** Folder deletes go to the server: not from the desktop app while offline. */
+	const offline = $derived(isDesktop() && desktop.offlineText !== null);
+	/** The folder whose delete is being confirmed, with the count to confirm. */
+	let confirmFolder = $state<{ id: number; count: number; changed: boolean } | null>(null);
+
 	onMount(() => {
 		void nav.load();
 		void folderSettings.load();
+		void folderJobs.load(true);
 		return labelJobs.follow(hub);
 	});
+
+	function askDeleteFolder(m: MailboxDto, count = m.messages) {
+		error = null;
+		confirmFolder = { id: m.id, count, changed: false };
+	}
+
+	async function deleteFolder(m: MailboxDto, expectedMessages: number) {
+		confirmFolder = null;
+		busy = `folder:${m.id}`;
+		error = null;
+		try {
+			const queued = await api.deleteMailbox(m.id, { expectedMessages });
+			folderJobs.queued(queued.jobId, m.id);
+		} catch (e) {
+			if (e instanceof ApiError && e.code === 'changed' && e.messages !== undefined) {
+				confirmFolder = { id: m.id, count: e.messages, changed: true };
+			} else {
+				error = errorText(e);
+			}
+		} finally {
+			busy = null;
+		}
+	}
 
 	async function create(event: SubmitEvent) {
 		event.preventDefault();
@@ -197,6 +243,61 @@
 			on every device.
 		</p>
 	</section>
+
+	{#if hidden.length > 0}
+		<section aria-labelledby="hidden-title">
+			<h2 id="hidden-title">Hidden folders</h2>
+			{#each [...new Set(hidden.map((m) => m.accountId))] as account (account)}
+				{@const name = accounts.name(account)}
+				{#if accounts.multi}<h3 class="account">{name}</h3>{/if}
+				<ul
+					class="items"
+					aria-label={accounts.multi ? `Hidden folders of ${name}` : 'Hidden folders'}
+				>
+					{#each hidden.filter((m) => m.accountId === account) as m (m.id)}
+						{@const job = folderJobs.jobFor(m)}
+						{@const running = !!job && isActive(job)}
+						<li data-folder={m.id}>
+							<Icon name="folder" />
+							<div class="what">
+								<strong>{m.path}</strong>
+								<span class="muted small">
+									{m.messages === 1 ? '1 message' : `${m.messages} messages`}
+								</span>
+								{#if job}
+									{@const p = folderProgress(job)}
+									<span class="job" class:failed={!running} role="status">
+										{p.text}
+										{#if running}
+											<progress max={p.total || 1} value={p.done} aria-label="Progress"></progress>
+										{/if}
+									</span>
+								{/if}
+							</div>
+							{#if confirmFolder?.id === m.id}
+								{@const count = confirmFolder.count}
+								<span class="confirm" role="alert">
+									{#if confirmFolder.changed}{changedText(count)}{/if}
+									{deleteFolderText(m.path, count)}
+								</span>
+								<button class="btn danger" onclick={() => deleteFolder(m, count)}>Delete</button>
+								<button class="btn" onclick={() => (confirmFolder = null)}>Keep</button>
+							{:else if !offline}
+								{@const retry = job?.phase === 'failed' ? changedCount(job.error) : null}
+								<button
+									class="btn danger"
+									onclick={() => askDeleteFolder(m, retry ?? m.messages)}
+									disabled={busy === `folder:${m.id}` || running}
+								>
+									{retry !== null ? 'Try again' : 'Delete folder'}
+								</button>
+							{/if}
+						</li>
+					{/each}
+				</ul>
+			{/each}
+		</section>
+	{/if}
 
 	<section aria-labelledby="new-title">
 		<h2 id="new-title">New label</h2>
@@ -508,6 +609,21 @@
 		gap: 8px;
 		color: var(--muted);
 		font-size: 12.5px;
+	}
+
+	.job.failed {
+		color: var(--danger);
+	}
+
+	.small {
+		font-size: 12.5px;
+	}
+
+	h3.account {
+		margin: 14px 0 8px;
+		color: var(--ink-2);
+		font-size: 13px;
+		font-weight: 600;
 	}
 
 	.job progress {

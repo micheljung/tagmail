@@ -7,14 +7,19 @@
 	import {
 		accounts,
 		currentAccount,
+		folderJobs,
+		folderJobText,
 		folderSettings,
 		hub,
 		lists,
 		nav,
 		ops,
 		prefs,
-		resetAppState
+		resetAppState,
+		toasts
 	} from '#lib/stores/index.ts';
+	import { findByName } from '#lib/ops/labels.ts';
+	import type { FolderJobDto } from '@tagmail/api-types';
 	import { api } from '#lib/transport/index.ts';
 	import DesktopBanners from '#lib/ui/DesktopBanners.svelte';
 	import HelpOverlay from '#lib/ui/HelpOverlay.svelte';
@@ -174,6 +179,8 @@
 		void nav.load();
 		void accounts.load();
 		void folderSettings.load();
+		folderJobs.follow(hub);
+		const stopFolderJobs = folderJobs.onFinish((job, id) => void folderJobFinished(job, id));
 		// Outbox and op events matter on every page, not only once a list loaded.
 		if (!hub.running) hub.start(undefined);
 		void ops.load().catch(() => undefined);
@@ -224,10 +231,41 @@
 		});
 		return () => {
 			mq.removeEventListener('change', onChange);
+			stopFolderJobs();
 			pop();
 			stopRecovery();
 		};
 	});
+
+	/**
+	 * A folder job ended (AC9): the open view of a deleted or converted
+	 * folder moves to the inbox or to the new label instead of failing.
+	 */
+	async function folderJobFinished(job: FolderJobDto, mailboxId: number | null) {
+		const text = folderJobText(job);
+		if (job.phase !== 'done') {
+			toasts.show(text, { tone: 'error', key: `folder-job-${job.id}` });
+			return;
+		}
+		const open = mailboxId !== null && page.url.pathname === `/mailbox/${mailboxId}`;
+		if (!open) {
+			toasts.show(text, { key: `folder-job-${job.id}` });
+			return;
+		}
+		let target = withAccount('/inbox', accounts.multi ? job.accountId : null);
+		if (job.kind === 'convert' && job.labelName) {
+			await nav.load();
+			const label = findByName(nav.labels, job.labelName);
+			if (label) target = `/label/${encodeURIComponent(label.key)}`;
+		}
+		await goto(target, { replaceState: true });
+		toasts.show(
+			job.kind === 'delete'
+				? `Folder ${job.path} was deleted`
+				: `Folder ${job.path} is now the label ${job.labelName ?? job.path}`,
+			{ key: `folder-job-${job.id}` }
+		);
+	}
 
 	async function logout() {
 		try {

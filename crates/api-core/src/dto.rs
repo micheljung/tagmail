@@ -127,6 +127,8 @@ pub enum EntityDto {
     Op,
     /// A label rename or delete job (`LabelJobDto.id`); deleted when done.
     LabelJob,
+    /// A folder delete or convert job (`FolderJobDto.id`).
+    FolderJob,
     /// A cached calendar; only with `include=calendar`.
     Calendar,
     /// A cached calendar object resource; only with `include=calendar`.

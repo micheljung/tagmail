@@ -545,6 +545,83 @@ async fn sse_pulls_new_mail_within_two_seconds() {
     server.shutdown().await.unwrap();
 }
 
+/// The engine prunes a keyword label whose last message lost it and logs
+/// a `label` delete: the replica drops the row, so the label is no longer
+/// listed there either, while a registered label stays.
+#[tokio::test]
+async fn a_pruned_label_is_dropped_by_the_replica() {
+    let env = Env::new();
+    let server = env.start().await;
+    seed(&server).await;
+    server
+        .store()
+        .cache()
+        .write(|tx| {
+            tx.execute_batch(
+                "UPDATE location SET keywords = '$label_Derived' WHERE message_id = 13;
+                 INSERT INTO label (id, account_id, keyword, label_key, kind) \
+                 VALUES (2, 1, '$label_Derived', 'derived', 'keyword');
+                 INSERT INTO message_label (message_id, label_id) VALUES (13, 2);",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let token = pair(&server).await;
+    let replica = replica(&env, &server, &token).await;
+    let (stop, stopped) = watch::channel(false);
+    let task = tokio::spawn(Arc::clone(&replica).run(stopped));
+    eventually("live", || async {
+        *replica.phase().borrow() == tagmail_replica::Phase::Live
+    })
+    .await;
+    let keys = || async {
+        let labels = replica.store().unwrap().labels().await.unwrap();
+        labels.into_iter().map(|l| l.key).collect::<Vec<_>>()
+    };
+    assert_eq!(keys().await, ["derived", "work"]);
+
+    // What the engine writes when message 13 loses its last keyword label.
+    server
+        .store()
+        .cache()
+        .write(|tx| {
+            tx.execute_batch(
+                "UPDATE location SET keywords = '' WHERE message_id = 13;
+                 DELETE FROM message_label WHERE label_id = 2;
+                 DELETE FROM label WHERE id = 2;",
+            )?;
+            let mut log = upserts(13);
+            log.push(NewChange {
+                entity: Entity::Label,
+                entity_id: 2,
+                op: ChangeOp::Delete,
+                payload: Some(json!({ "key": "derived", "keyword": "$label_Derived" }).to_string()),
+            });
+            changes::append_all(tx, &log)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    server
+        .feed()
+        .publish(server.store().cache().head().await.unwrap());
+    eventually("the label row gone from the replica", || async {
+        local_value::<i64>(&replica, "SELECT count(*) FROM label WHERE id = 2").await == 0
+    })
+    .await;
+    assert_eq!(keys().await, ["work"]);
+    assert_eq!(
+        server.store().labels().await.unwrap().len(),
+        1,
+        "the server lists the same"
+    );
+
+    stop.send(true).unwrap();
+    task.await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn an_epoch_change_bootstraps_again_and_keeps_durable_intents() {
     let env = Env::new();

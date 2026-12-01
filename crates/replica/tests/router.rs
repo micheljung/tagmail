@@ -74,6 +74,38 @@ async fn server_only_routes_pass_through() {
 }
 
 #[tokio::test]
+async fn folder_delete_convert_and_jobs_pass_through() {
+    let stack = Stack::start().await;
+    let router = Router::new(stack.replica().await);
+    // Answered locally they would be 409: folders are managed on the server.
+    let deleted = call(
+        &router,
+        Method::Post,
+        "/api/mailboxes/999999/delete",
+        br#"{"expectedMessages":0}"#,
+    )
+    .await;
+    assert_eq!(
+        deleted.status,
+        404,
+        "{}",
+        String::from_utf8_lossy(&deleted.body)
+    );
+    assert_eq!(json(&deleted)["error"], "not_found");
+    let converted = call(
+        &router,
+        Method::Post,
+        "/api/mailboxes/999999/convert",
+        br#"{"labelName":"Old","expectedMessages":0}"#,
+    )
+    .await;
+    assert_eq!(converted.status, 404);
+    let jobs = get(&router, "/api/folder-jobs").await;
+    assert_eq!(jobs.status, 200, "{}", String::from_utf8_lossy(&jobs.body));
+    assert_eq!(json(&jobs), serde_json::json!([]));
+}
+
+#[tokio::test]
 async fn calendar_routes_pass_through() {
     let stack = Stack::start().await;
     let router = Router::new(stack.replica().await);

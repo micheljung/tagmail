@@ -60,6 +60,11 @@ pub trait ImapSession: Send {
 
     fn create_mailbox(&mut self, name: &str) -> impl Future<Output = Result<()>> + Send;
 
+    /// Deletes `name` with its messages. It must not be the selected
+    /// mailbox. A server answers NO for a mailbox that has children, and NO
+    /// with a `NONEXISTENT` code for one that is already gone.
+    fn delete_mailbox(&mut self, name: &str) -> impl Future<Output = Result<()>> + Send;
+
     /// The prefix of the personal namespace (RFC 2342), e.g. `INBOX.`;
     /// `None` without NAMESPACE.
     fn personal_namespace(&mut self) -> impl Future<Output = Result<Option<String>>> + Send;
@@ -566,6 +571,10 @@ impl TokioSession {
     }
 }
 
+fn keyword_atom(k: &str) -> Result<Atom<'static>> {
+    Atom::try_from(k.to_owned()).map_err(|e| Error::InvalidArgument(format!("keyword {k:?}: {e}")))
+}
+
 fn search_result(out: Collected, events: &mut Vec<MailboxEvent>) -> UidSet {
     let mut set = UidSet::new();
     for d in out.data {
@@ -710,6 +719,14 @@ impl ImapSession for TokioSession {
 
     async fn create_mailbox(&mut self, name: &str) -> Result<()> {
         self.run(CommandBody::Create {
+            mailbox: Self::mailbox(name)?,
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn delete_mailbox(&mut self, name: &str) -> Result<()> {
+        self.run(CommandBody::Delete {
             mailbox: Self::mailbox(name)?,
         })
         .await?;
@@ -896,6 +913,20 @@ impl ImapSession for TokioSession {
                 Ok(all)
             }
             SearchCriteria::Deleted => self.uid_search_typed(vec![SearchKey::Deleted]).await,
+            SearchCriteria::Keyword(keyword) => {
+                self.uid_search_typed(vec![SearchKey::Keyword(keyword_atom(&keyword)?)])
+                    .await
+            }
+            SearchCriteria::UidsKeyword { uids, keyword } => {
+                if uids.is_empty() {
+                    return Ok(UidSet::new());
+                }
+                let keys = vec![
+                    SearchKey::Uid(fetch::sequence_set(&uids)?),
+                    SearchKey::Keyword(keyword_atom(&keyword)?),
+                ];
+                self.uid_search_typed(keys).await
+            }
             SearchCriteria::Header { name, value } => {
                 let astring = |s: String| {
                     AString::try_from(s)

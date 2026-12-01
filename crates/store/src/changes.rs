@@ -25,6 +25,8 @@ pub enum Entity {
     Op,
     /// Progress of a label rename or delete job (`label_job.id`).
     LabelJob,
+    /// Progress of a folder delete or convert job (`folder_job.id`).
+    FolderJob,
     /// A `config.db` identity.
     Identity,
     /// A cached calendar collection (`calendar.id`).
@@ -38,7 +40,7 @@ pub enum Entity {
 }
 
 impl Entity {
-    const ALL: [Entity; 13] = [
+    const ALL: [Entity; 14] = [
         Entity::Account,
         Entity::Mailbox,
         Entity::Thread,
@@ -47,6 +49,7 @@ impl Entity {
         Entity::Outbox,
         Entity::Op,
         Entity::LabelJob,
+        Entity::FolderJob,
         Entity::Identity,
         Entity::Calendar,
         Entity::Event,
@@ -72,6 +75,7 @@ impl Entity {
             Entity::Outbox => "outbox",
             Entity::Op => "op",
             Entity::LabelJob => "label_job",
+            Entity::FolderJob => "folder_job",
             Entity::Identity => "identity",
             Entity::Calendar => "calendar",
             Entity::Event => "event",

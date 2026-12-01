@@ -1309,6 +1309,60 @@ async fn label_delete_cascades_to_sub_labels_only() {
     f.engine.shutdown().await;
 }
 
+/// `GET /api/labels` once the jobs ran and another client dropped the
+/// last keywords: deleted and derived labels without messages are gone
+/// (their cache rows were pruned), a registered label stays without any.
+#[tokio::test]
+async fn labels_list_drops_deleted_and_unused_labels_but_keeps_registered_ones() {
+    use tagmail_api_core::Store as _;
+    let srv = server(CAPS);
+    let (f, uids) = label_fixture(
+        &srv,
+        &[("INBOX", "g1@x", &["Work", "Work/2026", "Derived", "Keep"])],
+    )
+    .await;
+    // `Derived` exists only as a keyword: not registered.
+    f.stores
+        .config
+        .write(|tx| {
+            tx.execute("DELETE FROM label_registry WHERE label_key = 'derived'", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let dir = f.dir.path().to_owned();
+    let store = tagmail_api_core::sqlite_store::SqliteStore::open(
+        ConfigDb::open(&dir.join("config.db")).unwrap(),
+        CacheDb::open(&dir.join("cache.db")).unwrap(),
+        BlobStore::open(&dir.join("blobs")).unwrap(),
+        &MasterKey::generate(),
+    )
+    .await
+    .unwrap();
+    let keys = || async {
+        let labels = store.labels().await.unwrap();
+        labels.into_iter().map(|l| l.key).collect::<Vec<_>>()
+    };
+    assert_eq!(keys().await, ["derived", "keep", "work", "work/2026"]);
+
+    f.engine.delete_label("Work".into()).await.unwrap();
+    let f = run_jobs(f, &srv).await;
+    lock(&srv).set_flags("INBOX", uids[0], &[Flag::Seen]);
+    eventually("only the registered label left", || async {
+        keys().await == ["keep"]
+    })
+    .await;
+    assert_eq!(
+        f.query("SELECT count(*) FROM label WHERE kind = 'keyword'", |r| {
+            r.get::<_, i64>(0)
+        })
+        .await,
+        [0],
+        "no message carries a keyword label any more"
+    );
+    f.engine.shutdown().await;
+}
+
 #[tokio::test]
 async fn label_delete_of_a_leaf_and_its_refusals() {
     let srv = server(CAPS);
@@ -1539,4 +1593,490 @@ async fn label_rename_refusals_change_nothing() {
         label_changes(&f, head).await,
         [("upsert", "work".to_owned())]
     );
+}
+
+/// The phase of folder job `id`.
+async fn folder_phase(f: &Fixture, id: i64) -> String {
+    f.stores
+        .config
+        .read(move |c| {
+            Ok(
+                c.query_row("SELECT phase FROM folder_job WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn folder_convert_runs_on_the_worker_and_registers_the_label() {
+    let srv = server(CAPS);
+    lock(&srv).add_mailbox("Projects", None, 500);
+    for (i, id) in ["p1@x", "p2@x"].into_iter().enumerate() {
+        let date = 1_790_000_000 + i64::try_from(i).unwrap();
+        lock(&srv).append("Projects", msg(id, "Filed", date));
+    }
+    let f = fixture(&srv).await;
+    f.engine.start_all().await.unwrap();
+    eventually("initial sync", || f.all_live()).await;
+    let from = f.stores.cache.head().await.unwrap();
+
+    let job = f
+        .engine
+        .enqueue_folder_convert(AccountId(1), "Projects", 2, "Projects")
+        .await
+        .unwrap();
+    assert_eq!(job.path, "Projects");
+    let again = f
+        .engine
+        .enqueue_folder_convert(AccountId(1), "Projects", 2, "Projects")
+        .await;
+    assert!(matches!(
+        again,
+        Err(tagmail_api_core::WriteError::Conflict(_))
+    ));
+    eventually("convert done", || async {
+        folder_phase(&f, job.id).await == "done"
+    })
+    .await;
+
+    let kw = label_kw("Projects");
+    {
+        let mut s = lock(&srv);
+        assert!(!s.mailboxes.iter().any(|m| m.name == "Projects"));
+        let archived: Vec<Vec<String>> = s
+            .mailbox("Archive")
+            .msgs
+            .values()
+            .map(|m| m.flags.iter().map(|f| f.as_imap().to_owned()).collect())
+            .collect();
+        assert_eq!(archived, [vec![kw.clone()], vec![kw.clone()]]);
+    }
+    assert_eq!(
+        registry_rows(&f).await,
+        [("projects".to_owned(), "Projects".to_owned())]
+    );
+    eventually(
+        "the archived messages carry the label in the cache",
+        || async {
+            f.labels_of("p1@x").await == ["projects"] && f.labels_of("p2@x").await == ["projects"]
+        },
+    )
+    .await;
+    let tagmail_store::Changes::Page { changes, .. } = f
+        .stores
+        .cache
+        .changes_since(from, 1000, tagmail_core::ChangeFilter::WithCalendar)
+        .await
+        .unwrap()
+    else {
+        panic!("gone");
+    };
+    let phases: Vec<String> = changes
+        .iter()
+        .filter(|c| c.entity == tagmail_store::Entity::FolderJob)
+        .map(|c| {
+            let dto: serde_json::Value =
+                serde_json::from_str(c.payload.as_deref().unwrap()).unwrap();
+            dto["phase"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(phases.first().map(String::as_str), Some("pending"));
+    assert_eq!(phases.last().map(String::as_str), Some("done"));
+    for phase in ["transfer", "verify", "delete"] {
+        assert!(phases.iter().any(|p| p == phase), "{phase} in {phases:?}");
+    }
+}
+
+#[tokio::test]
+async fn ops_on_a_folder_being_converted_wait_for_the_job() {
+    let srv = server(CAPS);
+    lock(&srv).add_mailbox("Projects", None, 500);
+    lock(&srv).append("Projects", msg("p1@x", "Filed", 1_790_000_000));
+    let f = fixture(&srv).await;
+    f.engine.start_all().await.unwrap();
+    eventually("initial sync", || f.all_live()).await;
+    let thread = f.thread_of("p1@x").await;
+
+    // The transfer cannot STORE, so the job stays active.
+    lock(&srv).fail_stores = true;
+    let job = f
+        .engine
+        .enqueue_folder_convert(AccountId(1), "Projects", 1, "Projects")
+        .await
+        .unwrap();
+    created(
+        f.engine
+            .queue_op(op("op-1", OpKind::MarkRead, thread))
+            .await
+            .unwrap(),
+    );
+    let deferred = || async {
+        f.stores
+            .config
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT state, attempts, next_at IS NOT NULL FROM pending_op \
+                     WHERE op_id = 'op-1'",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, u32>(1)?,
+                            r.get::<_, bool>(2)?,
+                        ))
+                    },
+                )?)
+            })
+            .await
+            .unwrap()
+    };
+    eventually("op deferred while the job runs", || async {
+        deferred().await == ("pending".to_owned(), 0, true)
+            && folder_phase(&f, job.id).await == "transfer"
+    })
+    .await;
+    assert_eq!(f.status("op-1").await, OpStatusDto::Pending);
+    assert_eq!(lock(&srv).flags_of("Projects", 1), Vec::<String>::new());
+
+    lock(&srv).fail_stores = false;
+    eventually("convert done", || async {
+        folder_phase(&f, job.id).await == "done"
+    })
+    .await;
+}
+
+/// An `INBOX.`-namespace account (`.` delimiter) with a folder for each
+/// thing `POST /api/mailboxes/{id}/delete` and `/convert` refuse, synced
+/// and then served by an engine that does not run jobs, so queued ones
+/// stay `pending`; and the API over it.
+struct FolderRoutes {
+    f: Fixture,
+    api: tagmail_api_core::Api<tagmail_api_core::sqlite_store::SqliteStore>,
+}
+
+async fn folder_routes() -> FolderRoutes {
+    let srv = server(CAPS);
+    {
+        let mut s = lock(&srv);
+        s.delimiter = '.';
+        s.namespace = Some("INBOX.".into());
+        s.add_mailbox("INBOX.Templates", None, 400);
+        // A Trash by name only, and one by special-use.
+        s.add_mailbox("INBOX.Trash", None, 401);
+        s.add_mailbox("INBOX.Bin", Some(SpecialUse::Trash), 402);
+        s.add_mailbox("INBOX.Projects", None, 403);
+        s.add_mailbox("INBOX.Parent", None, 404);
+        s.add_mailbox("INBOX.Parent.Child", None, 405);
+        s.append("INBOX.Templates", msg("t1@x", "Template", 1_790_000_000));
+        s.append("INBOX.Templates", msg("t2@x", "Template", 1_790_000_001));
+        s.append("INBOX.Projects", msg("p1@x", "Filed", 1_790_000_002));
+        s.append("INBOX.Parent", msg("c1@x", "Filed", 1_790_000_003));
+    }
+    let f = fixture(&srv).await;
+    f.engine.start_all().await.unwrap();
+    eventually("initial sync", || f.all_live()).await;
+    let f = f.restart(&srv, false).await;
+    let dir = f.dir.path().to_owned();
+    let store = tagmail_api_core::sqlite_store::SqliteStore::open(
+        ConfigDb::open(&dir.join("config.db")).unwrap(),
+        CacheDb::open(&dir.join("cache.db")).unwrap(),
+        BlobStore::open(&dir.join("blobs")).unwrap(),
+        &MasterKey::generate(),
+    )
+    .await
+    .unwrap();
+    let writes: Arc<dyn tagmail_api_core::WriteService> = Arc::new(f.engine.clone());
+    let api = tagmail_api_core::Api::new(Arc::new(store), None).with_writes(writes);
+    let namespace: Option<String> = f
+        .stores
+        .config
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT personal_namespace FROM account WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        namespace.as_deref(),
+        Some("INBOX."),
+        "INBOX.Trash is a Trash by name"
+    );
+    FolderRoutes { f, api }
+}
+
+impl FolderRoutes {
+    async fn id(&self, name: &'static str) -> i64 {
+        self.f
+            .stores
+            .cache
+            .read(move |c| {
+                Ok(
+                    c.query_row("SELECT id FROM mailbox WHERE name = ?1", [name], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn call(
+        &self,
+        method: tagmail_api_core::Method,
+        path: &str,
+        body: serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        let body = if body.is_null() {
+            Vec::new()
+        } else {
+            body.to_string().into_bytes()
+        };
+        let resp = self
+            .api
+            .handle(tagmail_api_core::Request {
+                method,
+                path,
+                query: "",
+                body: &body,
+            })
+            .await;
+        let json = serde_json::from_slice(&resp.body).unwrap_or_default();
+        (resp.status, json)
+    }
+
+    async fn delete(&self, name: &'static str, expected: u32) -> (u16, serde_json::Value) {
+        let path = format!("/api/mailboxes/{}/delete", self.id(name).await);
+        self.call(
+            tagmail_api_core::Method::Post,
+            &path,
+            serde_json::json!({ "expectedMessages": expected }),
+        )
+        .await
+    }
+
+    async fn convert(
+        &self,
+        name: &'static str,
+        label: &str,
+        expected: u32,
+    ) -> (u16, serde_json::Value) {
+        let path = format!("/api/mailboxes/{}/convert", self.id(name).await);
+        self.call(
+            tagmail_api_core::Method::Post,
+            &path,
+            serde_json::json!({ "labelName": label, "expectedMessages": expected }),
+        )
+        .await
+    }
+
+    /// `(kind, mailbox_name, expected_messages, label_name, phase)` of
+    /// every `folder_job` row.
+    async fn jobs(&self) -> Vec<(String, String, u32, Option<String>, String)> {
+        self.f
+            .stores
+            .config
+            .read(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT kind, mailbox_name, expected_messages, label_name, phase \
+                     FROM folder_job ORDER BY id",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    })?
+                    .collect::<tagmail_store::rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn cache_sql(&self, sql: &'static str) {
+        self.f
+            .stores
+            .cache
+            .write(move |tx| {
+                tx.execute_batch(sql)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn config_sql(&self, sql: &'static str) {
+        self.f
+            .stores
+            .config
+            .write(move |tx| {
+                tx.execute_batch(sql)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+}
+
+/// A 409 `conflict` whose message says `why`.
+fn refused(answer: (u16, serde_json::Value), why: &str) {
+    let (status, body) = answer;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"], "conflict", "{body}");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains(why), "{message:?} should say {why:?}");
+}
+
+#[tokio::test]
+async fn folder_routes_refuse_role_folders_and_unsafe_structures() {
+    let r = folder_routes().await;
+
+    let (status, body) = r
+        .call(
+            tagmail_api_core::Method::Post,
+            "/api/mailboxes/999999/delete",
+            serde_json::json!({ "expectedMessages": 0 }),
+        )
+        .await;
+    assert_eq!((status, body["error"].clone()), (404, "not_found".into()));
+
+    refused(r.delete("INBOX", 0).await, "INBOX cannot");
+    refused(r.convert("INBOX", "Inbox", 0).await, "INBOX cannot");
+    refused(r.delete("INBOX.Bin", 0).await, "Trash folder");
+    refused(r.convert("INBOX.Bin", "Bin", 0).await, "Trash folder");
+    // No special-use: the role comes from the name alone.
+    refused(r.delete("INBOX.Trash", 0).await, "Trash folder");
+    refused(r.convert("INBOX.Trash", "Trash", 0).await, "Trash folder");
+
+    refused(r.delete("INBOX.Projects", 1).await, "only housekeeping");
+    refused(r.convert("INBOX.Parent", "Parent", 1).await, "sub-folders");
+
+    r.config_sql("UPDATE account SET archive_mode = 'move_all' WHERE id = 1")
+        .await;
+    refused(
+        r.convert("INBOX.Projects", "Projects", 1).await,
+        "Gmail mode",
+    );
+    r.config_sql("UPDATE account SET archive_mode = NULL WHERE id = 1")
+        .await;
+
+    r.cache_sql("UPDATE mailbox SET keyword_capable = 0 WHERE name = 'INBOX.Projects'")
+        .await;
+    refused(
+        r.convert("INBOX.Projects", "Projects", 1).await,
+        "cannot store labels",
+    );
+    r.cache_sql("UPDATE mailbox SET keyword_capable = 1 WHERE name = 'INBOX.Projects'")
+        .await;
+
+    let (status, body) = r.convert("INBOX.Projects", "Work//Old", 1).await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(body["field"], "labelName");
+
+    assert!(
+        r.jobs().await.is_empty(),
+        "no job row for a refused request"
+    );
+    r.f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn folder_routes_check_the_count_and_queue_one_job() {
+    let r = folder_routes().await;
+
+    r.cache_sql("UPDATE mailbox SET sync_state = 'catchup' WHERE name = 'INBOX.Templates'")
+        .await;
+    let (status, body) = r.delete("INBOX.Templates", 2).await;
+    assert_eq!((status, body["error"].clone()), (409, "syncing".into()));
+    r.cache_sql("UPDATE mailbox SET sync_state = 'live' WHERE name = 'INBOX.Templates'")
+        .await;
+
+    let (status, body) = r.delete("INBOX.Templates", 5).await;
+    assert_eq!(status, 409);
+    assert_eq!(body["error"], "changed");
+    assert_eq!(body["messages"], 2, "the current cached count: {body}");
+    let (status, body) = r.convert("INBOX.Projects", "Projects", 0).await;
+    assert_eq!((status, body["messages"].clone()), (409, 1.into()));
+    assert!(r.jobs().await.is_empty());
+
+    let (status, body) = r.delete("INBOX.Templates", 2).await;
+    assert_eq!(status, 200, "{body}");
+    let delete_job = body["jobId"].as_i64().unwrap();
+    let (status, body) = r.convert("INBOX.Projects", "Work/Projects", 1).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["jobId"].as_i64().unwrap() > delete_job);
+    assert_eq!(
+        r.jobs().await,
+        [
+            (
+                "delete".to_owned(),
+                "INBOX.Templates".to_owned(),
+                2,
+                None,
+                "pending".to_owned()
+            ),
+            (
+                "convert".to_owned(),
+                "INBOX.Projects".to_owned(),
+                1,
+                Some("Work/Projects".to_owned()),
+                "pending".to_owned()
+            ),
+        ]
+    );
+
+    // The active job is reported before a stale count.
+    refused(r.delete("INBOX.Templates", 9).await, "still running");
+    refused(
+        r.convert("INBOX.Projects", "Projects", 9).await,
+        "still running",
+    );
+    assert_eq!(r.jobs().await.len(), 2, "still one row per request");
+    r.f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn folder_jobs_route_lists_phase_progress_and_error() {
+    let r = folder_routes().await;
+    assert_eq!(r.delete("INBOX.Templates", 2).await.0, 200);
+    assert_eq!(r.convert("INBOX.Projects", "Projects", 1).await.0, 200);
+    r.config_sql(
+        "UPDATE folder_job SET phase = 'failed', progress = '{\"uids\":[4,5,6],\"cursor\":1}', \
+         error = 'changed: the server has 3 messages' WHERE kind = 'convert'",
+    )
+    .await;
+
+    let (status, jobs) = r
+        .call(
+            tagmail_api_core::Method::Get,
+            "/api/folder-jobs",
+            serde_json::Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200);
+    let jobs = jobs.as_array().unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0]["kind"], "delete");
+    assert_eq!(jobs[0]["mailboxName"], "INBOX.Templates");
+    assert_eq!(jobs[0]["path"], "Templates", "without the namespace");
+    assert_eq!(jobs[0]["phase"], "pending");
+    assert_eq!(
+        (jobs[0]["done"].clone(), jobs[0]["total"].clone()),
+        (0.into(), 0.into())
+    );
+    assert_eq!(jobs[0]["error"], serde_json::Value::Null);
+    assert_eq!(jobs[1]["kind"], "convert");
+    assert_eq!(jobs[1]["path"], "Projects");
+    assert_eq!(jobs[1]["labelName"], "Projects");
+    assert_eq!(jobs[1]["phase"], "failed");
+    assert_eq!(
+        (jobs[1]["done"].clone(), jobs[1]["total"].clone()),
+        (1.into(), 3.into())
+    );
+    assert_eq!(jobs[1]["error"], "changed: the server has 3 messages");
+    r.f.engine.shutdown().await;
 }

@@ -10,8 +10,8 @@ use std::time::Duration;
 use tagmail_api_core::Secret;
 use tagmail_core::{AccountId, SpecialUse};
 use tagmail_imap::{
-    Address, AppendResult, BodyFetch, BodySummary, Capabilities, Changes, Connector, Envelope,
-    Error, FetchSpec, Flag, IdleResult, IdleStop, ImapSession, MailboxEvent, MailboxInfo,
+    Address, AppendResult, BodyFetch, BodySummary, Capabilities, Changes, Connector, CopyUid,
+    Envelope, Error, FetchSpec, Flag, IdleResult, IdleStop, ImapSession, MailboxEvent, MailboxInfo,
     MailboxStatus, MessageMeta, ModSeq, MoveResult, PartInfo, Result, Sasl, SearchCriteria,
     SelectOptions, SelectedMailbox, StoreOp, StoreResult, Uid, UidSet, UidValidity,
 };
@@ -152,6 +152,9 @@ pub struct FakeMailbox {
     pub modseq: u64,
     pub nomodseq: bool,
     pub msgs: BTreeMap<u32, FakeMsg>,
+    /// SELECT reports `\*` in PERMANENTFLAGS; when false the mailbox also
+    /// silently drops keyword STOREs, like a server that persists none.
+    pub keyword_capable: bool,
     expunged: Vec<(u32, u64)>,
 }
 
@@ -208,6 +211,16 @@ pub struct FakeServer {
     /// Counts full-window FETCHes in flight, each held for the delay; one
     /// gauge may be shared by the servers of several accounts.
     pub full_fetch_gauge: Option<(Arc<Gauge>, Duration)>,
+    /// Container-only names LIST reports as `\Noselect`, never selectable
+    /// and never cached, like a parent that only holds other folders.
+    pub noselect: Vec<String>,
+    /// Every mailbox a DELETE removed, in order.
+    pub deleted: Vec<String>,
+    /// A DELETE removes the mailbox, then the connection drops before the
+    /// answer arrives.
+    pub drop_after_delete: bool,
+    /// EXPUNGEs fail like a dropped connection, before removing anything.
+    pub fail_expunges: bool,
     /// The password a login must present; any when `None`.
     pub password: Option<String>,
     pub logins: usize,
@@ -265,6 +278,7 @@ pub fn server(caps: &[&str]) -> Shared {
         modseq: 1,
         nomodseq: false,
         msgs: BTreeMap::new(),
+        keyword_capable: true,
         expunged: Vec::new(),
     };
     Arc::new(Mutex::new(FakeServer {
@@ -293,6 +307,10 @@ pub fn server(caps: &[&str]) -> Shared {
         stores: Vec::new(),
         metadata: BTreeMap::new(),
         full_fetch_gauge: None,
+        noselect: Vec::new(),
+        deleted: Vec::new(),
+        drop_after_delete: false,
+        fail_expunges: false,
         password: None,
         logins: 0,
         presented: Vec::new(),
@@ -310,6 +328,7 @@ impl FakeServer {
             modseq: 1,
             nomodseq: false,
             msgs: BTreeMap::new(),
+            keyword_capable: true,
             expunged: Vec::new(),
         });
     }
@@ -333,9 +352,14 @@ impl FakeServer {
         }
     }
 
+    /// Adds `msg` to `name`; a mailbox that is not keyword-capable keeps
+    /// none of its keywords, whether it was appended, copied or moved.
     pub fn append(&mut self, name: &str, mut msg: FakeMsg) -> u32 {
         msg.modseq = self.bump(name);
         let mb = self.mailbox(name);
+        if !mb.keyword_capable {
+            msg.flags.retain(|f| !matches!(f, Flag::Keyword(_)));
+        }
         let uid = mb.uidnext;
         mb.uidnext += 1;
         mb.msgs.insert(uid, msg);
@@ -484,6 +508,21 @@ impl FakeSession {
         Ok(out)
     }
 
+    /// A COPY or MOVE result: `COPYUID` with the `(source, new)` UIDs under
+    /// UIDPLUS, nothing without it.
+    fn copied(&self, uid_validity: u32, pairs: Vec<(u32, u32)>) -> MoveResult {
+        if !self.caps.uidplus() || pairs.is_empty() {
+            return MoveResult::default();
+        }
+        MoveResult {
+            copy_uid: Some(CopyUid {
+                uid_validity: UidValidity(uid_validity),
+                source: pairs.iter().map(|(s, _)| Uid(*s)).collect(),
+                destination: pairs.iter().map(|(_, d)| Uid(*d)).collect(),
+            }),
+        }
+    }
+
     fn modseq_for(&self, mb: &FakeMailbox) -> Option<ModSeq> {
         (self.caps.condstore() && !mb.nomodseq).then_some(ModSeq(mb.modseq))
     }
@@ -557,6 +596,13 @@ impl ImapSession for FakeSession {
 
     async fn list(&mut self) -> Result<Vec<MailboxInfo>> {
         let server = self.server();
+        let noselect = server.noselect.iter().map(|name| MailboxInfo {
+            name: name.clone(),
+            delimiter: Some(server.delimiter),
+            attributes: vec!["\\Noselect".into()],
+            special_use: None,
+            selectable: false,
+        });
         Ok(server
             .mailboxes
             .iter()
@@ -567,6 +613,7 @@ impl ImapSession for FakeSession {
                 special_use: m.special_use,
                 selectable: true,
             })
+            .chain(noselect)
             .collect())
     }
 
@@ -610,6 +657,31 @@ impl ImapSession for FakeSession {
         Ok(())
     }
 
+    async fn delete_mailbox(&mut self, name: &str) -> Result<()> {
+        let mut server = self.server();
+        if !server.mailboxes.iter().any(|m| m.name == name) {
+            return Err(Error::No {
+                code: Some("NONEXISTENT".into()),
+                text: name.into(),
+            });
+        }
+        let prefix = format!("{name}{}", server.delimiter);
+        if server.mailboxes.iter().any(|m| m.name.starts_with(&prefix)) {
+            return Err(Error::No {
+                code: Some("HASCHILDREN".into()),
+                text: format!("Mailbox has children, delete them first: {name}"),
+            });
+        }
+        server.mailboxes.retain(|m| m.name != name);
+        server.deleted.push(name.to_owned());
+        if server.drop_after_delete {
+            drop(server);
+            self.broken = true;
+            return Err(closed());
+        }
+        Ok(())
+    }
+
     async fn select(&mut self, name: &str, options: SelectOptions) -> Result<SelectedMailbox> {
         let server = lock(&self.server);
         let mb = server
@@ -630,7 +702,8 @@ impl ImapSession for FakeSession {
             nomodseq: mb.nomodseq,
             flags: Vec::new(),
             permanent_flags: Vec::new(),
-            keyword_capable: server.keyword_capable,
+            // Like Dovecot, EXAMINE answers `PERMANENTFLAGS ()`.
+            keyword_capable: !options.read_only && server.keyword_capable && mb.keyword_capable,
             vanished: UidSet::new(),
             changed: Vec::new(),
         };
@@ -656,8 +729,16 @@ impl ImapSession for FakeSession {
     }
 
     async fn status(&mut self, name: &str) -> Result<MailboxStatus> {
-        let mut server = self.server();
-        let mb = server.mailbox(name).clone();
+        let server = self.server();
+        let mb = server
+            .mailboxes
+            .iter()
+            .find(|m| m.name == name)
+            .cloned()
+            .ok_or_else(|| Error::No {
+                code: Some("NONEXISTENT".into()),
+                text: name.into(),
+            })?;
         drop(server);
         Ok(MailboxStatus {
             messages: Some(u32::try_from(mb.msgs.len()).unwrap_or(u32::MAX)),
@@ -673,18 +754,22 @@ impl ImapSession for FakeSession {
         let mut server = self.server();
         let header_search_empty = server.header_search_empty;
         let msgs = &server.mailbox(&name).msgs;
-        let matches = |m: &FakeMsg| match &criteria {
+        let matches = |uid: u32, m: &FakeMsg| match &criteria {
             SearchCriteria::All => true,
             SearchCriteria::Deleted => m.flags.contains(&Flag::Deleted),
+            SearchCriteria::Keyword(k) => m.flags.contains(&Flag::Keyword(k.clone())),
             SearchCriteria::Header { name, value } => {
                 assert!(name.eq_ignore_ascii_case("Message-ID"), "header {name}");
                 !header_search_empty && value.contains(&m.id)
             }
             SearchCriteria::EmailId(_) => panic!("EMAILID search"),
+            SearchCriteria::UidsKeyword { uids, keyword } => {
+                uids.contains(Uid(uid)) && m.flags.contains(&Flag::Keyword(keyword.clone()))
+            }
         };
         Ok(msgs
             .iter()
-            .filter(|(_, m)| matches(m))
+            .filter(|(u, m)| matches(**u, m))
             .map(|(u, _)| Uid(*u))
             .collect())
     }
@@ -769,6 +854,7 @@ impl ImapSession for FakeSession {
         let name = self.selected_name()?;
         let condstore = self.caps.condstore();
         let mut server = self.server();
+        let keywords_kept = server.mailbox(&name).keyword_capable && !server.drop_keywords;
         if server.fail_stores {
             return Err(Error::No {
                 code: None,
@@ -805,14 +891,19 @@ impl ImapSession for FakeSession {
             match op {
                 StoreOp::Add => {
                     for f in flags {
-                        let dropped = server.drop_keywords && matches!(f, Flag::Keyword(_));
+                        let dropped = !keywords_kept && matches!(f, Flag::Keyword(_));
                         if !dropped && !new.contains(f) {
                             new.push(f.clone());
                         }
                     }
                 }
                 StoreOp::Remove => new.retain(|f| !flags.contains(f)),
-                StoreOp::Replace => new = flags.to_vec(),
+                StoreOp::Replace => {
+                    new = (flags.iter())
+                        .filter(|f| keywords_kept || !matches!(f, Flag::Keyword(_)))
+                        .cloned()
+                        .collect();
+                }
             }
             if new != server.mailbox(&name).msgs[&uid].flags {
                 let modseq = server.bump(&name);
@@ -862,10 +953,12 @@ impl ImapSession for FakeSession {
             .copied()
             .filter(|u| uids.contains(Uid(*u)))
             .collect();
-        for uid in targets {
-            server.move_msg(&name, uid, destination);
-        }
-        Ok(MoveResult::default())
+        let moved: Vec<(u32, u32)> = targets
+            .into_iter()
+            .map(|uid| (uid, server.move_msg(&name, uid, destination)))
+            .collect();
+        let uid_validity = server.mailbox(destination).uidvalidity;
+        Ok(self.copied(uid_validity, moved))
     }
 
     async fn copy_messages(&mut self, uids: &UidSet, destination: &str) -> Result<MoveResult> {
@@ -884,10 +977,12 @@ impl ImapSession for FakeSession {
             .copied()
             .filter(|u| uids.contains(Uid(*u)))
             .collect();
-        for uid in targets {
-            server.copy_msg(&name, uid, destination);
-        }
-        Ok(MoveResult::default())
+        let copied: Vec<(u32, u32)> = targets
+            .into_iter()
+            .map(|uid| (uid, server.copy_msg(&name, uid, destination)))
+            .collect();
+        let uid_validity = server.mailbox(destination).uidvalidity;
+        Ok(self.copied(uid_validity, copied))
     }
 
     async fn get_metadata(&mut self, entry: &str) -> Result<Option<Vec<u8>>> {
@@ -949,6 +1044,24 @@ impl ImapSession for FakeSession {
     async fn expunge_uids(&mut self, uids: &UidSet) -> Result<()> {
         let name = self.selected_name()?;
         let mut server = self.server();
+        if server.fail_expunges {
+            drop(server);
+            self.broken = true;
+            return Err(closed());
+        }
+        // Like the real session: without UIDPLUS a plain EXPUNGE would also
+        // remove other `\Deleted` messages, so it is refused.
+        if !self.caps.uidplus()
+            && server
+                .mailbox(&name)
+                .msgs
+                .iter()
+                .any(|(u, m)| !uids.contains(Uid(*u)) && m.flags.contains(&Flag::Deleted))
+        {
+            return Err(Error::Unsupported(
+                "expunge without UIDPLUS while other messages are \\Deleted",
+            ));
+        }
         let present: Vec<u32> = server
             .mailbox(&name)
             .msgs
@@ -1125,5 +1238,135 @@ impl AccessTokens for FakeTokens {
             }
         };
         Box::pin(async move { result })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CAPS: &[&str] = &["IMAP4rev1", "UIDPLUS"];
+
+    fn uids(list: &[u32]) -> UidSet {
+        list.iter().map(|u| Uid(*u)).collect()
+    }
+
+    fn msg(id: &str) -> FakeMsg {
+        FakeMsg::new(id, id, "a@x.test", "b@x.test", 1)
+    }
+
+    fn kw(k: &str) -> Flag {
+        Flag::Keyword(k.into())
+    }
+
+    #[tokio::test]
+    async fn keyword_search_matches_only_messages_with_the_keyword() {
+        let srv = server(CAPS);
+        {
+            let mut s = lock(&srv);
+            s.append("INBOX", msg("a").flags(&[kw("$label_Work")]));
+            s.append("INBOX", msg("b"));
+            s.append("INBOX", msg("c").flags(&[kw("$label_Work"), Flag::Seen]));
+            s.append("INBOX", msg("d").flags(&[kw("$label_Other")]));
+        }
+        let mut session = FakeConnector(srv).session();
+        session
+            .select("INBOX", SelectOptions::default())
+            .await
+            .unwrap();
+        let tagged = session
+            .uid_search(SearchCriteria::Keyword("$label_Work".into()))
+            .await
+            .unwrap();
+        assert_eq!(tagged, uids(&[1, 3]));
+        let scoped = session
+            .uid_search(SearchCriteria::UidsKeyword {
+                uids: uids(&[2, 3, 4]),
+                keyword: "$label_Work".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(scoped, uids(&[3]));
+        let none = session
+            .uid_search(SearchCriteria::Keyword("$label_Missing".into()))
+            .await
+            .unwrap();
+        assert!(none.is_empty());
+    }
+
+    #[tokio::test]
+    async fn non_capable_mailbox_reports_no_asterisk_and_drops_keyword_stores() {
+        let srv = server(CAPS);
+        {
+            let mut s = lock(&srv);
+            s.append("INBOX", msg("a"));
+            s.append("Archive", msg("b"));
+            s.mailbox("Archive").keyword_capable = false;
+        }
+        let mut session = FakeConnector(srv).session();
+        let inbox = session
+            .select("INBOX", SelectOptions::default())
+            .await
+            .unwrap();
+        let archive = session
+            .select("Archive", SelectOptions::default())
+            .await
+            .unwrap();
+        assert!(inbox.keyword_capable && !archive.keyword_capable);
+        session
+            .store_flags(
+                &uids(&[1]),
+                StoreOp::Add,
+                &[kw("$label_Work"), Flag::Seen],
+                None,
+            )
+            .await
+            .unwrap();
+        let kept = session
+            .uid_search(SearchCriteria::Keyword("$label_Work".into()))
+            .await
+            .unwrap();
+        assert!(kept.is_empty());
+        let flags = session
+            .fetch(&uids(&[1]), &FetchSpec::flags())
+            .await
+            .unwrap();
+        assert_eq!(flags[0].flags, Some(vec![Flag::Seen]));
+        session
+            .select("INBOX", SelectOptions::default())
+            .await
+            .unwrap();
+        session
+            .store_flags(&uids(&[1]), StoreOp::Add, &[kw("$label_Work")], None)
+            .await
+            .unwrap();
+        let kept = session
+            .uid_search(SearchCriteria::Keyword("$label_Work".into()))
+            .await
+            .unwrap();
+        assert_eq!(kept, uids(&[1]));
+    }
+
+    #[tokio::test]
+    async fn delete_mailbox_refuses_children_and_reports_gone() {
+        let srv = server(CAPS);
+        {
+            let mut s = lock(&srv);
+            s.add_mailbox("Work", None, 400);
+            s.add_mailbox("Work/Sub", None, 401);
+        }
+        let mut session = FakeConnector(srv.clone()).session();
+        let err = session.delete_mailbox("Work").await.unwrap_err();
+        assert!(matches!(err, Error::No { code: Some(c), .. } if c == "HASCHILDREN"));
+        session.delete_mailbox("Work/Sub").await.unwrap();
+        session.delete_mailbox("Work").await.unwrap();
+        let names: Vec<_> = lock(&srv)
+            .mailboxes
+            .iter()
+            .map(|m| m.name.clone())
+            .collect();
+        assert_eq!(names, ["INBOX", "Sent", "Archive"]);
+        let err = session.delete_mailbox("Work").await.unwrap_err();
+        assert!(matches!(err, Error::No { code: Some(c), .. } if c == "NONEXISTENT"));
     }
 }

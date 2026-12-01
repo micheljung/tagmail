@@ -1384,12 +1384,41 @@ fn derive_labels(w: &mut W<'_>, message: i64) -> Result<()> {
             "DELETE FROM message_label WHERE message_id = ?1 AND label_id = ?2",
             params![message, label],
         )?;
+        prune_label(w, *label)?;
     }
     for label in want.difference(&have) {
         w.conn.execute(
             "INSERT INTO message_label (message_id, label_id) VALUES (?1, ?2)",
             params![message, label],
         )?;
+    }
+    Ok(())
+}
+
+/// Deletes the keyword label `label` once no cached message carries it, so
+/// a label whose keyword is gone from the server (a rename or delete job,
+/// or another client) is no longer listed; [`ensure_label`] creates it
+/// again if the keyword comes back. The server cache holds every message,
+/// so this is exact here; replicas follow through the `Label` delete.
+/// Registered labels stay listed through the registry.
+fn prune_label(w: &mut W<'_>, label: i64) -> Result<()> {
+    let pruned: Option<(String, String)> = w
+        .conn
+        .query_row(
+            "DELETE FROM label WHERE id = ?1 AND kind = 'keyword' \
+             AND NOT EXISTS (SELECT 1 FROM message_label WHERE label_id = ?1) \
+             RETURNING label_key, keyword",
+            [label],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((key, keyword)) = pruned {
+        w.emit(
+            Entity::Label,
+            label,
+            ChangeOp::Delete,
+            Some(json!({ "key": key, "keyword": keyword })),
+        );
     }
     Ok(())
 }

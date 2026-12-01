@@ -30,6 +30,7 @@ use tokio::sync::{Notify, watch};
 use crate::cache::{self, MailboxRow, SyncState};
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
+use crate::folders;
 use crate::jobs::{JobFuture, Priority};
 use crate::labels;
 use crate::message;
@@ -249,7 +250,7 @@ pub(crate) fn load_pending(conn: &Connection) -> rusqlite::Result<Vec<Stored>> {
     load(conn, "state = 'pending'", [])
 }
 
-fn insert(conn: &Connection, s: &Stored) -> rusqlite::Result<()> {
+pub(crate) fn insert(conn: &Connection, s: &Stored) -> rusqlite::Result<()> {
     let email_ids: Vec<&str> = s.op.email_ids.iter().map(EmailId::as_str).collect();
     let mut payload = json!({ "seq": s.seq });
     if let Some(l) = &s.op.label {
@@ -600,43 +601,13 @@ impl<F: ConnectorFactory> Engine<F> {
         label: &str,
     ) -> WriteResult<LabelArg> {
         let key = LabelKey::of(label);
-        let k = key.as_str().to_owned();
-        let a = account.0;
-        let cached: Vec<(i64, String)> = self
-            .inner
-            .stores
-            .cache
-            .read(move |c| {
-                let mut stmt = c.prepare_cached(
-                    "SELECT account_id, keyword FROM label \
-                     WHERE label_key = ?1 AND kind = 'keyword' ORDER BY account_id != ?2",
-                )?;
-                let rows = stmt
-                    .query_map(params![k, a], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<rusqlite::Result<_>>()?;
-                Ok(rows)
-            })
-            .await
-            .map_err(WriteError::internal)?;
-        if let Some((owner, keyword)) = cached.first()
-            && *owner == account.0
-            && let Ok(keyword) = Keyword::new(keyword.clone())
-        {
-            return Ok(LabelArg { keyword, key });
-        }
-        let name = match labels::display_name(&self.inner.stores.config, &key)
+        let name = match labels::spelling(&self.ctx(account), &self.inner.stores.config, &key)
             .await
             .map_err(WriteError::internal)?
         {
-            Some(name) => Some(name),
-            None => cached.first().and_then(|(_, kw)| {
-                Keyword::new(kw.clone()).ok().and_then(|kw| {
-                    match tagmail_core::classify_keyword(&kw) {
-                        tagmail_core::KeywordClass::Label { name, .. } => Some(name),
-                        tagmail_core::KeywordClass::Hidden => None,
-                    }
-                })
-            }),
+            Some(labels::Spelling::Keyword(keyword)) => return Ok(LabelArg { keyword, key }),
+            Some(labels::Spelling::Name(name)) => Some(name),
+            None => None,
         };
         let name = match (name, kind) {
             (Some(n), _) => n,
@@ -809,7 +780,7 @@ async fn cache_ready(ctx: &Ctx) -> Result<bool> {
     .await
 }
 
-/// Runs one account's due ops and label jobs until `stop`.
+/// Runs one account's due ops, label jobs and folder jobs until `stop`.
 pub(crate) async fn run<F: ConnectorFactory>(
     engine: Engine<F>,
     account: AccountId,
@@ -837,8 +808,8 @@ pub(crate) async fn run<F: ConnectorFactory>(
     }
 }
 
-/// Runs one batch of due ops or one label-job step. `Some(wait)` when
-/// there was nothing to do now.
+/// Runs one batch of due ops, one label-job step or one folder-job step.
+/// `Some(wait)` when there was nothing to do now.
 async fn step<F: ConnectorFactory>(
     engine: &Engine<F>,
     ctx: &Ctx,
@@ -852,8 +823,10 @@ async fn step<F: ConnectorFactory>(
         .config
         .read(move |c| Ok(load(c, "account_id = ?1 AND state = 'pending'", [a])?))
         .await?;
-    let has_jobs = labels::has_jobs(&engine.inner.stores.config, account).await?;
-    if open.is_empty() && !has_jobs {
+    let config = &engine.inner.stores.config;
+    let label_jobs = labels::has_jobs(config, account).await?;
+    let folder_jobs = folders::has_jobs(config, account).await?;
+    if open.is_empty() && !label_jobs && !folder_jobs {
         return Ok(Some(IDLE_WAIT));
     }
     if !cache_ready(ctx).await? {
@@ -865,11 +838,19 @@ async fn step<F: ConnectorFactory>(
         .take(BATCH)
         .cloned()
         .collect();
+    let due = if folder_jobs {
+        folders::defer_gated(config, ctx, due, now).await?
+    } else {
+        due
+    };
     if !due.is_empty() {
         run_ops(engine, ctx, account, due).await?;
         return Ok(None);
     }
-    if has_jobs && labels::run_step(engine, ctx, account).await? {
+    if label_jobs && labels::run_step(engine, ctx, account).await? {
+        return Ok(None);
+    }
+    if folder_jobs && folders::run_step(engine, ctx, account).await? {
         return Ok(None);
     }
     let next = open
@@ -879,7 +860,11 @@ async fn step<F: ConnectorFactory>(
         .map_or(IDLE_WAIT, |t| {
             Duration::from_secs(u64::try_from(t - now).unwrap_or(0).max(1))
         });
-    Ok(Some(if has_jobs { next.min(RETRY_BASE) } else { next }))
+    Ok(Some(if label_jobs || folder_jobs {
+        next.min(RETRY_BASE)
+    } else {
+        next
+    }))
 }
 
 /// How one op ended in a batch.
@@ -1069,7 +1054,7 @@ fn execute_job<'a, F: ConnectorFactory>(
 }
 
 /// Why one op could not be applied.
-enum OpError {
+pub(crate) enum OpError {
     /// Visible to the user; the op fails.
     Failed(String),
     /// The server answered OK to adding the label but did not keep its
@@ -1526,7 +1511,19 @@ async fn destination<S: ImapSession>(
     let Some(dest) = op.destination() else {
         return Ok(None);
     };
-    let found = match &dest {
+    resolve_destination(s, ctx, &dest, mbs).await.map(Some)
+}
+
+/// The server mailbox `dest` names, created when the account lacks its
+/// `Archive`, Trash or Junk folder; a folder convert resolves its archive
+/// destination here too.
+pub(crate) async fn resolve_destination<S: ImapSession>(
+    s: &mut S,
+    ctx: &Ctx,
+    dest: &Destination,
+    mbs: &mut Mailboxes,
+) -> std::result::Result<String, OpError> {
+    let found = match dest {
         Destination::Inbox => mbs.inbox(),
         Destination::Archive => match mbs.archive_name() {
             Some(name) => Some(name),
@@ -1551,7 +1548,7 @@ async fn destination<S: ImapSession>(
         Destination::Mailbox(r) => ops::resolve_mailbox(r, &mbs.candidates).map(|c| c.name.clone()),
     };
     match found {
-        Some(name) => Ok(Some(name)),
+        Some(name) => Ok(name),
         None => Err(OpError::Failed(match dest {
             Destination::Special(u) => format!("the account has no {u} mailbox"),
             _ => "mailbox not found".to_owned(),

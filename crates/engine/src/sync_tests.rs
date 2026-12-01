@@ -543,6 +543,98 @@ async fn labels_are_the_union_over_locations() {
     assert_eq!(unread, [0]);
 }
 
+/// `(id, label_key)` of every keyword label row, by key.
+async fn keyword_labels(t: &TestCache) -> Vec<(i64, String)> {
+    t.query(
+        "SELECT id, label_key FROM label WHERE kind = 'keyword' ORDER BY label_key",
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .await
+}
+
+/// `label` changes as `(id, op)`, oldest first.
+async fn label_log(t: &TestCache) -> Vec<(i64, String)> {
+    t.query(
+        "SELECT entity_id, op FROM change_log WHERE entity = 'label' ORDER BY seq",
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_keyword_label_goes_with_its_last_message_and_comes_back() {
+    let t = open();
+    let srv = server(QRESYNC);
+    {
+        let mut s = lock(&srv);
+        let work = Flag::Keyword("$label_Work".into());
+        let other = Flag::Keyword("$label_Other".into());
+        s.append(
+            "INBOX",
+            FakeMsg::new("p1@x", "One", "ann@x", "me@x", T0).flags(&[work.clone(), other]),
+        );
+        s.append(
+            "INBOX",
+            FakeMsg::new("p2@x", "Two", "ann@x", "me@x", T0 + 1).flags(&[work]),
+        );
+    }
+    let mut s = session(&srv);
+    sync_all(&t, &mut s).await;
+    // A dormant folder label (never derived from keywords) is not pruned.
+    t.ctx
+        .write(|w| {
+            w.conn.execute(
+                "INSERT INTO label (account_id, label_key, kind, mailbox_id) \
+                 SELECT 1, 'archive', 'folder', id FROM mailbox WHERE name = 'Archive'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let before = keyword_labels(&t).await;
+    let keys: Vec<&str> = before.iter().map(|(_, k)| k.as_str()).collect();
+    assert_eq!(keys, ["other", "work"]);
+    let (other, work) = (before[0].0, before[1].0);
+
+    // p1 loses both keywords: Other had no other message, Work still has p2.
+    lock(&srv).set_flags("INBOX", 1, &[Flag::Seen]);
+    sync_box(&t, &mut s, "INBOX").await;
+    assert_eq!(keyword_labels(&t).await, [(work, "work".to_owned())]);
+    assert_eq!(labels(&t, "p2@x").await, ["work"]);
+    assert!(
+        label_log(&t).await.contains(&(other, "delete".to_owned())),
+        "replicas drop the row too"
+    );
+    assert!(!label_log(&t).await.contains(&(work, "delete".to_owned())));
+
+    lock(&srv).set_flags("INBOX", 2, &[]);
+    sync_box(&t, &mut s, "INBOX").await;
+    assert!(keyword_labels(&t).await.is_empty());
+    assert_eq!(
+        label_log(&t).await.last(),
+        Some(&(work, "delete".to_owned()))
+    );
+    let folders = t
+        .query("SELECT label_key FROM label WHERE kind = 'folder'", |r| {
+            r.get::<_, String>(0)
+        })
+        .await;
+    assert_eq!(folders, ["archive"]);
+
+    // The keyword comes back: a new row, announced as an upsert.
+    lock(&srv).set_flags("INBOX", 1, &[Flag::Keyword("$label_Work".into())]);
+    sync_box(&t, &mut s, "INBOX").await;
+    let again = keyword_labels(&t).await;
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].1, "work");
+    assert_eq!(labels(&t, "p1@x").await, ["work"]);
+    assert_eq!(
+        label_log(&t).await.last(),
+        Some(&(again[0].0, "upsert".to_owned()))
+    );
+}
+
 #[tokio::test]
 async fn text_pass_stores_text_snippet_and_body_index() {
     let t = open();

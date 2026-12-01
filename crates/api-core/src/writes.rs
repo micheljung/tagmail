@@ -8,13 +8,15 @@ use tagmail_core::ops::OpKind;
 use tagmail_core::{LabelKey, MailboxRowId, ThreadId};
 
 use crate::api::{Api, Response, bad_request, query_param};
+use crate::compose::parse_row_id;
 use crate::dto::{
     ApiErrorDto, LabelDto, LabelExportDto, LabelExportEntryDto, LabelImportErrorDto,
     LabelImportResultDto,
 };
 use crate::ops_dto::{
-    LabelChangeDto, LabelJobDto, LabelJobsDto, LabelPatchDto, MailboxRefDto, NewLabelDto, NewOpDto,
-    OpDto, OpStatusDto, OpsDto,
+    ConvertMailboxDto, DeleteMailboxDto, FolderJobDto, FolderJobQueuedDto, LabelChangeDto,
+    LabelJobDto, LabelJobsDto, LabelPatchDto, MailboxChangedDto, MailboxRefDto, NewLabelDto,
+    NewOpDto, OpDto, OpStatusDto, OpsDto,
 };
 use crate::store::{BoxFuture, Store, StoreError};
 
@@ -66,13 +68,23 @@ pub enum WriteError {
     },
     /// The request conflicts with the current state (e.g. a label exists).
     Conflict(String),
+    /// The mailbox is still syncing, so its cached count is not trusted.
+    Syncing(String),
+    /// The mailbox no longer holds the messages the user confirmed;
+    /// `messages` is its current cached count.
+    Changed {
+        messages: u32,
+    },
     Internal(StoreError),
 }
 
 impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            WriteError::NotFound(m) | WriteError::Conflict(m) => f.write_str(m),
+            WriteError::NotFound(m) | WriteError::Conflict(m) | WriteError::Syncing(m) => {
+                f.write_str(m)
+            }
+            WriteError::Changed { messages } => write!(f, "{}", changed_message(*messages)),
             WriteError::Invalid { field, message } => write!(f, "{field}: {message}"),
             WriteError::Internal(e) => write!(f, "{e}"),
         }
@@ -94,6 +106,10 @@ impl WriteError {
 
 pub type WriteResult<T> = Result<T, WriteError>;
 
+fn changed_message(messages: u32) -> String {
+    format!("the folder changed and now has {messages} messages")
+}
+
 /// Durable writes: ops are queued and applied optimistically, labels go to
 /// the registry and re-flag jobs.
 pub trait WriteService: Send + Sync + 'static {
@@ -113,6 +129,22 @@ pub trait WriteService: Send + Sync + 'static {
     ) -> BoxFuture<WriteResult<LabelChangeDto>>;
     fn delete_label(&self, key: String) -> BoxFuture<WriteResult<LabelChangeDto>>;
     fn label_jobs(&self) -> BoxFuture<WriteResult<Vec<LabelJobDto>>>;
+    /// Queues a hard `DELETE` of the housekeeping folder `id`, which must
+    /// still hold `expected_messages` (cached).
+    fn delete_mailbox(
+        &self,
+        id: MailboxRowId,
+        expected_messages: u32,
+    ) -> BoxFuture<WriteResult<FolderJobDto>>;
+    /// Queues a convert of the folder `id` into the label `label_name`.
+    fn convert_mailbox(
+        &self,
+        id: MailboxRowId,
+        label_name: String,
+        expected_messages: u32,
+    ) -> BoxFuture<WriteResult<FolderJobDto>>;
+    /// Every folder job, oldest first.
+    fn folder_jobs(&self) -> BoxFuture<WriteResult<Vec<FolderJobDto>>>;
 }
 
 pub fn write_error(e: WriteError) -> Response {
@@ -127,6 +159,15 @@ pub fn write_error(e: WriteError) -> Response {
             },
         ),
         WriteError::Conflict(m) => Response::error(409, "conflict", m),
+        WriteError::Syncing(m) => Response::error(409, "syncing", m),
+        WriteError::Changed { messages } => Response::json(
+            409,
+            &MailboxChangedDto {
+                error: "changed".to_owned(),
+                message: changed_message(messages),
+                messages,
+            },
+        ),
         WriteError::Internal(e) => {
             tracing::error!(error = %e, "write failed");
             Response::error(500, "internal", "internal error")
@@ -443,6 +484,63 @@ impl<S: Store> Api<S> {
             Err(r) => r,
         })
     }
+
+    pub(crate) async fn delete_mailbox(
+        &self,
+        id: &str,
+        body: &[u8],
+    ) -> Result<Response, StoreError> {
+        let w = match self.writes() {
+            Ok(w) => w,
+            Err(r) => return Ok(r),
+        };
+        let Some(id) = parse_row_id(id) else {
+            return Ok(no_mailbox());
+        };
+        Ok(match parse::<DeleteMailboxDto>(body) {
+            Ok(dto) => queued(
+                w.delete_mailbox(MailboxRowId(id), dto.expected_messages)
+                    .await,
+            ),
+            Err(r) => r,
+        })
+    }
+
+    pub(crate) async fn convert_mailbox(
+        &self,
+        id: &str,
+        body: &[u8],
+    ) -> Result<Response, StoreError> {
+        let w = match self.writes() {
+            Ok(w) => w,
+            Err(r) => return Ok(r),
+        };
+        let Some(id) = parse_row_id(id) else {
+            return Ok(no_mailbox());
+        };
+        Ok(match parse::<ConvertMailboxDto>(body) {
+            Ok(dto) => queued(
+                w.convert_mailbox(MailboxRowId(id), dto.label_name, dto.expected_messages)
+                    .await,
+            ),
+            Err(r) => r,
+        })
+    }
+
+    pub(crate) async fn folder_jobs(&self) -> Result<Response, StoreError> {
+        Ok(match self.writes() {
+            Ok(w) => respond(200, w.folder_jobs().await),
+            Err(r) => r,
+        })
+    }
+}
+
+fn no_mailbox() -> Response {
+    write_error(WriteError::NotFound("no such mailbox".to_owned()))
+}
+
+fn queued(r: WriteResult<FolderJobDto>) -> Response {
+    respond(200, r.map(|job| FolderJobQueuedDto { job_id: job.id }))
 }
 
 #[cfg(test)]

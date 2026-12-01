@@ -546,6 +546,73 @@ async fn uid_search_all_is_chunked_and_ignores_esearch() {
 }
 
 #[tokio::test]
+async fn keyword_searches_encode_keyword_and_uid_set() {
+    let steps = with(
+        login(""),
+        vec![
+            cmd(
+                "SELECT INBOX",
+                &["* 3 EXISTS", "* OK [UIDVALIDITY 1] ok", "{tag} OK selected"],
+            ),
+            cmd(
+                "UID SEARCH KEYWORD $label_Work",
+                &["* SEARCH 2 5", "{tag} OK"],
+            ),
+            cmd(
+                "UID SEARCH UID 1:3,7 KEYWORD $label_Work",
+                &["* SEARCH 2", "{tag} OK"],
+            ),
+        ],
+    );
+    let (mut s, server) = session(steps, &config()).await;
+    s.select("INBOX", SelectOptions::default()).await.unwrap();
+    let any = s
+        .uid_search(SearchCriteria::Keyword("$label_Work".into()))
+        .await
+        .unwrap();
+    let some = s
+        .uid_search(SearchCriteria::UidsKeyword {
+            uids: uids(&[(1, 3), (7, 7)]),
+            keyword: "$label_Work".into(),
+        })
+        .await
+        .unwrap();
+    // An empty set matches nothing and sends no command.
+    let none = s
+        .uid_search(SearchCriteria::UidsKeyword {
+            uids: UidSet::new(),
+            keyword: "$label_Work".into(),
+        })
+        .await
+        .unwrap();
+    let bad = s
+        .uid_search(SearchCriteria::Keyword("a b".into()))
+        .await
+        .unwrap_err();
+    server.await.unwrap();
+    assert_eq!(any.to_string(), "2,5");
+    assert_eq!(some.to_string(), "2");
+    assert!(none.is_empty());
+    assert!(matches!(bad, Error::InvalidArgument(_)));
+}
+
+#[tokio::test]
+async fn delete_mailbox_sends_delete_and_reports_no() {
+    let steps = with(
+        login(""),
+        vec![
+            cmd("DELETE Old", &["{tag} OK deleted"]),
+            cmd("DELETE Gone", &["{tag} NO [NONEXISTENT] no such mailbox"]),
+        ],
+    );
+    let (mut s, server) = session(steps, &config()).await;
+    s.delete_mailbox("Old").await.unwrap();
+    let err = s.delete_mailbox("Gone").await.unwrap_err();
+    server.await.unwrap();
+    assert!(matches!(err, Error::No { code: Some(c), .. } if c == "NONEXISTENT"));
+}
+
+#[tokio::test]
 async fn chunked_body_fetch_streams_and_caps() {
     let mut cfg = config();
     cfg.body_chunk = 4;

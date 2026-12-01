@@ -11,7 +11,8 @@ use tagmail_api_core::events::COALESCE;
 use tagmail_api_core::id_index;
 use tagmail_api_core::mime::reduce::CalendarParts;
 use tagmail_api_core::ops_dto::{
-    LabelChangeDto, LabelJobDto, LabelPatchDto, NewLabelDto, OpDto, OpKindDto, OpStatusDto,
+    FolderJobDto, FolderJobKindDto, FolderJobPhaseDto, LabelChangeDto, LabelJobDto, LabelPatchDto,
+    NewLabelDto, OpDto, OpKindDto, OpStatusDto,
 };
 use tagmail_api_core::signing::UrlKeys;
 use tagmail_api_core::{
@@ -1088,6 +1089,33 @@ async fn empty_filtered_page_advances_session_cursor() {
 #[derive(Default)]
 struct Writes {
     ops: Mutex<Vec<tagmail_api_core::OpRequest>>,
+    folders: Mutex<Vec<String>>,
+}
+
+/// Mailbox 5 of [`Writes`] holds 3 messages; others do not exist.
+fn folder_job(
+    id: MailboxRowId,
+    kind: FolderJobKindDto,
+    expected: u32,
+) -> WriteResult<FolderJobDto> {
+    if id != MailboxRowId(5) {
+        return Err(WriteError::NotFound("no such mailbox".into()));
+    }
+    if expected != 3 {
+        return Err(WriteError::Changed { messages: 3 });
+    }
+    Ok(FolderJobDto {
+        id: 9,
+        account_id: 1,
+        kind,
+        mailbox_name: "INBOX.Templates".into(),
+        path: "Templates".into(),
+        label_name: None,
+        phase: FolderJobPhaseDto::Pending,
+        done: 0,
+        total: 0,
+        error: None,
+    })
 }
 
 fn op_dto(id: &str, status: OpStatusDto) -> OpDto {
@@ -1182,6 +1210,35 @@ impl WriteService for Writes {
     fn label_jobs(&self) -> BoxFuture<WriteResult<Vec<LabelJobDto>>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+    fn delete_mailbox(
+        &self,
+        id: MailboxRowId,
+        expected_messages: u32,
+    ) -> BoxFuture<WriteResult<FolderJobDto>> {
+        self.folders
+            .lock()
+            .unwrap()
+            .push(format!("delete {} {expected_messages}", id.0));
+        let r = folder_job(id, FolderJobKindDto::Delete, expected_messages);
+        Box::pin(async move { r })
+    }
+    fn convert_mailbox(
+        &self,
+        id: MailboxRowId,
+        label_name: String,
+        expected_messages: u32,
+    ) -> BoxFuture<WriteResult<FolderJobDto>> {
+        self.folders
+            .lock()
+            .unwrap()
+            .push(format!("convert {} {label_name} {expected_messages}", id.0));
+        let r = folder_job(id, FolderJobKindDto::Convert, expected_messages);
+        Box::pin(async move { r })
+    }
+    fn folder_jobs(&self) -> BoxFuture<WriteResult<Vec<FolderJobDto>>> {
+        let r = folder_job(MailboxRowId(5), FolderJobKindDto::Delete, 3).map(|j| vec![j]);
+        Box::pin(async move { r })
+    }
 }
 
 async fn call(api: &Api<MemStore>, method: Method, path: &str, body: &[u8]) -> Response {
@@ -1205,6 +1262,9 @@ async fn write_routes_need_an_engine() {
         (Method::Post, "/api/labels"),
         (Method::Patch, "/api/labels/work"),
         (Method::Get, "/api/label-jobs"),
+        (Method::Post, "/api/mailboxes/5/delete"),
+        (Method::Post, "/api/mailboxes/5/convert"),
+        (Method::Get, "/api/folder-jobs"),
     ] {
         let resp = call(&api, method, path, b"{}").await;
         assert_eq!(resp.status, 503, "{method:?} {path}");
@@ -1299,6 +1359,89 @@ async fn write_routes_reach_the_write_service() {
     );
 }
 
+#[tokio::test]
+async fn folder_routes_parse_bodies_and_map_the_count_contract() {
+    let (api, _) = api(MemStore::default());
+    let writes = Arc::new(Writes::default());
+    let api = api.with_writes(writes.clone() as Arc<dyn WriteService>);
+
+    let deleted = post(
+        &api,
+        "/api/mailboxes/5/delete",
+        &json!({ "expectedMessages": 3 }),
+    )
+    .await;
+    assert_eq!(deleted.status, 200);
+    assert_eq!(json_body(&deleted), json!({ "jobId": 9 }));
+    let converted = post(
+        &api,
+        "/api/mailboxes/5/convert",
+        &json!({ "labelName": "Work/Old", "expectedMessages": 3 }),
+    )
+    .await;
+    assert_eq!(converted.status, 200);
+    assert_eq!(json_body(&converted), json!({ "jobId": 9 }));
+
+    let changed = post(
+        &api,
+        "/api/mailboxes/5/delete",
+        &json!({ "expectedMessages": 2 }),
+    )
+    .await;
+    assert_eq!(changed.status, 409);
+    let body = json_body(&changed);
+    assert_eq!(body["error"], "changed");
+    assert_eq!(body["messages"], 3, "the current cached count");
+    assert!(body["message"].as_str().unwrap().contains('3'));
+
+    let missing = post(
+        &api,
+        "/api/mailboxes/6/delete",
+        &json!({ "expectedMessages": 3 }),
+    )
+    .await;
+    assert_eq!(missing.status, 404);
+    let not_an_id = post(
+        &api,
+        "/api/mailboxes/x/convert",
+        &json!({ "labelName": "A", "expectedMessages": 3 }),
+    )
+    .await;
+    assert_eq!(not_an_id.status, 404);
+    for bad in [
+        json!({}),
+        json!({ "expectedMessages": -1 }),
+        json!({ "expectedMessages": 3, "extra": 1 }),
+    ] {
+        let resp = post(&api, "/api/mailboxes/5/delete", &bad).await;
+        assert_eq!(resp.status, 400, "{bad}");
+    }
+    let no_label = post(
+        &api,
+        "/api/mailboxes/5/convert",
+        &json!({ "expectedMessages": 3 }),
+    )
+    .await;
+    assert_eq!(no_label.status, 400);
+    assert_eq!(
+        *writes.folders.lock().unwrap(),
+        [
+            "delete 5 3",
+            "convert 5 Work/Old 3",
+            "delete 5 2",
+            "delete 6 3",
+        ],
+        "bodies are parsed before the write service is asked"
+    );
+
+    let jobs = get(&api, "/api/folder-jobs").await;
+    assert_eq!(jobs.status, 200);
+    let jobs = json_body(&jobs);
+    assert_eq!(jobs[0]["id"], 9);
+    assert_eq!(jobs[0]["phase"], "pending");
+    assert_eq!(jobs[0]["path"], "Templates");
+}
+
 /// Creates and recolours labels in the store's shared list.
 struct LabelWrites {
     labels: Arc<Mutex<Vec<LabelDto>>>,
@@ -1358,6 +1501,20 @@ impl WriteService for LabelWrites {
         unreachable!()
     }
     fn label_jobs(&self) -> BoxFuture<WriteResult<Vec<LabelJobDto>>> {
+        unreachable!()
+    }
+    fn delete_mailbox(&self, _: MailboxRowId, _: u32) -> BoxFuture<WriteResult<FolderJobDto>> {
+        unreachable!()
+    }
+    fn convert_mailbox(
+        &self,
+        _: MailboxRowId,
+        _: String,
+        _: u32,
+    ) -> BoxFuture<WriteResult<FolderJobDto>> {
+        unreachable!()
+    }
+    fn folder_jobs(&self) -> BoxFuture<WriteResult<Vec<FolderJobDto>>> {
         unreachable!()
     }
 }

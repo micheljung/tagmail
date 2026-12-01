@@ -3,7 +3,7 @@
 </script>
 
 <script lang="ts">
-	import type { LabelDto } from '@tagmail/api-types';
+	import type { LabelDto, MailboxDto } from '@tagmail/api-types';
 	import { tick } from 'svelte';
 	import { labelColor } from '../format';
 	import type { TreeNode } from '../stores/tree';
@@ -22,7 +22,10 @@
 		currentLabel,
 		onnavigate,
 		onlabelaction,
-		busy = () => false
+		busy = () => false,
+		onconvert,
+		convertible = () => false,
+		folderBusy = () => false
 	}: {
 		node: TreeNode;
 		/** Keeps the collapse state of trees that share paths apart. */
@@ -40,12 +43,19 @@
 		onlabelaction?: (action: LabelAction, label: LabelDto) => void;
 		/** A label with a job still running on the server. */
 		busy?: (key: string) => boolean;
+		/** Gives folder rows a "Convert to label…" menu; leave out for none. */
+		onconvert?: (folder: MailboxDto) => void;
+		/** Whether the folder can be converted here and now (role, archive mode, offline). */
+		convertible?: (folder: MailboxDto) => boolean;
+		/** A folder with a job still running on the server. */
+		folderBusy?: (folder: MailboxDto) => boolean;
 	} = $props();
 
 	const STEP = 16;
 	const uid = $props.id();
 	const childrenId = `tree-${uid}`;
 	const menuId = `tree-menu-${uid}`;
+	const folderMenuId = `tree-folder-menu-${uid}`;
 
 	const id = $derived(treeNodeId(scope, node.path));
 	const parent = $derived(node.children.length > 0);
@@ -56,8 +66,8 @@
 	const pad = $derived(indent + depth * STEP);
 	const holdsFolders = $derived(hasFolder(node));
 
-	let menuOpen = $state(false);
-	let menuButton: HTMLButtonElement | undefined = $state();
+	/** Which row's menu is open: a node can be a folder and a label. */
+	let menuOpen = $state<'folder' | 'label' | null>(null);
 	let menu: HTMLDivElement | undefined = $state();
 
 	function hasFolder(n: TreeNode): boolean {
@@ -69,15 +79,20 @@
 		return account === null ? path : withAccount(path, account);
 	}
 
-	async function openMenu() {
-		menuOpen = true;
+	async function openMenu(which: 'folder' | 'label') {
+		menuOpen = which;
 		await tick();
 		menu?.querySelector<HTMLElement>('[role=menuitem]')?.focus();
 	}
 
 	function closeMenu() {
-		menuOpen = false;
-		menuButton?.focus();
+		const which = menuOpen;
+		menuOpen = null;
+		document.getElementById(`${which === 'folder' ? folderMenuId : menuId}-button`)?.focus();
+	}
+
+	function closeOnLeave(e: FocusEvent & { currentTarget: HTMLElement }) {
+		if (menuOpen && !e.currentTarget.contains(e.relatedTarget as Node | null)) menuOpen = null;
 	}
 
 	function onMenuKey(e: KeyboardEvent) {
@@ -86,7 +101,7 @@
 		if (e.key === 'Escape') closeMenu();
 		else if (e.key === 'ArrowDown') items[(at + 1) % items.length]?.focus();
 		else if (e.key === 'ArrowUp') items[(at - 1 + items.length) % items.length]?.focus();
-		else if (e.key === 'Tab') menuOpen = false;
+		else if (e.key === 'Tab') menuOpen = null;
 		else return;
 		if (e.key !== 'Tab') {
 			e.preventDefault();
@@ -95,8 +110,13 @@
 	}
 
 	function pick(action: LabelAction, label: LabelDto) {
-		menuOpen = false;
+		menuOpen = null;
 		onlabelaction?.(action, label);
+	}
+
+	function convert(folder: MailboxDto) {
+		menuOpen = null;
+		onconvert?.(folder);
 	}
 </script>
 
@@ -111,6 +131,32 @@
 		onclick={() => toggleTreeNode(id)}
 	>
 		<Icon name={open ? 'down' : 'right'} size={14} />
+	</button>
+{/snippet}
+
+{#snippet kebab(
+	name: string,
+	title: string,
+	disabled: boolean,
+	controls: string,
+	which: 'folder' | 'label'
+)}
+	<button
+		class="kebab"
+		id="{controls}-button"
+		aria-label={name}
+		{title}
+		aria-haspopup="menu"
+		aria-expanded={menuOpen === which}
+		aria-controls={menuOpen === which ? controls : undefined}
+		{disabled}
+		onclick={() => (menuOpen === which ? closeMenu() : void openMenu(which))}
+	>
+		<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="currentColor">
+			<circle cx="12" cy="5.5" r="1.7" />
+			<circle cx="12" cy="12" r="1.7" />
+			<circle cx="12" cy="18.5" r="1.7" />
+		</svg>
 	</button>
 {/snippet}
 
@@ -139,12 +185,16 @@
 	{/if}
 	{#if node.folder}
 		{@const folder = node.folder}
-		<div class="row">
+		{@const hasMenu = !!onconvert && convertible(folder)}
+		{@const working = folderBusy(folder)}
+		<div class="row" class:menu-open={menuOpen === 'folder'} onfocusout={closeOnLeave}>
 			<a
 				class="entry"
+				class:with-menu={hasMenu}
 				href="/mailbox/{folder.id}"
 				style:padding-left="{pad}px"
 				aria-current={currentMailbox === folder.id ? 'page' : undefined}
+				aria-busy={working || undefined}
 				data-folder={folder.id}
 				onclick={onnavigate}
 			>
@@ -152,18 +202,36 @@
 				<span>{node.segment}</span>
 			</a>
 			{#if parent}{@render twisty()}{/if}
+			{#if hasMenu}
+				{@render kebab(
+					`Folder actions for ${folder.path}`,
+					working ? 'Working on the server…' : 'Folder actions',
+					working,
+					folderMenuId,
+					'folder'
+				)}
+				{#if menuOpen === 'folder'}
+					<div
+						class="menu"
+						id={folderMenuId}
+						role="menu"
+						aria-label="Folder actions for {folder.path}"
+						tabindex="-1"
+						bind:this={menu}
+						onkeydown={onMenuKey}
+					>
+						<button role="menuitem" onclick={() => convert(folder)}>
+							<Icon name="tag" size={18} />Convert to label…
+						</button>
+					</div>
+				{/if}
+			{/if}
 		</div>
 	{/if}
 	{#if node.label}
 		{@const label = node.label}
 		{@const working = busy(label.key)}
-		<div
-			class="row"
-			class:menu-open={menuOpen}
-			onfocusout={(e) => {
-				if (menuOpen && !e.currentTarget.contains(e.relatedTarget as Node | null)) menuOpen = false;
-			}}
-		>
+		<div class="row" class:menu-open={menuOpen === 'label'} onfocusout={closeOnLeave}>
 			<a
 				class="entry"
 				class:with-menu={!!onlabelaction}
@@ -179,24 +247,14 @@
 			</a>
 			{#if twistOnLabel}{@render twisty()}{/if}
 			{#if onlabelaction}
-				<button
-					class="kebab"
-					aria-label="Actions for {label.name}"
-					title={working ? 'Working on the server…' : 'Label actions'}
-					aria-haspopup="menu"
-					aria-expanded={menuOpen}
-					aria-controls={menuOpen ? menuId : undefined}
-					disabled={working}
-					bind:this={menuButton}
-					onclick={() => (menuOpen ? closeMenu() : void openMenu())}
-				>
-					<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true" fill="currentColor">
-						<circle cx="12" cy="5.5" r="1.7" />
-						<circle cx="12" cy="12" r="1.7" />
-						<circle cx="12" cy="18.5" r="1.7" />
-					</svg>
-				</button>
-				{#if menuOpen}
+				{@render kebab(
+					`Actions for ${label.name}`,
+					working ? 'Working on the server…' : 'Label actions',
+					working,
+					menuId,
+					'label'
+				)}
+				{#if menuOpen === 'label'}
 					<div
 						class="menu"
 						id={menuId}
@@ -234,6 +292,9 @@
 					{onnavigate}
 					{onlabelaction}
 					{busy}
+					{onconvert}
+					{convertible}
+					{folderBusy}
 				/>
 			{/each}
 		</ul>

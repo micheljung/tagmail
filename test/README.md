@@ -4,9 +4,9 @@
 end-to-end tests. Start and stop them with `cargo xtask`:
 
 ```bash
-cargo xtask dovecot up [--gmail]   # Dovecot (+ Gmail-mode variant) and Mailpit
+cargo xtask dovecot up [--gmail] [--inboxns]  # Dovecot (+ variants) and Mailpit
 cargo xtask stalwart up            # Stalwart and Mailpit
-cargo xtask dovecot down           # removes the containers and their mail
+cargo xtask dovecot down           # removes all Dovecot containers and their mail
 cargo xtask stalwart down
 ```
 
@@ -14,12 +14,14 @@ cargo xtask stalwart down
 |---------|------|-------|-------|
 | `dovecot` | IMAP 10143 | `dovecot/dovecot:2.4.5` | CONDSTORE, QRESYNC, METADATA, SPECIAL-USE (`Sent`, `Drafts`, `Trash`, `Junk`, `Archive`). Does **not** advertise OBJECTID. |
 | `dovecot-gmail` | IMAP 10144 | same | Adds a virtual `[Gmail]/All` mailbox with `\All` for Gmail-mode tests |
+| `dovecot-inboxns` | IMAP 10146 | same | Personal namespace `INBOX.` with separator `.` and **no** special-use mailboxes (Horde without SPECIAL-USE): `INBOX.Trash` and `INBOX.Sent` are folders known only by name. `inboxns.conf`; the other two include `ns-slash.conf` |
 | `stalwart` | IMAP 10145, HTTP 10080 | `stalwartlabs/stalwart:v0.15.3` | Advertises OBJECTID. Admin `admin` / `admin` |
 | `mailpit` | SMTP 10025, UI and API 10825 | `axllent/mailpit:v1.27` | SMTP sink; accepts any login, also without TLS (test stack only) |
 
 Every server has the users `user1` / `pass1` and `user2` / `pass2`, with
 cleartext login over plain IMAP. Dovecot and Stalwart also have `engine1` …
-`engine9` and `ops1` … `ops4` / `engine`, one per engine integration test.
+`engine9` and `ops1` … `ops4` / `engine`, one per engine integration test;
+Dovecot also has `tree1` … `tree6` / `engine` for `label_tree.rs`.
 These are test-only credentials.
 `tagmail-server` reaches them with `--insecure-plain-imap`, which turns TLS
 off for **all** of its accounts: never use it on a server that also syncs
@@ -102,6 +104,27 @@ there and the one test that cannot run is listed in
 `label_round_trip_and_draft_uid_without_uidplus` hides UIDPLUS, so the
 draft's UID must come from the Message-ID lookup, which Stalwart's
 `UID SEARCH HEADER` cannot answer once Drafts holds two messages.
+
+`label_tree.rs` (label tree, AC8 of the label-tree plan) runs each
+scenario twice, `slash_*` on `dovecot` and `inboxns_*` on `dovecot-inboxns`
+(`TAGMAIL_IMAP_INBOXNS_ADDR`, default `127.0.0.1:10146`), each as its own
+`treeN` user seeded over IMAP: display paths without `INBOX.`/`INBOX/`,
+label rename and delete cascades on real keywords, convert to a label
+(into `INBOX.Archive`, created by name, on `dovecot-inboxns`), deleting
+Templates, and the 409 for Trash and Sent, which the `inboxns` test first
+checks LIST shows without `\Trash`/`\Sent`. On Stalwart every test skips;
+anywhere else a server that is down fails it:
+
+```bash
+cargo xtask dovecot up --gmail --inboxns
+cargo test -p tagmail-engine --features dovecot-tests --test dovecot \
+  --test labels --test rebuild --test label_tree -- --nocapture
+```
+
+`cargo xtask dovecot load --inboxns --from <maildir> --user user1` seeds
+`dovecot-inboxns` by hand, for the manual Horde/Thunderbird checklist
+(not a `treeN` user: the tests empty those).
+
 `dovecot_seed.rs` checks that the newest INBOX message of the seed loaded
 into `user1` is cached within 30 s:
 

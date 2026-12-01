@@ -59,7 +59,11 @@ import type {
 import { CSRF_HEADER, CSRF_VALUE } from './http';
 import type {
 	AttachmentDto,
+	ConvertMailboxDto,
+	DeleteMailboxDto,
 	DraftDto,
+	FolderJobDto,
+	FolderJobQueuedDto,
 	DraftInputDto,
 	IdentitiesDto,
 	IdentityDto,
@@ -70,6 +74,7 @@ import type {
 	LabelJobDto,
 	LabelJobsDto,
 	LabelPatchDto,
+	MailboxChangedDto,
 	NewAccountDto,
 	NewIdentityDto,
 	NewLabelDto,
@@ -92,12 +97,15 @@ export class ApiError extends Error {
 	readonly status: number;
 	readonly code: string;
 	readonly field: string | undefined;
+	/** A 409 `changed` folder's current message count, to confirm again. */
+	readonly messages: number | undefined;
 
-	constructor(status: number, body: ApiErrorDto) {
+	constructor(status: number, body: ApiErrorDto | MailboxChangedDto) {
 		super(body.message);
 		this.status = status;
 		this.code = body.error;
-		this.field = body.field;
+		this.field = 'field' in body ? body.field : undefined;
+		this.messages = 'messages' in body ? body.messages : undefined;
 	}
 }
 
@@ -422,6 +430,23 @@ export class Api {
 
 	async labelJobs(): Promise<LabelJobDto[]> {
 		return (await this.#json<LabelJobsDto>('/api/label-jobs')).jobs;
+	}
+
+	/**
+	 * Hard-deletes a housekeeping folder holding `expectedMessages`; a 409
+	 * `changed` carries the current count in `ApiError.messages`.
+	 */
+	deleteMailbox(id: number, request: DeleteMailboxDto): Promise<FolderJobQueuedDto> {
+		return this.#post<FolderJobQueuedDto>(`/api/mailboxes/${id}/delete`, request);
+	}
+
+	/** Moves the folder's messages into the label `labelName`, then deletes it. */
+	convertMailbox(id: number, request: ConvertMailboxDto): Promise<FolderJobQueuedDto> {
+		return this.#post<FolderJobQueuedDto>(`/api/mailboxes/${id}/convert`, request);
+	}
+
+	folderJobs(): Promise<FolderJobDto[]> {
+		return this.#json<FolderJobDto[]>('/api/folder-jobs');
 	}
 
 	async identities(): Promise<IdentityDto[]> {

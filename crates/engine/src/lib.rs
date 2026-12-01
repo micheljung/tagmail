@@ -16,6 +16,9 @@ mod executor;
 mod executor_tests;
 #[cfg(test)]
 mod fake;
+mod folders;
+#[cfg(test)]
+mod folders_tests;
 mod identities;
 mod jobs;
 mod labels;

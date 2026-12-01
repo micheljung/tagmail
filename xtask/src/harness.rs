@@ -15,10 +15,11 @@ use crate::seed;
 
 pub const DOVECOT: &str = "dovecot";
 pub const DOVECOT_GMAIL: &str = "dovecot-gmail";
+pub const DOVECOT_INBOXNS: &str = "dovecot-inboxns";
 pub const STALWART: &str = "stalwart";
 pub const RADICALE: &str = "radicale";
 const MAILPIT: &str = "mailpit";
-const SERVERS: [&str; 4] = [DOVECOT, DOVECOT_GMAIL, STALWART, RADICALE];
+const SERVERS: [&str; 5] = [DOVECOT, DOVECOT_GMAIL, DOVECOT_INBOXNS, STALWART, RADICALE];
 
 /// uid/gid of `vmail` in the dovecot/dovecot image.
 const VMAIL_ID: u64 = 1000;
@@ -102,18 +103,19 @@ pub fn load_maildir(service: &str, from: &Path, user: &str) -> Result<()> {
         &Path::new(user).join("Maildir"),
     )?;
 
-    run(compose().args([
-        "exec",
-        "-T",
-        service,
-        "doveadm",
-        "mailbox",
-        "status",
-        "-u",
-        user,
-        "messages unseen",
-        "*",
-    ]))
+    // doveadm reads dovecot.conf unless told otherwise, whose namespace
+    // would auto-create special-use mailboxes in an `inboxns` user's
+    // Maildir; there `*` matches nothing, the `INBOX.` masks do.
+    let (config, masks): (&[&str], &[&str]) = if service == DOVECOT_INBOXNS {
+        (&["-c", "/etc/dovecot/inboxns.conf"], &["INBOX", "INBOX.*"])
+    } else {
+        (&[], &["*"])
+    };
+    run(compose()
+        .args(["exec", "-T", service, "doveadm"])
+        .args(config)
+        .args(["mailbox", "status", "-u", user, "messages unseen"])
+        .args(masks))
 }
 
 /// Copies the seeded calendars in `from` (one directory per calendar) to

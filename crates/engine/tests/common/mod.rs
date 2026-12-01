@@ -31,24 +31,29 @@ pub const PASSWORD: &str = "engine";
 pub const LIVE_BUDGET: Duration = Duration::from_secs(10);
 pub const POLL: Duration = Duration::from_secs(2);
 
-/// The test servers: `dovecot` and `dovecot-gmail` (a virtual `\All`).
+/// The test servers: `dovecot`, `dovecot-gmail` (a virtual `\All`) and
+/// `dovecot-inboxns` (everything under `INBOX.`, no special-use).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Server {
     Dovecot,
     Gmail,
+    InboxNs,
 }
 
 /// `TAGMAIL_IMAP_ADDR` (default `127.0.0.1:10143`) or, for the Gmail-mode
-/// server, `TAGMAIL_IMAP_GMAIL_ADDR` (default `127.0.0.1:10144`).
+/// server, `TAGMAIL_IMAP_GMAIL_ADDR` (default `127.0.0.1:10144`) and, for
+/// the `INBOX.` one, `TAGMAIL_IMAP_INBOXNS_ADDR` (default `127.0.0.1:10146`).
 pub fn addr_of(server: Server) -> (String, u16) {
-    let addr = match server {
-        Server::Dovecot => {
-            std::env::var("TAGMAIL_IMAP_ADDR").unwrap_or_else(|_| "127.0.0.1:10143".into())
-        }
-        Server::Gmail => {
-            std::env::var("TAGMAIL_IMAP_GMAIL_ADDR").unwrap_or_else(|_| "127.0.0.1:10144".into())
-        }
-    };
+    let addr =
+        match server {
+            Server::Dovecot => {
+                std::env::var("TAGMAIL_IMAP_ADDR").unwrap_or_else(|_| "127.0.0.1:10143".into())
+            }
+            Server::Gmail => std::env::var("TAGMAIL_IMAP_GMAIL_ADDR")
+                .unwrap_or_else(|_| "127.0.0.1:10144".into()),
+            Server::InboxNs => std::env::var("TAGMAIL_IMAP_INBOXNS_ADDR")
+                .unwrap_or_else(|_| "127.0.0.1:10146".into()),
+        };
     let (host, port) = addr.rsplit_once(':').expect("host:port");
     (host.to_owned(), port.parse().expect("port"))
 }
@@ -165,6 +170,9 @@ impl ImapSession for Counted {
     }
     async fn create_mailbox(&mut self, name: &str) -> Result<()> {
         self.inner.create_mailbox(name).await
+    }
+    async fn delete_mailbox(&mut self, name: &str) -> Result<()> {
+        self.inner.delete_mailbox(name).await
     }
     async fn personal_namespace(&mut self) -> Result<Option<String>> {
         self.inner.personal_namespace().await
@@ -697,6 +705,14 @@ impl Raw {
 
     /// Sends one command and returns the untagged lines; panics unless OK.
     pub async fn cmd(&mut self, command: &str) -> Vec<String> {
+        let (lines, status) = self.exchange(command).await;
+        assert!(status.starts_with("OK"), "{command}: {status}");
+        lines
+    }
+
+    /// Sends one command and returns the untagged lines and the tagged
+    /// status (`OK …`, `NO …`, `BAD …`).
+    pub async fn exchange(&mut self, command: &str) -> (Vec<String>, String) {
         self.tag += 1;
         let tag = format!("r{}", self.tag);
         self.stream
@@ -712,8 +728,7 @@ impl Raw {
                 "closed"
             );
             if let Some(rest) = line.strip_prefix(&format!("{tag} ")) {
-                assert!(rest.starts_with("OK"), "{command}: {rest}");
-                return lines;
+                return (lines, rest.trim_end().to_owned());
             }
             lines.push(line.trim_end().to_owned());
         }
@@ -758,8 +773,14 @@ pub fn keep() -> &'static [&'static str] {
 }
 
 /// Deletes the user's own mailboxes, empties the special ones and drops
-/// the label registry annotation.
+/// the label registry annotation. `dovecot-inboxns` has no special ones:
+/// everything but INBOX goes.
 pub async fn reset_user_at(server: Server, user: &str) {
+    let keep: &[&str] = if server == Server::InboxNs {
+        &["INBOX"]
+    } else {
+        keep()
+    };
     let mut raw = Raw::login_at(server, user).await;
     if stalwart() {
         let list = raw.cmd("LIST \"\" \"Archive\"").await;
@@ -768,17 +789,25 @@ pub async fn reset_user_at(server: Server, user: &str) {
         }
     }
     let list = raw.cmd("LIST \"\" \"*\"").await;
-    for line in list {
-        let name = match line.strip_suffix('"') {
-            Some(quoted) => quoted.rsplit_once('"').map_or("", |(_, n)| n),
-            None => line.rsplit(' ').next().unwrap_or_default(),
-        }
-        .to_owned();
-        if !keep().contains(&name.as_str()) && !name.is_empty() && !name.starts_with("[Gmail]") {
+    // A `\Noselect` parent goes with its last child, so children first.
+    let mut names: Vec<String> = list
+        .iter()
+        .filter(|line| !line.contains("\\Noselect"))
+        .map(|line| {
+            match line.strip_suffix('"') {
+                Some(quoted) => quoted.rsplit_once('"').map_or("", |(_, n)| n),
+                None => line.rsplit(' ').next().unwrap_or_default(),
+            }
+            .to_owned()
+        })
+        .collect();
+    names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    for name in names {
+        if !keep.contains(&name.as_str()) && !name.is_empty() && !name.starts_with("[Gmail]") {
             raw.cmd(&format!("DELETE \"{name}\"")).await;
         }
     }
-    for name in keep() {
+    for name in keep {
         raw.cmd(&format!("SELECT \"{name}\"")).await;
         raw.cmd("UID STORE 1:* +FLAGS.SILENT (\\Deleted)").await;
         raw.cmd("EXPUNGE").await;

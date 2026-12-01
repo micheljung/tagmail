@@ -18,6 +18,13 @@ services:
       - "10144:31143"
     healthcheck: *dovecot-health
 
+  dovecot-inboxns:
+    build: dovecot
+    command: ["/dovecot/sbin/dovecot", "-F", "-c", "/etc/dovecot/inboxns.conf"]
+    ports:
+      - "10146:31143"
+    healthcheck: *dovecot-health
+
   stalwart:
     build: stalwart
     ports:

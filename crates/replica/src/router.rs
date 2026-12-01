@@ -60,6 +60,9 @@ fn server_only(route: RouteId) -> bool {
             | RouteId::LabelJobs
             | RouteId::ExportLabels
             | RouteId::ImportLabels
+            | RouteId::DeleteMailbox
+            | RouteId::ConvertMailbox
+            | RouteId::FolderJobs
             | RouteId::CaldavSettings
             | RouteId::UpdateCaldavSettings
             | RouteId::DiscoverCaldav

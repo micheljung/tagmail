@@ -52,6 +52,9 @@ pub enum RouteId {
     LabelJobs,
     ExportLabels,
     ImportLabels,
+    DeleteMailbox,
+    ConvertMailbox,
+    FolderJobs,
     CaldavSettings,
     UpdateCaldavSettings,
     DiscoverCaldav,
@@ -150,6 +153,17 @@ pub const ROUTES: &[Route] = &[
     route(Method::Get, "/api/label-jobs", RouteId::LabelJobs),
     route(Method::Get, "/api/labels/export", RouteId::ExportLabels),
     route(Method::Post, "/api/labels/import", RouteId::ImportLabels),
+    route(
+        Method::Post,
+        "/api/mailboxes/{id}/delete",
+        RouteId::DeleteMailbox,
+    ),
+    route(
+        Method::Post,
+        "/api/mailboxes/{id}/convert",
+        RouteId::ConvertMailbox,
+    ),
+    route(Method::Get, "/api/folder-jobs", RouteId::FolderJobs),
     route(
         Method::Get,
         "/api/accounts/{id}/caldav",
@@ -280,6 +294,23 @@ mod tests {
         assert_eq!(
             resolve(Method::Post, &["accounts", "3", "test"]),
             Ok((RouteId::TestAccount, vec!["3"]))
+        );
+        assert_eq!(
+            resolve(Method::Post, &["mailboxes", "4", "delete"]),
+            Ok((RouteId::DeleteMailbox, vec!["4"]))
+        );
+        assert_eq!(
+            resolve(Method::Delete, &["mailboxes", "4", "delete"]),
+            Err(Miss::MethodNotAllowed),
+            "no DELETE body anywhere"
+        );
+        assert_eq!(
+            resolve(Method::Post, &["mailboxes", "4", "convert"]),
+            Ok((RouteId::ConvertMailbox, vec!["4"]))
+        );
+        assert_eq!(
+            resolve(Method::Get, &["folder-jobs"]),
+            Ok((RouteId::FolderJobs, vec![]))
         );
     }
 

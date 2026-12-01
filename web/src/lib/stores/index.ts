@@ -2,6 +2,7 @@ export {
 	accounts,
 	calendars,
 	currentAccount,
+	folderJobs,
 	folderSettings,
 	hub,
 	listNames,
@@ -20,6 +21,17 @@ export {
 } from './accounts.svelte';
 export { parseCursor, type Cursor } from './cursor';
 export { EventHub, type ChangeListener } from './events.svelte';
+export {
+	FolderJobs,
+	changedCount,
+	changedText,
+	deleteFolderText,
+	folderJobText,
+	folderProgress,
+	isActive,
+	labelPath,
+	mergeTarget
+} from './folderJobs.svelte';
 export { FolderSettingsStore } from './folderSettings.svelte';
 export { NavStore, isInbox, mailboxLabel } from './nav.svelte';
 export { prefs } from './prefs.svelte';

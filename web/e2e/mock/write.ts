@@ -306,6 +306,21 @@ function registerLabel(ctx: WriteContext, key: string, accountId: number): void 
 	labelEvent(ctx, label);
 }
 
+/** A folder convert's label: registered in `accountId`, or merged into the existing one. */
+export function ensureLabel(ctx: WriteContext, name: string, accountId: number): LabelDto {
+	const key = name.toLowerCase();
+	const existing = labels.find((l) => l.key === key);
+	if (existing) {
+		registerLabel(ctx, key, accountId);
+		return existing;
+	}
+	const label: LabelDto = { key, name, color: null, accountIds: [accountId] };
+	labels.push(label);
+	deletedLabels.delete(key);
+	labelEvent(ctx, label);
+	return label;
+}
+
 function labelEvent(ctx: WriteContext, label: LabelDto | { key: string }, kind = 'upsert') {
 	ctx.push([{ entity: 'label', id: 0, op: { kind }, payload: label }]);
 }
