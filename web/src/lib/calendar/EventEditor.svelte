@@ -1,6 +1,8 @@
 <script lang="ts">
 	import type { CalEditDto, CalScopeDto, CalendarDto, EventDetailDto } from '@tagmail/api-types';
-	import { calendars, ops } from '../stores';
+	import SuggestList from '../contacts/SuggestList.svelte';
+	import { Suggester } from '../contacts/suggester.svelte';
+	import { calendars, contacts, ops } from '../stores';
 	import { api } from '../transport';
 	import { errorText } from '../ui/errors';
 	import Icon from '../ui/Icon.svelte';
@@ -102,7 +104,35 @@
 		dialog?.close();
 	}
 
+	const guests = new Suggester(
+		(q, limit, signal) => api.suggestContacts(q, limit, signal),
+		() => draft?.attendees ?? []
+	);
+
+	function guestKey(e: KeyboardEvent): void {
+		if (guests.open && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+			e.preventDefault();
+			guests.move(e.key === 'ArrowDown' ? 1 : -1);
+		} else if (guests.open && e.key === 'Escape') {
+			// Closes the suggestions, not the dialog.
+			e.preventDefault();
+			e.stopPropagation();
+			guests.close();
+		} else if (e.key === 'Enter' || e.key === 'Tab') {
+			const picked = guests.pick(guest);
+			if (picked) {
+				if (e.key === 'Enter') e.preventDefault();
+				guest = picked.email;
+				addGuest();
+			} else if (e.key === 'Enter' && guest.trim()) {
+				e.preventDefault();
+				addGuest();
+			}
+		}
+	}
+
 	function addGuest(): void {
+		guests.close();
 		if (!draft) return;
 		for (const a of addresses(guest)) {
 			if (!draft.attendees.some((x) => x.toLowerCase() === a.toLowerCase())) {
@@ -256,7 +286,8 @@
 				{/if}
 				{#if invited}
 					<p class="note">
-						{detail?.organizer?.name ?? organizer} organizes this event; your changes stay in your calendar.
+						{contacts.byEmail(organizer)?.name ?? detail?.organizer?.name ?? organizer} organizes this
+						event; your changes stay in your calendar.
 					</p>
 				{/if}
 				<label class="field">
@@ -341,8 +372,11 @@
 					{#if draft.attendees.length > 0}
 						<ul class="list">
 							{#each draft.attendees as a (a)}
+								{@const known = contacts.byEmail(a)}
 								<li>
-									<span>{a}</span>
+									<span>
+										{#if known}{known.name} <span class="addr">&lt;{a}&gt;</span>{:else}{a}{/if}
+									</span>
 									{#if !invited}
 										<button
 											type="button"
@@ -364,18 +398,29 @@
 								type="email"
 								multiple
 								bind:value={guest}
+								autocomplete="off"
+								role="combobox"
 								aria-label="Add guest"
-								placeholder="name@example.com"
-								onkeydown={(e) => {
-									if (e.key === 'Enter' && guest.trim()) {
-										e.preventDefault();
-										addGuest();
-									}
-								}}
+								aria-autocomplete="list"
+								aria-expanded={guests.open}
+								aria-controls={guests.listId}
+								aria-activedescendant={guests.activeId}
+								placeholder="Name or email"
+								oninput={() => guests.input(guest)}
+								onblur={() => guests.close()}
+								onkeydown={guestKey}
 							/>
 							<button type="button" class="btn" onclick={addGuest} disabled={!guest.trim()}>
 								Add
 							</button>
+							<SuggestList
+								suggester={guests}
+								label="Guest suggestions"
+								onpick={(s) => {
+									guest = s.email;
+									addGuest();
+								}}
+							/>
 						</div>
 					{/if}
 				</fieldset>
@@ -666,8 +711,13 @@
 	}
 
 	.add {
+		position: relative;
 		display: flex;
 		gap: 8px;
+	}
+
+	.addr {
+		color: var(--muted);
 	}
 
 	.note {
