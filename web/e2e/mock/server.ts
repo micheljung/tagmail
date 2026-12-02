@@ -29,6 +29,7 @@ import {
 	resetCaldav,
 	resetCalendar
 } from './calendar.ts';
+import { contactsApi, contactsMock, resetContacts } from './contacts.ts';
 import { pushApi, pushMock, resetPush } from './push.ts';
 import { folderApi, folderMock, resetFolders } from './folders.ts';
 import { encodeIdIndex } from './idIndex.ts';
@@ -158,6 +159,12 @@ function matchesTerm(r: Row, i: number, term: string): boolean | undefined {
 		const who = term.slice(5);
 		return r.senders.some((s) => s.email.includes(who) || s.name?.toLowerCase().includes(who));
 	}
+	if (term.startsWith('to:')) {
+		const who = term.slice(3);
+		return messagesOf(r).some((m) =>
+			m.to.some((a) => a.email.includes(who) || a.name?.toLowerCase().includes(who))
+		);
+	}
 	if (!term.includes(':')) {
 		return `${r.subject} ${r.snippet}`.toLowerCase().includes(term.replace(/"/g, ''));
 	}
@@ -165,6 +172,9 @@ function matchesTerm(r: Row, i: number, term: string): boolean | undefined {
 }
 
 function matches(r: Row, i: number, query: string): boolean {
+	// `a OR b`, as the contact page searches: either side, each side ANDs its terms.
+	const sides = query.split(/\s+OR\s+/);
+	if (sides.length > 1) return sides.some((side) => matches(r, i, side));
 	for (const term of query.toLowerCase().split(/\s+/).filter(Boolean)) {
 		const negated = term.length > 1 && term.startsWith('-');
 		const hit = matchesTerm(r, i, negated ? term.slice(1) : term);
@@ -381,6 +391,7 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL) {
 	}
 	if (await pushApi(req, res, url, writeContext)) return;
 	if (await calendarApi(req, res, url, writeContext)) return;
+	if (await contactsApi(req, res, url, writeContext)) return;
 	if (await folderApi(req, res, url, writeContext)) return;
 	if (await writeApi(req, res, url, writeContext)) return;
 	if (path === '/api/mailboxes') return send(res, 200, mailboxes());
@@ -543,6 +554,7 @@ async function mock(req: IncomingMessage, res: ServerResponse, url: URL) {
 		resetWrites();
 		resetFolders();
 		resetCalendar();
+		resetContacts();
 		return send(res, 204, '');
 	}
 	if (url.pathname === '/__mock/reset' && req.method === 'POST') {
@@ -563,6 +575,7 @@ async function mock(req: IncomingMessage, res: ServerResponse, url: URL) {
 		resetWrites();
 		resetFolders();
 		resetCalendar();
+		resetContacts();
 		return send(res, 204, '');
 	}
 	if (url.pathname === '/__mock/fresh-install' && req.method === 'POST') {
@@ -576,6 +589,7 @@ async function mock(req: IncomingMessage, res: ServerResponse, url: URL) {
 	if (await accountsMock(req, res, url, writeContext)) return;
 	if (await calendarMock(req, res, url, writeContext)) return;
 	if (await pushMock(req, res, url, writeContext)) return;
+	if (await contactsMock(req, res, url, writeContext)) return;
 	return error(res, 404, 'not_found', 'no such mock hook');
 }
 

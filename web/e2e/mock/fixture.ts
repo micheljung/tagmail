@@ -148,7 +148,7 @@ export const MAILBOXES = [
 	}
 ];
 
-const PEOPLE: Address[] = [
+export const PEOPLE: Address[] = [
 	{ name: 'Maya Lindqvist', email: 'maya@lindqvist.studio' },
 	{ name: 'Jonas Albrecht', email: 'jonas.albrecht@fieldnotes.io' },
 	{ name: 'Priya Raman', email: 'priya@ramanlabs.dev' },
