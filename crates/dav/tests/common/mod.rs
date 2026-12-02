@@ -370,7 +370,8 @@ pub async fn carddav_manual_url(server: &Server, test: &str) {
 pub async fn carddav_put_get_delete_with_if_match(server: &Server, test: &str) {
     let book = server.addressbook(test).await;
     let client = server.client();
-    let href = book.join("ada.vcf").unwrap();
+    // Stalwart answers 404 to a GET of a literal `@` in a name.
+    let href = book.join("ada@x.vcf").unwrap();
     let card = vcard("ada@tagmail.test", "Ada");
     client
         .put_vcard(&href, &card, PutCondition::Create)
