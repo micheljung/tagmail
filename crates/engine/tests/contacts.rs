@@ -1,7 +1,8 @@
 //! Contacts against a real CardDAV server (Radicale or Stalwart, whose
 //! `user2` no other test uses for DAV): discovery from a manual URL with a
 //! CardDAV login, the sync of a card Tagmail did not write, and create,
-//! merged update and delete ops with their preconditions.
+//! merged update and delete ops with their preconditions, and the same
+//! writes through `/api/contacts`.
 //! `cargo test -p tagmail-engine --features carddav-tests --test contacts`;
 //! `TAGMAIL_CALDAV_ADDR` overrides the server (default Radicale's port).
 #![cfg(feature = "carddav-tests")]
@@ -11,7 +12,9 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use tagmail_api_core::ChangeFeed;
+use serde_json::{Value, json};
+use tagmail_api_core::sqlite_store::SqliteStore;
+use tagmail_api_core::{Api, ChangeFeed, Method, Request};
 use tagmail_core::ops::OpState;
 use tagmail_core::{AccountId, vcard};
 use tagmail_engine::{Engine, EngineConfig, ImapConnectorFactory, Stores};
@@ -195,6 +198,27 @@ impl Running {
         panic!("op {op_id} never finished");
     }
 
+    /// The API over the same databases, with the engine behind it.
+    async fn api(&self) -> Api<SqliteStore> {
+        let dir = self._dir.path().to_owned();
+        let (config, cache, blobs) = tokio::task::spawn_blocking(move || {
+            (
+                ConfigDb::open(&dir.join("config.db")).unwrap(),
+                CacheDb::open(&dir.join("cache.db")).unwrap(),
+                BlobStore::open(&dir.join("blobs")).unwrap(),
+            )
+        })
+        .await
+        .unwrap();
+        let store = SqliteStore::open(config, cache, blobs, &MasterKey::generate())
+            .await
+            .unwrap();
+        let engine = Arc::new(self.engine.clone());
+        Api::new(Arc::new(store), None)
+            .with_contacts(engine.clone())
+            .with_writes(engine)
+    }
+
     fn op(&self, op_id: &str, book: &str, uid: &str, kind: ContactOpKind) -> ContactOp {
         ContactOp::new(
             op_id.to_owned(),
@@ -206,6 +230,52 @@ impl Running {
             0,
         )
     }
+}
+
+async fn call(api: &Api<SqliteStore>, method: Method, path: &str, body: Value) -> (u16, Value) {
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let body = if body.is_null() {
+        Vec::new()
+    } else {
+        body.to_string().into_bytes()
+    };
+    let resp = api
+        .handle(Request {
+            method,
+            path,
+            query,
+            body: &body,
+        })
+        .await;
+    let json = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+    (resp.status, json)
+}
+
+/// The listed contact with `uid` once `check` holds for it (`None`: once
+/// it is gone).
+async fn eventually_listed(
+    api: &Api<SqliteStore>,
+    uid: &str,
+    check: impl Fn(Option<&Value>) -> bool,
+) -> Option<Value> {
+    for _ in 0..TRIES {
+        let (_, list) = call(api, Method::Get, "/api/contacts", Value::Null).await;
+        let found = list["contacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["uid"] == uid)
+            .cloned();
+        if check(found.as_ref()) {
+            return found;
+        }
+        tokio::time::sleep(STEP).await;
+    }
+    panic!("{uid} never listed as expected");
+}
+
+fn synced(c: Option<&Value>) -> bool {
+    c.is_some_and(|c| c["syncState"] == "synced")
 }
 
 #[tokio::test]
@@ -316,6 +386,64 @@ async fn contacts_round_trip_through_the_server() {
     assert_eq!(deleted.state, OpState::Done, "{:?}", deleted.error);
     assert_eq!(raw("GET", &href, &[], "").await.0, 404);
     assert!(r.cached("created@tagmail.test").await.is_none());
+
+    // The same through the API: queued, pending, then on the server.
+    let api = r.api().await;
+    let (status, written) = call(
+        &api,
+        Method::Post,
+        "/api/contacts",
+        json!({
+            "opId": "api-create",
+            "accountId": ACCOUNT.0,
+            "addressbookHref": book,
+            "given": "Api",
+            "emails": [{"value": "api@tagmail.test"}],
+        }),
+    )
+    .await;
+    assert_eq!(status, 202, "{written}");
+    assert_eq!(written["contact"]["syncState"], "pending");
+    let uid = written["contact"]["uid"].as_str().unwrap().to_owned();
+    let listed = eventually_listed(&api, &uid, synced).await.unwrap();
+    let href = format!("{book}{uid}.vcf");
+    assert_eq!(raw("GET", &href, &[], "").await.0, 200);
+    let path = format!("/api/contacts/{}", listed["id"]);
+    let (status, _) = call(
+        &api,
+        Method::Patch,
+        &path,
+        json!({"opId": "api-edit", "title": "Via API"}),
+    )
+    .await;
+    assert_eq!(status, 202);
+    eventually_listed(&api, &uid, |c| {
+        synced(c) && c.is_some_and(|c| c["title"] == "Via API")
+    })
+    .await;
+    let (status, stored) = raw("GET", &href, &[], "").await;
+    assert_eq!(status, 200);
+    assert!(
+        stored.to_ascii_uppercase().contains("TITLE:VIA API"),
+        "{stored}"
+    );
+    let (status, _) = call(
+        &api,
+        Method::Delete,
+        &format!("{path}?opId=api-delete"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 202);
+    eventually_listed(&api, &uid, |c| c.is_none()).await;
+    for _ in 0..TRIES {
+        let (_, op) = call(&api, Method::Get, "/api/ops/api-delete", Value::Null).await;
+        if op["status"] == "done" {
+            break;
+        }
+        tokio::time::sleep(STEP).await;
+    }
+    assert_eq!(raw("GET", &href, &[], "").await.0, 404);
 
     raw("DELETE", &book, &[], "").await;
     r.engine.shutdown().await;
