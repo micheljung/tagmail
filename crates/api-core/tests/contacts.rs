@@ -498,3 +498,76 @@ async fn junk_trash_and_drafts_do_not_feed_suggestions() {
         .collect();
     assert_eq!(emails, ["inbox@example.com"]);
 }
+
+/// Suggestions read the whole recent window on every keystroke; this keeps
+/// a loose bound on that (debug builds, shared CI machines).
+#[tokio::test]
+async fn suggestions_stay_fast_over_a_full_window() {
+    const MESSAGES: i64 = 5_000;
+    let dir = TempDir::new().unwrap();
+    let api = api(&dir).await;
+    api.store()
+        .cache()
+        .write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO mailbox (id, account_id, name, special_use, uidvalidity) \
+                 VALUES (1, 1, 'INBOX', NULL, 1), (2, 1, 'Trash', '\\Trash', 1);",
+            )?;
+            let mut message = tx.prepare(
+                "INSERT INTO message (id, account_id, email_id, date, from_json, to_json, cc_json) \
+                 VALUES (?1, 1, ?1, ?1, ?2, ?3, ?4)",
+            )?;
+            let mut location = tx.prepare(
+                "INSERT INTO location (mailbox_id, uid, message_id) VALUES (?1, ?2, ?2)",
+            )?;
+            let person = |i: i64| {
+                let i = i % 2_000;
+                format!(r#"{{"name":"Person {i}","email":"person{i}@example.com"}}"#)
+            };
+            for id in 1..=MESSAGES {
+                let from = format!("[{}]", person(id * 7));
+                let to = format!("[{},{}]", person(id * 13), person(id * 17));
+                let cc = format!("[{}]", person(id * 19));
+                message.execute(tagmail_store::rusqlite::params![id, from, to, cc])?;
+                location.execute(tagmail_store::rusqlite::params![1 + id % 10 / 9, id])?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    api.store()
+        .config()
+        .write(|tx| {
+            for i in 0..500 {
+                let data = tagmail_store::contacts::ContactData {
+                    display_name: Some(format!("Contact {i}")),
+                    emails: vec![tagmail_store::contacts::ContactField {
+                        value: format!("person{}@example.com", i * 3),
+                        label: None,
+                    }],
+                    ..Default::default()
+                };
+                tagmail_store::contacts::insert(tx, None, &data)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let mut best = std::time::Duration::MAX;
+    for q in ["p", "person1", "contact 4", "zzz"] {
+        let started = std::time::Instant::now();
+        let resp = call(
+            &api,
+            Method::Get,
+            &format!("/api/contacts/suggest?q={q}"),
+            Value::Null,
+        )
+        .await;
+        let took = started.elapsed();
+        assert_eq!(resp.status, 200);
+        eprintln!("suggest q={q:?}: {took:?}");
+        best = best.min(took);
+    }
+    assert!(best.as_millis() < 2_000, "suggest took {best:?}");
+}
