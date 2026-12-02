@@ -75,7 +75,7 @@
 		</li>
 	{/each}
 </ul>
-<span class="sr-only" role="status" aria-live="polite">
+<span class="sr-only" aria-live="polite">
 	{suggester.open
 		? `${suggester.items.length} ${suggester.items.length === 1 ? 'suggestion' : 'suggestions'}`
 		: ''}
