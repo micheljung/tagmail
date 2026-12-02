@@ -37,6 +37,7 @@ export { FolderSettingsStore } from './folderSettings.svelte';
 export { NavStore, isInbox, mailboxLabel } from './nav.svelte';
 export { prefs } from './prefs.svelte';
 export { theme, type ThemeChoice } from './theme.svelte';
+export { version } from './version.svelte';
 export {
 	buildTree,
 	deleteConfirmText,

@@ -68,7 +68,8 @@ import type {
 	SessionsDto,
 	StatusDto,
 	ThreadDetailDto,
-	ThreadsDto
+	ThreadsDto,
+	VersionDto
 } from '@tagmail/api-types';
 import { CSRF_HEADER, CSRF_VALUE } from './http';
 import type {
@@ -279,6 +280,10 @@ export class Api {
 
 	labels(): Promise<LabelDto[]> {
 		return this.#json<LabelDto[]>('/api/labels');
+	}
+
+	version(): Promise<VersionDto> {
+		return this.#json<VersionDto>('/api/version');
 	}
 
 	status(): Promise<StatusDto> {
