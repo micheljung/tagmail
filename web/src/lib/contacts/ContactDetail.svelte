@@ -25,7 +25,7 @@
 	const name = $derived(contact.name);
 
 	function write(email: string) {
-		composer.open({ to: [recipientOf(contact, email)] });
+		composer.open({ to: [recipientOf(contact.name, email)] });
 	}
 
 	async function copy(text: string, what: string) {

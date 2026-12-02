@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { ContactSuggestionDto } from '@tagmail/api-types';
-	import { quotedAddress } from '../contacts/contacts';
+	import { quotedAddress, recipientOf } from '../contacts/contacts';
 	import SuggestList from '../contacts/SuggestList.svelte';
 	import { Suggester } from '../contacts/suggester.svelte';
 	import { contacts } from '../stores';
@@ -42,7 +42,7 @@
 
 	function pick(s: ContactSuggestionDto) {
 		suggester.close();
-		onadd(quotedAddress({ name: s.name, email: s.email }));
+		onadd(quotedAddress(recipientOf(s.name, s.email)));
 		text = '';
 		input.focus();
 	}
@@ -132,7 +132,9 @@
 				{@attach listenKeys}
 				{onpaste}
 				oninput={() => suggester.input(text)}
-				onblur={commit}
+				onblur={() => {
+					if (!suggester.pressing) commit();
+				}}
 			/>
 		</li>
 	</ul>

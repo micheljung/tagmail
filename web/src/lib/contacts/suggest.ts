@@ -39,11 +39,16 @@ export function chosen(
 	return items[active] ?? null;
 }
 
-/** Leaves out addresses the field holds already. */
+/** Leaves out addresses the field holds already, and repeats. */
 export function withoutTaken(
 	items: readonly ContactSuggestionDto[],
 	taken: readonly string[]
 ): ContactSuggestionDto[] {
 	const skip = new Set(taken.map((e) => e.toLowerCase()));
-	return items.filter((s) => !skip.has(s.email.toLowerCase()));
+	return items.filter((s) => {
+		const key = s.email.toLowerCase();
+		if (skip.has(key)) return false;
+		skip.add(key);
+		return true;
+	});
 }

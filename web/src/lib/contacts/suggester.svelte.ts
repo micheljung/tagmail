@@ -15,6 +15,8 @@ export type SuggestFetch = (
 ) => Promise<ContactSuggestionDto[]>;
 
 let ids = 0;
+/** A press longer than this is no tap; the field may commit on blur again. */
+const PRESS_MS = 1500;
 
 /**
  * The suggestion list of one combobox: asks after a short pause, drops
@@ -29,6 +31,7 @@ export class Suggester {
 	readonly #taken: () => readonly string[];
 	readonly #delay: number;
 	#timer: ReturnType<typeof setTimeout> | undefined;
+	#pressedAt = 0;
 	#ctl: AbortController | null = null;
 
 	constructor(
@@ -77,6 +80,19 @@ export class Suggester {
 				}
 			);
 		}, this.#delay);
+	}
+
+	/** An option is being pressed: the input's blur is part of that tap, not a leave. */
+	get pressing(): boolean {
+		return Date.now() - this.#pressedAt < PRESS_MS;
+	}
+
+	press(): void {
+		this.#pressedAt = Date.now();
+	}
+
+	release(): void {
+		this.#pressedAt = 0;
 	}
 
 	move(delta: 1 | -1): void {

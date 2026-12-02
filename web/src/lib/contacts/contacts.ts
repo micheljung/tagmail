@@ -41,7 +41,9 @@ export function groupContacts(list: readonly ContactDto[]): {
 	for (const c of sorted) {
 		if (c.favorite) continue;
 		const letter = letterOf(c.name);
-		groups.set(letter, [...(groups.get(letter) ?? []), c]);
+		const group = groups.get(letter);
+		if (group) group.push(c);
+		else groups.set(letter, [c]);
 	}
 	return {
 		favorites: sorted.filter((c) => c.favorite),
@@ -90,8 +92,48 @@ export function mailQuery(emails: readonly string[]): string {
 	return emails.flatMap((e) => [`from:${e}`, `to:${e}`]).join(' OR ');
 }
 
-export function recipientOf(c: ContactDto, email: string): AddressDto {
-	return { name: c.name === email ? null : c.name, email };
+/** `name` as a recipient's display name; none when it is just the address. */
+export function recipientOf(name: string | null, email: string): AddressDto {
+	const shown = name?.trim();
+	return { name: shown && shown.toLowerCase() !== email.toLowerCase() ? shown : null, email };
+}
+
+/** What lists show, as the server computes it: display name, given and family, org, email. */
+export function contactName(
+	c: Pick<ContactDto, 'displayName' | 'given' | 'family' | 'org' | 'emails'>
+): string {
+	return (
+		c.displayName ||
+		[c.given, c.family].filter(Boolean).join(' ') ||
+		c.org ||
+		c.emails[0]?.value ||
+		''
+	);
+}
+
+/** `c` with `change` applied the way the server applies it: `''` clears, `name` follows. */
+export function patched(c: ContactDto, change: ContactPatchDto): ContactDto {
+	const out: ContactDto = { ...c };
+	for (const key of [...TEXT_FIELDS, 'birthday'] as const) {
+		const value = change[key];
+		if (value !== undefined) out[key] = value.trim() || null;
+	}
+	for (const key of ['emails', 'phones', 'addresses'] as const) {
+		const list = change[key];
+		if (list) out[key] = list.map((f) => ({ value: f.value, label: f.label ?? null }));
+	}
+	if (change.favorite !== undefined) out.favorite = change.favorite;
+	out.name = contactName(out);
+	return out;
+}
+
+/** The fields of `c` that `change` touches, to put back when it fails. */
+export function undoOf(c: ContactDto, change: ContactPatchDto): ContactPatchDto {
+	const out: Record<string, unknown> = {};
+	for (const key of Object.keys(change) as (keyof ContactPatchDto)[]) {
+		out[key] = c[key] ?? '';
+	}
+	return out;
 }
 
 export interface FieldRow {
@@ -263,11 +305,6 @@ export function patchOf(form: ContactForm, c: ContactDto): ContactPatchDto {
 		if (!sameFields(rows, c[key])) out[key] = rows;
 	}
 	return out;
-}
-
-/** A contact's fields as `POST /api/contacts` takes them, to undo a delete. */
-export function newContactCopy(c: ContactDto): NewContactDto {
-	return newContactOf(formOf(c));
 }
 
 /** `"Name" <address>`, safe to add to a recipient field whatever the name holds. */

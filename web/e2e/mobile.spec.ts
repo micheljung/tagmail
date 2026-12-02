@@ -148,6 +148,21 @@ test('compose opens as a full-screen sheet', async ({ page }) => {
 	await expectTouchSize(sheet.getByRole('button', { name: 'Save and close' }));
 });
 
+test('a tapped recipient suggestion goes in whole, not the typed text', async ({ page }) => {
+	await openInbox(page);
+	await page.getByRole('button', { name: 'Menu', exact: true }).tap();
+	await page.getByRole('button', { name: 'Compose' }).tap();
+	const sheet = page.getByRole('region', { name: /^Compose/ });
+	const to = sheet.getByRole('combobox', { name: 'To recipients' });
+	await to.pressSequentially('pri');
+	const option = sheet.getByRole('option', { name: /Priya Raman/ });
+	await expectTouchSize(option);
+	await option.tap();
+	await expect(sheet.locator('.chip')).toHaveText([/Priya Raman/]);
+	await expect(to).toHaveValue('');
+	await expect(sheet.getByRole('listbox', { name: 'To suggestions' })).toBeHidden();
+});
+
 test('a contact opens full screen and its back button returns to the list', async ({ page }) => {
 	await signIn(page);
 	await page.goto('/contacts');

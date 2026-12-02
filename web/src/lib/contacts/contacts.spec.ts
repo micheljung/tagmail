@@ -10,11 +10,14 @@ import {
 	letterOf,
 	mailQuery,
 	matchesQuery,
-	newContactCopy,
 	newContactFrom,
 	newContactOf,
 	parseBirthday,
 	patchOf,
+	patched,
+	quotedAddress,
+	recipientOf,
+	undoOf,
 	problemOf,
 	splitName
 } from './contacts';
@@ -179,13 +182,18 @@ describe('the contact form', () => {
 		});
 	});
 
-	it('copies a contact to bring it back after a delete', () => {
-		expect(newContactCopy(ana)).toMatchObject({
-			given: 'Ana',
-			org: 'Sousa & Filhos',
-			birthday: '--05-01',
-			emails: [{ value: 'ana@sousa.family', label: 'home' }]
+	it('applies a change as the server does and can undo just that change', () => {
+		const change = { org: '', displayName: 'Ana S.', phones: [{ value: '+1' }] };
+		const after = patched(ana, change);
+		expect(after).toMatchObject({
+			org: null,
+			displayName: 'Ana S.',
+			name: 'Ana S.',
+			phones: [{ value: '+1', label: null }]
 		});
+		const undo = undoOf(ana, change);
+		expect(undo).toEqual({ org: 'Sousa & Filhos', displayName: '', phones: [] });
+		expect(patched(after, undo)).toEqual(ana);
 	});
 
 	it('names the field that blocks saving', () => {
@@ -212,5 +220,13 @@ describe('mailQuery', () => {
 		expect(mailQuery(['a@x.ch', 'b@y.ch'])).toBe(
 			'from:a@x.ch OR to:a@x.ch OR from:b@y.ch OR to:b@y.ch'
 		);
+	});
+});
+
+describe('recipients from suggestions', () => {
+	it('drops a name that is only the address and quotes the rest', () => {
+		expect(quotedAddress(recipientOf('x@y.ch', 'X@y.ch'))).toBe('X@y.ch');
+		expect(quotedAddress(recipientOf('Lee, Mary', 'm@y.ch'))).toBe('"Lee, Mary" <m@y.ch>');
+		expect(quotedAddress(recipientOf(null, 'm@y.ch'))).toBe('m@y.ch');
 	});
 });
