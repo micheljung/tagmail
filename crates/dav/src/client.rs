@@ -14,12 +14,12 @@ use crate::error::{DavError, Result, UidConflictKind};
 use crate::host::{host_allowed, url_host};
 use crate::href::{normalize_href, same_resource, strict_path};
 use crate::model::{
-    CalendarInfo, ClientOptions, MultigetItem, PutCondition, Resource, ResourceRef, SyncPage,
-    UidMatch,
+    AddressBookInfo, CalendarInfo, ClientOptions, MultigetItem, PutCondition, Resource,
+    ResourceRef, SyncPage, UidMatch,
 };
 use crate::xml::{self, MsResponse, Ns, Props, is_success, xml_text};
 
-/// Hrefs per `calendar-multiget` request.
+/// Hrefs per `calendar-multiget` or `addressbook-multiget` request.
 pub const MULTIGET_BATCH: usize = 50;
 pub(crate) const MAX_REDIRECTS: usize = 5;
 const MAX_MULTISTATUS_BYTES: usize = 256 * 1024 * 1024;
@@ -32,8 +32,33 @@ const USER_AGENT: &str = concat!("tagmail/", env!("CARGO_PKG_VERSION"));
 const SYNC_COLLECTION: &str = "sync-collection";
 const CONTENT_XML: &str = "application/xml; charset=utf-8";
 const CONTENT_ICS: &str = "text/calendar; charset=utf-8";
+const CONTENT_VCARD: &str = "text/vcard; charset=utf-8";
 const COMPONENT_EVENT: &str = "VEVENT";
-const XMLNS: &str = r#"xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/" xmlns:ic="http://apple.com/ns/ical/""#;
+const XMLNS: &str = r#"xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:card="urn:ietf:params:xml:ns:carddav" xmlns:cs="http://calendarserver.org/ns/" xmlns:ic="http://apple.com/ns/ical/""#;
+
+/// Which object type a multiget or PUT carries.
+#[derive(Clone, Copy)]
+enum Objects {
+    Calendar,
+    Vcard,
+}
+
+impl Objects {
+    /// The multiget report element and its data property.
+    fn multiget(self) -> (&'static str, &'static str) {
+        match self {
+            Objects::Calendar => ("c:calendar-multiget", "c:calendar-data"),
+            Objects::Vcard => ("card:addressbook-multiget", "card:address-data"),
+        }
+    }
+
+    fn content_type(self) -> &'static str {
+        match self {
+            Objects::Calendar => CONTENT_ICS,
+            Objects::Vcard => CONTENT_VCARD,
+        }
+    }
+}
 
 fn propfind_method() -> Method {
     Method::from_bytes(b"PROPFIND").expect("valid method")
@@ -105,7 +130,7 @@ impl Req {
     }
 }
 
-/// A CalDAV client bound to one account. Every request, and every redirect
+/// A CalDAV/CardDAV client bound to one account. Every request, and every redirect
 /// hop, must stay on the confirmed host or its registrable domain.
 #[derive(Clone)]
 pub struct Client {
@@ -329,6 +354,37 @@ impl Client {
             })
     }
 
+    /// The address books in `home` (RFC 6352 §6.2.1).
+    pub async fn list_addressbooks(&self, home: &Url) -> Result<Vec<AddressBookInfo>> {
+        let (_, responses) = self
+            .propfind_all(Req::propfind(home, Depth::One, ADDRESSBOOK_PROPS))
+            .await?;
+        Ok(responses
+            .into_iter()
+            .filter(|(href, r)| {
+                !same_resource(href, home)
+                    && r.status.is_none_or(is_success)
+                    && r.props.has_type(Ns::CardDav, "addressbook")
+            })
+            .map(|(href, r)| addressbook_info(href, r.props))
+            .collect())
+    }
+
+    /// One address book's own properties, including its CTag and sync
+    /// token when the server has them.
+    pub async fn addressbook_state(&self, addressbook: &Url) -> Result<AddressBookInfo> {
+        let (_, responses) = self
+            .propfind_all(Req::propfind(addressbook, Depth::Zero, ADDRESSBOOK_PROPS))
+            .await?;
+        responses
+            .into_iter()
+            .find(|(href, _)| same_resource(href, addressbook))
+            .map(|(href, r)| addressbook_info(href, r.props))
+            .ok_or_else(|| DavError::NotFound {
+                url: addressbook.clone(),
+            })
+    }
+
     /// RFC 6578 `sync-collection`. `token: None` is the initial sync.
     pub async fn sync_collection(&self, calendar: &Url, token: Option<&str>) -> Result<SyncPage> {
         if self.env.report_disabled(SYNC_COLLECTION) {
@@ -414,16 +470,43 @@ impl Client {
 
     /// `calendar-multiget` in batches of [`MULTIGET_BATCH`].
     pub async fn multiget(&self, calendar: &Url, hrefs: &[Url]) -> Result<Vec<MultigetItem>> {
+        self.multiget_objects(calendar, hrefs, Objects::Calendar)
+            .await
+    }
+
+    /// `addressbook-multiget` (RFC 6352 §8.7) in batches of
+    /// [`MULTIGET_BATCH`].
+    pub async fn addressbook_multiget(
+        &self,
+        addressbook: &Url,
+        hrefs: &[Url],
+    ) -> Result<Vec<MultigetItem>> {
+        self.multiget_objects(addressbook, hrefs, Objects::Vcard)
+            .await
+    }
+
+    async fn multiget_objects(
+        &self,
+        collection: &Url,
+        hrefs: &[Url],
+        objects: Objects,
+    ) -> Result<Vec<MultigetItem>> {
+        let (report, data) = objects.multiget();
         let mut out = Vec::with_capacity(hrefs.len());
         for batch in hrefs.chunks(MULTIGET_BATCH) {
             let refs: String = batch
                 .iter()
-                .map(|h| format!("<d:href>{}</d:href>", xml_text(&request_href(calendar, h))))
+                .map(|h| {
+                    format!(
+                        "<d:href>{}</d:href>",
+                        xml_text(&request_href(collection, h))
+                    )
+                })
                 .collect();
             let body = format!(
-                r#"<?xml version="1.0" encoding="utf-8"?><c:calendar-multiget {XMLNS}><d:prop><d:getetag/><c:calendar-data/></d:prop>{refs}</c:calendar-multiget>"#
+                r#"<?xml version="1.0" encoding="utf-8"?><{report} {XMLNS}><d:prop><d:getetag/><{data}/></d:prop>{refs}</{report}>"#
             );
-            let req = Req::new(report_method(), calendar)
+            let req = Req::new(report_method(), collection)
                 .depth(Depth::One)
                 .xml(body);
             let (response, base) = self.send_ok(req).await?;
@@ -432,7 +515,7 @@ impl Client {
                 for href in &r.hrefs {
                     answered.push(normalize_href(base, href)?);
                 }
-                if let Some(item) = multiget_item(base, r)? {
+                if let Some(item) = multiget_item(base, r, objects)? {
                     out.push(item);
                 }
                 Ok(())
@@ -458,15 +541,39 @@ impl Client {
         })
     }
 
-    /// Writes an object; returns the new ETag when the server sends one.
+    /// Writes a calendar object; returns the new ETag when the server
+    /// sends one.
     pub async fn put(
         &self,
         href: &Url,
         ics: &str,
         condition: PutCondition,
     ) -> Result<Option<String>> {
+        self.put_object(href, ics, condition, Objects::Calendar)
+            .await
+    }
+
+    /// Writes a vCard (`text/vcard`); returns the new ETag when the server
+    /// sends one.
+    pub async fn put_vcard(
+        &self,
+        href: &Url,
+        vcard: &str,
+        condition: PutCondition,
+    ) -> Result<Option<String>> {
+        self.put_object(href, vcard, condition, Objects::Vcard)
+            .await
+    }
+
+    async fn put_object(
+        &self,
+        href: &Url,
+        data: &str,
+        condition: PutCondition,
+        objects: Objects,
+    ) -> Result<Option<String>> {
         let mut req = Req::new(Method::PUT, href);
-        req.body = Some((ics.to_owned(), CONTENT_ICS));
+        req.body = Some((data.to_owned(), objects.content_type()));
         let req = match &condition {
             PutCondition::Create => req.header(header::IF_NONE_MATCH, "*")?,
             PutCondition::IfMatch(etag) => req.header(header::IF_MATCH, etag)?,
@@ -570,7 +677,20 @@ fn calendar_info(href: Url, props: Props) -> CalendarInfo {
     }
 }
 
-fn multiget_item(base: &Url, r: MsResponse) -> Result<Option<MultigetItem>> {
+const ADDRESSBOOK_PROPS: &str =
+    "<d:resourcetype/><d:displayname/><cs:getctag/><d:sync-token/><d:supported-report-set/>";
+
+fn addressbook_info(href: Url, props: Props) -> AddressBookInfo {
+    AddressBookInfo {
+        href,
+        supports_sync_collection: props.has_report(SYNC_COLLECTION),
+        display_name: props.display_name,
+        ctag: props.ctag,
+        sync_token: props.sync_token,
+    }
+}
+
+fn multiget_item(base: &Url, r: MsResponse, objects: Objects) -> Result<Option<MultigetItem>> {
     let Some(href) = r.hrefs.first() else {
         return Ok(None);
     };
@@ -578,7 +698,11 @@ fn multiget_item(base: &Url, r: MsResponse) -> Result<Option<MultigetItem>> {
     if r.status.is_some_and(|s| !is_success(s)) {
         return Ok(Some(MultigetItem::Missing(href)));
     }
-    Ok(Some(match r.props.calendar_data {
+    let data = match objects {
+        Objects::Calendar => r.props.calendar_data,
+        Objects::Vcard => r.props.address_data,
+    };
+    Ok(Some(match data {
         Some(data) => MultigetItem::Found(Resource {
             href,
             etag: r.props.etag,
@@ -653,7 +777,7 @@ pub(crate) async fn check_status(response: Response, url: &Url) -> Result<Respon
             for condition in xml::parse_error_body(&body) {
                 let kind = match (condition.name.ns, condition.name.local.as_str()) {
                     (Ns::Dav, "valid-sync-token") => return Err(DavError::InvalidSyncToken),
-                    (Ns::CalDav, "no-uid-conflict") => UidConflictKind::NoUidConflict,
+                    (Ns::CalDav | Ns::CardDav, "no-uid-conflict") => UidConflictKind::NoUidConflict,
                     (Ns::CalDav, "unique-scheduling-object-resource") => {
                         UidConflictKind::UniqueSchedulingObjectResource
                     }

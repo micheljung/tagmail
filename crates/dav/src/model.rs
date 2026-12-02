@@ -32,9 +32,11 @@ pub struct DiscoveryTarget<'a> {
     pub confirmed_host: Option<&'a str>,
 }
 
+/// What discovery found: a CalDAV account by default, or
+/// [`DiscoveredAddressBooks`] from [`crate::discover_carddav`].
 #[derive(Debug, Clone)]
-pub enum Discovery {
-    Found(Box<DiscoveredAccount>),
+pub enum Discovery<A = DiscoveredAccount> {
+    Found(Box<A>),
     /// The server lives under a registrable domain other than the IMAP
     /// host's; nothing authenticated was sent.
     NeedsConfirmation {
@@ -52,6 +54,29 @@ pub struct DiscoveredAccount {
     pub home: Url,
     pub scheduling: Scheduling,
     pub calendars: Vec<CalendarInfo>,
+}
+
+/// A CardDAV account (RFC 6352 §7): its address books in the
+/// `addressbook-home-set`.
+#[derive(Debug, Clone)]
+pub struct DiscoveredAddressBooks {
+    /// The host credentials are anchored to (`carddav.confirmed_host`).
+    pub host: String,
+    pub context_url: Url,
+    pub principal: Url,
+    pub home: Url,
+    /// `addressbook` in the home's `DAV` header (RFC 6352 §6.1).
+    pub addressbook_access: bool,
+    pub addressbooks: Vec<AddressBookInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressBookInfo {
+    pub href: Url,
+    pub display_name: Option<String>,
+    pub ctag: Option<String>,
+    pub sync_token: Option<String>,
+    pub supports_sync_collection: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

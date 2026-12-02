@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns" xmlns:card="urn:ietf:params:xml:ns:carddav" xmlns:cs="http://calendarserver.org/ns/">
+ <d:response>
+  <d:href>/rpc/addressbooks/petition@micheljung.ch/turba~Hk3qZ8wLs0Pa_b1XcE7d2Mq/20261102101500.Ab3dE9f2@micheljung.ch.vcf</d:href>
+  <d:propstat>
+   <d:prop>
+    <d:getetag>"c41f5a"</d:getetag>
+    <card:address-data>BEGIN:VCARD&#13;
+VERSION:3.0&#13;
+FN:Ada Lovelace&#13;
+N:Lovelace;Ada;;;&#13;
+EMAIL;TYPE=INTERNET;TYPE=WORK:ada@example.com&#13;
+ORG:Analytical Engines &amp; Co.&#13;
+UID:20261102101500.Ab3dE9f2@micheljung.ch&#13;
+END:VCARD&#13;
+</card:address-data>
+   </d:prop>
+   <d:status>HTTP/1.1 200 OK</d:status>
+  </d:propstat>
+ </d:response>
+ <d:response>
+  <d:href>/rpc/addressbooks/petition@micheljung.ch/turba~Hk3qZ8wLs0Pa_b1XcE7d2Mq/20261103080000.Zz9yX8w7@micheljung.ch.vcf</d:href>
+  <d:propstat>
+   <d:prop><d:getetag/><card:address-data/></d:prop>
+   <d:status>HTTP/1.1 404 Not Found</d:status>
+  </d:propstat>
+ </d:response>
+</d:multistatus>

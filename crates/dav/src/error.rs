@@ -1,7 +1,8 @@
 use url::Url;
 
-/// Which CalDAV precondition rejected a write because another resource
-/// already holds the UID (RFC 4791 §5.3.2.1, RFC 6638 §3.2.4.1).
+/// Which precondition rejected a write because another resource already
+/// holds the UID (RFC 4791 §5.3.2.1, RFC 6352 §6.3.2.1, RFC 6638
+/// §3.2.4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UidConflictKind {
     NoUidConflict,
@@ -47,6 +48,8 @@ pub enum DavError {
     ReportUnsupported(&'static str),
     #[error("no CalDAV calendar home found")]
     NoCalendarHome,
+    #[error("no CardDAV address book home found")]
+    NoAddressBookHome,
     #[error("no CalDAV server found")]
     NotDiscovered,
     #[error("invalid CalDAV client configuration: {0}")]

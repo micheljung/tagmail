@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns" xmlns:card="urn:ietf:params:xml:ns:carddav" xmlns:cs="http://calendarserver.org/ns/">
+ <d:response>
+  <d:href>/rpc/principals/petition@micheljung.ch/</d:href>
+  <d:propstat>
+   <d:prop>
+    <card:addressbook-home-set>
+     <d:href>/rpc/addressbooks/petition@micheljung.ch/</d:href>
+    </card:addressbook-home-set>
+   </d:prop>
+   <d:status>HTTP/1.1 200 OK</d:status>
+  </d:propstat>
+ </d:response>
+</d:multistatus>
