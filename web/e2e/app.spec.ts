@@ -157,3 +157,10 @@ test('clicking a row while others are ticked still opens the thread', async ({ p
 	expect(await page.evaluate(() => history.length)).toBe(before + 1);
 	expect(await page.evaluate(() => JSON.stringify(history.state))).not.toContain('selection');
 });
+
+test('the nav rail shows the server version', async ({ page }) => {
+	await openInbox(page);
+	const version = page.locator('.version');
+	await expect(version).toHaveText('v0.6.0');
+	await expect(version).toHaveAttribute('title', /API 1\.4/);
+});

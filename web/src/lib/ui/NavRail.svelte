@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { page } from '$app/state';
-	import { onDestroy } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { calendarColor, swatchValue } from '../calendar/views';
 	import { bookName } from '../contacts/contacts';
@@ -23,6 +23,7 @@
 		toasts
 	} from '../stores';
 	import { LabelJobs } from '../stores/labelJobs.svelte';
+	import { version } from '../stores/version.svelte';
 	import type { AddressBookDto, CalendarDto, LabelDto } from '@tagmail/api-types';
 	import { desktop } from '../desktop/desktop.svelte';
 	import { ApiError, api, isDesktop, type MailboxDto } from '../transport';
@@ -137,6 +138,7 @@
 	const labelJobs = new LabelJobs(api, nav, (text) => toasts.show(text, { tone: 'error' }));
 	let stopJobs: (() => void) | null = null;
 	onDestroy(() => stopJobs?.());
+	onMount(() => void version.load(() => api.version()));
 
 	async function refreshJobs(): Promise<void> {
 		if (stopJobs) await labelJobs.load();
@@ -581,6 +583,14 @@
 			{/if}
 		</li>
 	</ul>
+	{#if version.info}
+		<p
+			class="version"
+			title="Server v{version.info.server}, API {version.info.api.major}.{version.info.api.minor}"
+		>
+			v{version.info.server}
+		</p>
+	{/if}
 
 	<dialog
 		bind:this={actionDialog}
@@ -978,6 +988,12 @@
 		margin: 4px 16px;
 		color: var(--faint);
 		font-size: 13px;
+	}
+
+	.version {
+		margin: 8px 0 0 10px;
+		color: var(--faint);
+		font-size: 12px;
 	}
 
 	.footer {

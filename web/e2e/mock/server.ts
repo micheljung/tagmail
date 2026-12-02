@@ -376,6 +376,14 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL) {
 		res.setHeader('set-cookie', `${COOKIE}=; Max-Age=0; Path=/`);
 		return send(res, 204, '');
 	}
+	if (path === '/api/version') {
+		return send(res, 200, {
+			api: { major: 1, minor: 4 },
+			minClient: { major: 1, minor: 0 },
+			server: '0.6.0',
+			features: []
+		});
+	}
 	if (path === '/api/status' && syncMode === 'engine-error') {
 		return statusWithEngineError(req, res, url);
 	}
