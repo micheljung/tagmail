@@ -23,6 +23,7 @@ fn server() -> Server {
         user: USER,
         password: PASSWORD,
         home: format!("/dav/cal/{USER}/"),
+        card_home: format!("/dav/card/{USER}/"),
     }
 }
 
@@ -125,4 +126,22 @@ async fn no_uid_conflict() {
         .unwrap()
         .unwrap();
     assert!(tagmail_dav::same_resource(&found.resource.href, &original));
+}
+
+#[tokio::test]
+async fn carddav_manual_url() {
+    let server = server();
+    common::carddav_manual_url(&server, "card_manual_url").await;
+}
+
+#[tokio::test]
+async fn carddav_put_get_delete_with_if_match() {
+    let server = server();
+    common::carddav_put_get_delete_with_if_match(&server, "card_put_get_delete").await;
+}
+
+#[tokio::test]
+async fn carddav_etag_listing_and_multiget() {
+    let server = server();
+    common::carddav_etag_listing_and_multiget(&server, "card_etag_listing").await;
 }

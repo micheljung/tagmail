@@ -8,6 +8,7 @@ use crate::error::{DavError, Result};
 
 const NS_DAV: &str = "DAV:";
 const NS_CALDAV: &str = "urn:ietf:params:xml:ns:caldav";
+const NS_CARDDAV: &str = "urn:ietf:params:xml:ns:carddav";
 const NS_CALSERVER: &str = "http://calendarserver.org/ns/";
 const NS_APPLE: &str = "http://apple.com/ns/ical/";
 const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
@@ -23,6 +24,7 @@ const DEPTH_REPORT_NAME: usize = 8;
 pub(crate) enum Ns {
     Dav,
     CalDav,
+    CardDav,
     CalServer,
     Apple,
     Other,
@@ -45,6 +47,7 @@ impl Name {
 pub(crate) struct Props {
     pub current_user_principal: Option<String>,
     pub calendar_home_set: Vec<String>,
+    pub addressbook_home_set: Vec<String>,
     pub schedule_inbox: Option<String>,
     pub schedule_outbox: Option<String>,
     pub resource_types: Vec<Name>,
@@ -54,6 +57,7 @@ pub(crate) struct Props {
     pub sync_token: Option<String>,
     pub etag: Option<String>,
     pub calendar_data: Option<String>,
+    pub address_data: Option<String>,
     pub reports: Vec<Name>,
     pub components: Vec<String>,
 }
@@ -70,6 +74,7 @@ impl Props {
             other.current_user_principal,
         );
         self.calendar_home_set.extend(other.calendar_home_set);
+        self.addressbook_home_set.extend(other.addressbook_home_set);
         take(&mut self.schedule_inbox, other.schedule_inbox);
         take(&mut self.schedule_outbox, other.schedule_outbox);
         self.resource_types.extend(other.resource_types);
@@ -79,6 +84,7 @@ impl Props {
         take(&mut self.sync_token, other.sync_token);
         take(&mut self.etag, other.etag);
         take(&mut self.calendar_data, other.calendar_data);
+        take(&mut self.address_data, other.address_data);
         self.reports.extend(other.reports);
         self.components.extend(other.components);
     }
@@ -90,7 +96,7 @@ impl Props {
     pub fn has_report(&self, local: &str) -> bool {
         self.reports
             .iter()
-            .any(|r| matches!(r.ns, Ns::Dav | Ns::CalDav) && r.local == local)
+            .any(|r| matches!(r.ns, Ns::Dav | Ns::CalDav | Ns::CardDav) && r.local == local)
     }
 }
 
@@ -190,6 +196,7 @@ fn classify(ns: &ResolveResult<'_>) -> Ns {
         ResolveResult::Bound(n) => match n.as_ref() {
             NS_DAV => Ns::Dav,
             NS_CALDAV => Ns::CalDav,
+            NS_CARDDAV => Ns::CardDav,
             NS_CALSERVER => Ns::CalServer,
             NS_APPLE => Ns::Apple,
             _ => Ns::Other,
@@ -332,6 +339,12 @@ where
                 }
                 return Ok(());
             }
+            (Ns::CardDav, "address-data") => {
+                if !text.trim().is_empty() {
+                    p.address_data = Some(text.to_owned());
+                }
+                return Ok(());
+            }
             _ => return Ok(()),
         };
         *slot = non_empty(text);
@@ -346,6 +359,7 @@ where
         match (property.ns, property.local.as_str()) {
             (Ns::Dav, "current-user-principal") => p.current_user_principal = Some(href),
             (Ns::CalDav, "calendar-home-set") => p.calendar_home_set.push(href),
+            (Ns::CardDav, "addressbook-home-set") => p.addressbook_home_set.push(href),
             (Ns::CalDav, "schedule-inbox-URL") => p.schedule_inbox = Some(href),
             (Ns::CalDav, "schedule-outbox-URL") => p.schedule_outbox = Some(href),
             _ => {}
@@ -505,6 +519,31 @@ mod tests {
             r[0].props.calendar_data.as_deref(),
             Some("BEGIN:VCALENDAR\nEND:VCALENDAR\n")
         );
+    }
+
+    #[tokio::test]
+    async fn carddav_properties() {
+        let xml = r#"<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">
+ <d:response><d:href>/p/</d:href><d:propstat><d:prop>
+  <card:addressbook-home-set><d:href>/ab/me/</d:href></card:addressbook-home-set>
+  <d:resourcetype><d:collection/><card:addressbook/></d:resourcetype>
+  <d:supported-report-set><d:supported-report><d:report><card:addressbook-multiget/></d:report></d:supported-report></d:supported-report-set>
+  <card:address-data>BEGIN:VCARD&#13;
+FN:A &amp; B&#13;
+END:VCARD&#13;
+</card:address-data>
+ </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>"#;
+        let (r, _) = parse(xml).await;
+        let p = &r[0].props;
+        assert_eq!(p.addressbook_home_set, vec!["/ab/me/"]);
+        assert!(p.has_type(Ns::CardDav, "addressbook"));
+        assert!(p.has_report("addressbook-multiget"));
+        assert_eq!(
+            p.address_data.as_deref(),
+            Some("BEGIN:VCARD\r\nFN:A & B\r\nEND:VCARD\r\n")
+        );
+        assert_eq!(p.calendar_data, None);
     }
 
     #[tokio::test]

@@ -1,0 +1,2 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<D:error xmlns:D="DAV:" xmlns:B="urn:ietf:params:xml:ns:carddav"><B:no-uid-conflict><D:href>/dav/card/user1/default/original.vcf</D:href></B:no-uid-conflict></D:error>

@@ -1,5 +1,6 @@
-//! Shared real-server CalDAV checks for `radicale.rs` and `stalwart.rs`.
-//! Each test owns one calendar collection, `dav-<test>`, recreated first.
+//! Shared real-server CalDAV and CardDAV checks for `radicale.rs` and
+//! `stalwart.rs`. Each test owns one calendar or address book collection,
+//! `dav-<test>`, recreated first.
 
 #![allow(dead_code, reason = "each server suite uses a subset")]
 
@@ -13,6 +14,7 @@ use tagmail_dav::{
 use url::Url;
 
 const MKCALENDAR_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?><c:mkcalendar xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:set><d:prop><c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set></d:prop></d:set></c:mkcalendar>"#;
+const MKCOL_ADDRESSBOOK_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?><d:mkcol xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav"><d:set><d:prop><d:resourcetype><d:collection/><card:addressbook/></d:resourcetype></d:prop></d:set></d:mkcol>"#;
 const HOST: &str = "127.0.0.1";
 
 pub struct Server {
@@ -20,6 +22,8 @@ pub struct Server {
     pub user: &'static str,
     pub password: &'static str,
     pub home: String,
+    /// The `addressbook-home-set`.
+    pub card_home: String,
 }
 
 impl Server {
@@ -57,10 +61,18 @@ impl Server {
 
     /// An empty calendar collection named after `test`.
     pub async fn calendar(&self, test: &str) -> Url {
-        let url = self
-            .base()
-            .join(&format!("{}dav-{test}/", self.home))
-            .unwrap();
+        self.collection(&self.home, test, "MKCALENDAR", MKCALENDAR_BODY)
+            .await
+    }
+
+    /// An empty address book named after `test` (RFC 5689 extended MKCOL).
+    pub async fn addressbook(&self, test: &str) -> Url {
+        self.collection(&self.card_home, test, "MKCOL", MKCOL_ADDRESSBOOK_BODY)
+            .await
+    }
+
+    async fn collection(&self, home: &str, test: &str, method: &str, body: &str) -> Url {
+        let url = self.base().join(&format!("{home}dav-{test}/")).unwrap();
         let http = reqwest::Client::builder()
             .tls_backend_preconfigured(self.options().tls)
             .build()
@@ -71,16 +83,16 @@ impl Server {
             .await
             .unwrap();
         let created = http
-            .request(Method::from_bytes(b"MKCALENDAR").unwrap(), url.clone())
+            .request(Method::from_bytes(method.as_bytes()).unwrap(), url.clone())
             .basic_auth(self.user, Some(self.password))
             .header("content-type", "application/xml; charset=utf-8")
-            .body(MKCALENDAR_BODY)
+            .body(body.to_owned())
             .send()
             .await
             .unwrap();
         assert!(
             created.status().is_success(),
-            "MKCALENDAR {url}: {}",
+            "{method} {url}: {}",
             created.status()
         );
         url
@@ -322,5 +334,119 @@ pub async fn sync_collection_incremental(server: &Server, test: &str, unknown: U
                 "{page:?}"
             );
         }
+    }
+}
+
+pub fn vcard(uid: &str, name: &str) -> String {
+    format!(
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\nFN:{name}\r\nN:{name};;;;\r\nEMAIL;TYPE=INTERNET:{uid}\r\nEND:VCARD\r\n"
+    )
+}
+
+pub async fn carddav_manual_url(server: &Server, test: &str) {
+    let book = server.addressbook(test).await;
+    let manual = server.base();
+    let target = DiscoveryTarget {
+        manual_url: Some(&manual),
+        ..server.target()
+    };
+    let found = tagmail_dav::discover_carddav(target, &server.options(), &DiscoveryEnv::system())
+        .await
+        .unwrap();
+    let Discovery::Found(account) = found else {
+        panic!("expected Found, got {found:?}");
+    };
+    assert_eq!(account.home.path(), server.card_home);
+    assert!(
+        account
+            .addressbooks
+            .iter()
+            .any(|b| tagmail_dav::same_resource(&b.href, &book)),
+        "{book} not in {:?}",
+        account.addressbooks
+    );
+}
+
+pub async fn carddav_put_get_delete_with_if_match(server: &Server, test: &str) {
+    let book = server.addressbook(test).await;
+    let client = server.client();
+    let href = book.join("ada.vcf").unwrap();
+    let card = vcard("ada@tagmail.test", "Ada");
+    client
+        .put_vcard(&href, &card, PutCondition::Create)
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.put_vcard(&href, &card, PutCondition::Create).await,
+        Err(DavError::PreconditionFailed)
+    ));
+    let stored = client.get(&href).await.unwrap();
+    assert!(stored.data.contains("FN:Ada"), "{}", stored.data);
+    let etag = stored.etag.expect("ETag on GET");
+    client
+        .put_vcard(
+            &href,
+            &vcard("ada@tagmail.test", "Ada Lovelace"),
+            PutCondition::IfMatch(etag.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        client
+            .put_vcard(&href, &card, PutCondition::IfMatch(etag.clone()))
+            .await,
+        Err(DavError::PreconditionFailed)
+    ));
+    let current = client.get(&href).await.unwrap();
+    assert!(current.data.contains("FN:Ada Lovelace"));
+    assert!(matches!(
+        client.delete(&href, Some(&etag), true).await,
+        Err(DavError::PreconditionFailed)
+    ));
+    client
+        .delete(&href, current.etag.as_deref(), true)
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.get(&href).await,
+        Err(DavError::NotFound { .. })
+    ));
+}
+
+pub async fn carddav_etag_listing_and_multiget(server: &Server, test: &str) {
+    let book = server.addressbook(test).await;
+    let client = server.client();
+    let mut hrefs = Vec::new();
+    for i in 0..3 {
+        let href = book.join(&format!("card-{i}@x.vcf")).unwrap();
+        client
+            .put_vcard(
+                &href,
+                &vcard(&format!("card-{i}@tagmail.test"), &format!("Person {i}")),
+                PutCondition::Create,
+            )
+            .await
+            .unwrap();
+        hrefs.push(href);
+    }
+    let state = client.addressbook_state(&book).await.unwrap();
+    assert!(tagmail_dav::same_resource(&state.href, &book));
+    let listed = client.list_etags(&book).await.unwrap();
+    assert_eq!(listed.len(), 3, "{listed:?}");
+    let mut wanted: Vec<Url> = listed.iter().map(|r| r.href.clone()).collect();
+    wanted.push(book.join("missing.vcf").unwrap());
+    let items = client.addressbook_multiget(&book, &wanted).await.unwrap();
+    let found: Vec<_> = items
+        .iter()
+        .filter_map(|i| match i {
+            MultigetItem::Found(r) => Some(r),
+            MultigetItem::Missing(_) => None,
+        })
+        .collect();
+    assert_eq!(found.len(), 3, "{items:?}");
+    for r in &found {
+        assert!(r.data.contains("BEGIN:VCARD"));
+        let etag = &listed.iter().find(|l| l.href == r.href).unwrap().etag;
+        assert_eq!(&r.etag, etag);
     }
 }
