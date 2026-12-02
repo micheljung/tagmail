@@ -102,6 +102,33 @@ describe('upcoming events of a contact', () => {
 		]);
 	});
 
+	it('stops reading guests once the nearest events are found', async () => {
+		const now = 1_000 * DAY;
+		const many = Array.from({ length: 12 }, (_, i) => instance(`e${i}.ics`, now + (i + 1) * DAY));
+		const detailFor = vi.fn(() => Promise.resolve(detail('ana@sousa.family', [])));
+		const found = await upcomingWith(
+			['ana@sousa.family'],
+			now,
+			{ events: (from) => Promise.resolve(from === now ? many : []), detail: detailFor },
+			new AbortController().signal,
+			1
+		);
+		expect(found.map((e) => e.href)).toEqual(['e0.ics']);
+		expect(detailFor.mock.calls.length).toBeLessThanOrEqual(4);
+	});
+
+	it('gives up when the contact page closes', async () => {
+		const ctl = new AbortController();
+		const source: UpcomingSource = {
+			events: () => Promise.resolve([instance('a.ics', 2 * DAY)]),
+			detail: () => {
+				ctl.abort();
+				return Promise.resolve(detail(null, []));
+			}
+		};
+		await expect(upcomingWith(['a@b.ch'], DAY, source, ctl.signal)).rejects.toThrow('aborted');
+	});
+
 	it('asks nothing for a contact without an address', async () => {
 		const events = vi.fn();
 		const source = { events, detail: vi.fn() } as unknown as UpcomingSource;
