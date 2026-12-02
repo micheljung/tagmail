@@ -15,8 +15,9 @@ path = "src/main.rs"
 workspace = true
 
 [features]
-default = ["calendar"]
+default = ["calendar", "contacts"]
 calendar = ["tagmail-api-core/calendar", "tagmail-engine/calendar"]
+contacts = ["tagmail-engine/contacts"]
 
 [dependencies]
 aes-gcm.workspace = true

@@ -534,6 +534,8 @@ pub(crate) struct Inner<F: ConnectorFactory> {
     blob_writes: Mutex<HashMap<AccountId, Arc<Semaphore>>>,
     #[cfg(feature = "calendar")]
     pub(crate) calendar: crate::calendar::State,
+    #[cfg(feature = "contacts")]
+    pub(crate) contacts: crate::contacts::State,
     #[cfg(test)]
     pub(crate) loop_turns: std::sync::atomic::AtomicUsize,
 }
@@ -610,6 +612,8 @@ impl<F: ConnectorFactory> Engine<F> {
                 blob_writes: Mutex::new(HashMap::new()),
                 #[cfg(feature = "calendar")]
                 calendar: crate::calendar::State::default(),
+                #[cfg(feature = "contacts")]
+                contacts: crate::contacts::State::default(),
                 #[cfg(test)]
                 loop_turns: std::sync::atomic::AtomicUsize::new(0),
                 config,
@@ -828,6 +832,8 @@ impl<F: ConnectorFactory> Engine<F> {
     pub async fn shutdown(&self) {
         #[cfg(feature = "calendar")]
         self.inner.calendar.shutdown().await;
+        #[cfg(feature = "contacts")]
+        self.inner.contacts.shutdown().await;
         let runner = self
             .inner
             .runner
@@ -974,6 +980,10 @@ impl<F: ConnectorFactory> Engine<F> {
         if removed.is_err() {
             self.inner.calendar.added(id);
         }
+        #[cfg(feature = "contacts")]
+        if removed.is_err() {
+            self.inner.contacts.added(id);
+        }
         if removed.is_ok() {
             let mut lifecycles = self
                 .inner
@@ -1013,6 +1023,8 @@ impl<F: ConnectorFactory> Engine<F> {
         self.stop_unlocked(id).await;
         #[cfg(feature = "calendar")]
         self.inner.calendar.removing(id);
+        #[cfg(feature = "contacts")]
+        self.inner.contacts.removing(id);
         self.inner.overlays.remove_account(id);
         self.inner
             .labels_dropped
@@ -1030,7 +1042,10 @@ impl<F: ConnectorFactory> Engine<F> {
         self.inner
             .stores
             .cache
-            .write(move |tx| tagmail_store::calendar::purge_account(tx, id))
+            .write(move |tx| {
+                tagmail_store::calendar::purge_account(tx, id)?;
+                tagmail_store::contacts::purge_account(tx, id)
+            })
             .await?;
         let objects: Vec<String> = self
             .inner
@@ -1327,6 +1342,8 @@ impl<F: ConnectorFactory> AccountRegistry for Engine<F> {
     fn account_added(&self, id: AccountId) {
         #[cfg(feature = "calendar")]
         self.inner.calendar.added(id);
+        #[cfg(feature = "contacts")]
+        self.inner.contacts.added(id);
         self.start(id);
     }
 
