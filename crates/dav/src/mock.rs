@@ -139,7 +139,10 @@ async fn answer(rules: &[Rule], log: &Mutex<Vec<Seen>>, req: Request<Body>) -> R
         .next()
         .unwrap_or_default()
         .to_owned();
-    let path = req.uri().path().to_owned();
+    // Servers decode the path; rules and the log name it decoded.
+    let path = percent_encoding::percent_decode_str(req.uri().path())
+        .decode_utf8_lossy()
+        .into_owned();
     let body = to_bytes(req.into_body(), usize::MAX).await.unwrap();
     let body = String::from_utf8_lossy(&body).into_owned();
     let authorized = headers.contains_key("authorization");

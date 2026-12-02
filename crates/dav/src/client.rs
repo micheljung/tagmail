@@ -210,7 +210,7 @@ impl Client {
             self.check_url(&url, authenticated)?;
             let mut builder = self
                 .http
-                .request(req.method.clone(), url.clone())
+                .request(req.method.clone(), wire_url(&url))
                 .headers(req.headers.clone());
             if let Some(depth) = req.depth {
                 builder = builder.header("Depth", depth.value());
@@ -728,6 +728,17 @@ fn request_href(base: &Url, href: &Url) -> String {
     }
 }
 
+/// `url` as sent: `@` in the path percent-encoded. Stalwart answers 404
+/// to a GET or DELETE of a literal `@` in a resource name (which its own
+/// hrefs spell `%40`); every server decodes `%40` (RFC 3986 §2.4).
+fn wire_url(url: &Url) -> Url {
+    let mut wire = url.clone();
+    if url.path().contains('@') {
+        wire.set_path(&url.path().replace('@', "%40"));
+    }
+    wire
+}
+
 fn move_unsupported(status: u16) -> bool {
     [
         StatusCode::METHOD_NOT_ALLOWED,
@@ -804,5 +815,18 @@ pub(crate) async fn check_status(response: Response, url: &Url) -> Result<Respon
             status: status.as_u16(),
             url,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn at_signs_go_out_percent_encoded() {
+        let url = Url::parse("https://dav.example.com/dav/card/me@x/a@b.vcf").unwrap();
+        assert_eq!(wire_url(&url).path(), "/dav/card/me%40x/a%40b.vcf");
+        let plain = Url::parse("https://dav.example.com/a%20b/c.vcf").unwrap();
+        assert_eq!(wire_url(&plain), plain);
     }
 }
