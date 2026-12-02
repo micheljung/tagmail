@@ -205,6 +205,8 @@ fn local_entity(entity: EntityDto) -> Option<Entity> {
         | EntityDto::CalOp
         | EntityDto::Reminder
         | EntityDto::Contact
+        | EntityDto::AddressBook
+        | EntityDto::ContactOp
         | EntityDto::Unknown => return None,
     })
 }

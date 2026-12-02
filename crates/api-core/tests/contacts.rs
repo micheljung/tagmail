@@ -536,8 +536,9 @@ async fn suggestions_stay_fast_over_a_full_window() {
         .await
         .unwrap();
     api.store()
-        .config()
+        .cache()
         .write(|tx| {
+            let book = tagmail_store::contacts::local_addressbook(tx)?;
             for i in 0..500 {
                 let data = tagmail_store::contacts::ContactData {
                     display_name: Some(format!("Contact {i}")),
@@ -547,7 +548,14 @@ async fn suggestions_stay_fast_over_a_full_window() {
                     }],
                     ..Default::default()
                 };
-                tagmail_store::contacts::insert(tx, None, &data)?;
+                let card = tagmail_store::contacts::NewContact {
+                    href: format!("/local/{i}.vcf"),
+                    etag: None,
+                    uid: format!("u{i}"),
+                    vcard: Vec::new(),
+                    data,
+                };
+                tagmail_store::contacts::put_contact(tx, book, &card, 0, |_| None)?;
             }
             Ok(())
         })
@@ -570,4 +578,90 @@ async fn suggestions_stay_fast_over_a_full_window() {
         best = best.min(took);
     }
     assert!(best.as_millis() < 2_000, "suggest took {best:?}");
+}
+
+#[tokio::test]
+async fn edits_of_server_contacts_are_queued_without_losing_vcard_properties() {
+    let dir = TempDir::new().unwrap();
+    let api = api(&dir).await;
+    api.store()
+        .config()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO account (id, name, imap_host, imap_port, imap_tls, smtp_host, \
+                 smtp_port, smtp_tls, username, secret_ct, secret_nonce) \
+                 VALUES (1, 'a', 'h', 993, 'tls', 'h', 465, 'tls', 'u', x'00', x'00')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let raw = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:srv-1\r\nFN:Grace Hopper\r\n\
+               N:Hopper;Grace;;;\r\nitem1.EMAIL;type=INTERNET:grace@example.com\r\n\
+               item1.X-ABLabel:Navy\r\nPHOTO;ENCODING=b;TYPE=JPEG:AAAA\r\nEND:VCARD\r\n";
+    let id = api
+        .store()
+        .cache()
+        .write(move |tx| {
+            let book = tagmail_store::contacts::upsert_addressbook(
+                tx,
+                tagmail_core::AccountId(1),
+                "/ab/",
+                None,
+                true,
+            )?;
+            let card = tagmail_core::vcard::parse(raw).remove(0);
+            let row = tagmail_store::contacts::put_contact(
+                tx,
+                book,
+                &tagmail_store::contacts::NewContact {
+                    href: "/ab/srv-1.vcf".to_owned(),
+                    etag: Some("\"e1\"".to_owned()),
+                    uid: "srv-1".to_owned(),
+                    vcard: raw.as_bytes().to_vec(),
+                    data: tagmail_store::contacts::ContactData::from_card(&card),
+                },
+                1,
+                |_| None,
+            )?;
+            Ok(row.id)
+        })
+        .await
+        .unwrap();
+
+    let path = format!("/api/contacts/{id}");
+    let resp = call(&api, Method::Patch, &path, json!({"title": "Rear Admiral"})).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(json_of(&resp)["title"], "Rear Admiral");
+    assert_eq!(
+        call(&api, Method::Delete, &path, Value::Null).await.status,
+        204
+    );
+
+    let ops = api
+        .store()
+        .config()
+        .read(|c| tagmail_store::carddav::ops(c, None))
+        .await
+        .unwrap();
+    assert_eq!(ops.len(), 2, "{ops:?}");
+    let update = &ops[0];
+    assert_eq!(update.kind, tagmail_store::carddav::ContactOpKind::Update);
+    assert_eq!(update.href.as_deref(), Some("/ab/srv-1.vcf"));
+    assert_eq!(update.if_match.as_deref(), Some("\"e1\""));
+    assert_eq!(update.base_vcard.as_deref(), Some(raw));
+    let written = update.vcard.as_deref().unwrap();
+    for kept in [
+        "PHOTO;ENCODING=b;TYPE=JPEG:AAAA\r\n",
+        "item1.X-ABLabel:Navy\r\n",
+        "UID:srv-1\r\n",
+    ] {
+        assert!(written.contains(kept), "lost {kept:?}: {written}");
+    }
+    assert!(written.contains("TITLE:Rear Admiral\r\n"));
+    let delete = &ops[1];
+    assert_eq!(delete.kind, tagmail_store::carddav::ContactOpKind::Delete);
+    assert_eq!(delete.vcard, None);
+    assert!(delete.seq > update.seq);
 }

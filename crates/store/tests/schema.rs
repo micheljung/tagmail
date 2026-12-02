@@ -57,14 +57,15 @@ async fn config_migrations_apply_to_fresh_db_and_reopen() {
         tables(&db).await,
         [
             "account",
+            "addressbook_pref",
             "alarm_ack",
             "alarm_sent",
             "cal_op",
             "caldav",
             "caldav_trust",
             "calendar_pref",
-            "contact",
-            "contact_email",
+            "carddav",
+            "contact_op",
             "device",
             "draft",
             "draft_purge",
@@ -103,6 +104,7 @@ async fn cache_migrations_apply_to_fresh_db_and_reopen() {
     assert_eq!(
         tables(&db).await,
         [
+            "addressbook",
             "cal_alarm",
             "cal_event",
             "cal_inbox",
@@ -110,6 +112,9 @@ async fn cache_migrations_apply_to_fresh_db_and_reopen() {
             "cal_skip",
             "calendar",
             "change_log",
+            "contact",
+            "contact_email",
+            "contact_skip",
             "label",
             "location",
             "mailbox",
@@ -749,6 +754,105 @@ const FOLDER_JOB_INSERT: &str = "INSERT INTO folder_job (account_id, kind, mailb
      expected_messages, label_name, phase) VALUES (1, ?1, ?2, 3, ?3, ?4)";
 
 #[tokio::test]
+async fn config_v16_replaces_the_local_address_book_and_keeps_op_ids() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("config.db");
+    {
+        let mut conn = open_raw(&path);
+        let migrations: Vec<&str> = [
+            include_str!("../migrations/config/V1__init.sql"),
+            include_str!("../migrations/config/V2__image_sender.sql"),
+            include_str!("../migrations/config/V3__compose.sql"),
+            include_str!("../migrations/config/V4__outbox_file.sql"),
+            include_str!("../migrations/config/V5__multi_account.sql"),
+            include_str!("../migrations/config/V6__default_identity.sql"),
+            include_str!("../migrations/config/V7__draft_client_id.sql"),
+            include_str!("../migrations/config/V8__push_subscription.sql"),
+            include_str!("../migrations/config/V9__caldav.sql"),
+            include_str!("../migrations/config/V10__cal_op.sql"),
+            include_str!("../migrations/config/V11__cal_op_dtstamp.sql"),
+            include_str!("../migrations/config/V12__oauth.sql"),
+            include_str!("../migrations/config/V13__personal_namespace.sql"),
+            include_str!("../migrations/config/V14__folder_job.sql"),
+            include_str!("../migrations/config/V15__contacts.sql"),
+        ]
+        .to_vec();
+        let tx = conn.transaction().unwrap();
+        for sql in migrations {
+            tx.execute_batch(sql).unwrap();
+        }
+        tx.pragma_update(None, "user_version", 15).unwrap();
+        tx.execute_batch(ACCOUNT_INSERT).unwrap();
+        tx.execute_batch(
+            "INSERT INTO contact (uid, given) VALUES ('u1', 'Ada'); \
+             INSERT INTO contact_email (contact_id, pos, email_fold) VALUES (1, 0, 'a@x'); \
+             INSERT INTO op_seen (op_id, account_id, kind, seen_at) VALUES ('m1', 1, 'mail', 7), \
+             ('c1', 1, 'cal', 8);",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let db = ConfigDb::open(&path).unwrap();
+    assert_eq!(user_version(&db).await, CONFIG_SCHEMA);
+    let names = tables(&db).await;
+    assert!(!names.contains(&"contact".to_owned()), "{names:?}");
+    assert!(names.contains(&"contact_op".to_owned()));
+    let seen = db
+        .read(|c| {
+            let mut stmt = c.prepare("SELECT op_id, kind, seen_at FROM op_seen ORDER BY op_id")?;
+            Ok(stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        seen,
+        [
+            ("c1".to_owned(), "cal".to_owned(), 8),
+            ("m1".to_owned(), "mail".to_owned(), 7)
+        ]
+    );
+    db.write(|c| {
+        c.execute(
+            "INSERT INTO op_seen (op_id, account_id, kind) VALUES ('k1', 1, 'contact')",
+            [],
+        )?;
+        c.execute(
+            "INSERT INTO carddav (account_id, url) VALUES (1, 'https://dav.example.com/')",
+            [],
+        )?;
+        c.execute(
+            "INSERT INTO contact_op (op_id, account_id, addressbook_href, uid, kind) \
+             VALUES ('k1', 1, '/ab/', 'u1', 'create')",
+            [],
+        )?;
+        c.execute("DELETE FROM account WHERE id = 1", [])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let left = db
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT (SELECT count(*) FROM carddav) + (SELECT count(*) FROM contact_op)",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "CardDAV rows go with their account");
+    integrity(&db).await;
+}
+
+#[tokio::test]
 async fn config_v14_adds_folder_job() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("config.db");
@@ -904,7 +1008,7 @@ async fn folder_jobs_go_with_their_account() {
 
 #[test]
 fn schema_constants_count_the_migrations() {
-    assert_eq!((CONFIG_SCHEMA, CACHE_SCHEMA), (15, 8));
+    assert_eq!((CONFIG_SCHEMA, CACHE_SCHEMA), (16, 9));
 }
 
 #[tokio::test]

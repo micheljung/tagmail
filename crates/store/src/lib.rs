@@ -5,6 +5,7 @@
 pub mod alarms;
 pub mod blobs;
 pub mod calendar;
+pub mod carddav;
 pub mod changes;
 pub mod contacts;
 pub mod credentials;
