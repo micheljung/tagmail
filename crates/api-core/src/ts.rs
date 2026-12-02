@@ -10,6 +10,7 @@ use ts_rs::{Config, ExportError, TS};
 use crate::auth_dto::*;
 use crate::calendar_dto::*;
 use crate::compose_dto::*;
+use crate::contact_dto::*;
 use crate::desktop_dto::*;
 use crate::dto::*;
 use crate::ops_dto::*;
@@ -207,6 +208,19 @@ pub fn bindings() -> Result<BTreeMap<String, String>, ExportError> {
     file::<PushSubscribeDto>(&cfg, &mut files)?;
     file::<PushSubscriptionDto>(&cfg, &mut files)?;
     file::<PushSubscriptionPatchDto>(&cfg, &mut files)?;
+    file::<ContactDto>(&cfg, &mut files)?;
+    file::<ContactFieldDto>(&cfg, &mut files)?;
+    file::<ContactImportDto>(&cfg, &mut files)?;
+    file::<ContactImportResultDto>(&cfg, &mut files)?;
+    file::<ContactLookupDto>(&cfg, &mut files)?;
+    file::<ContactLookupResultDto>(&cfg, &mut files)?;
+    file::<ContactMatchDto>(&cfg, &mut files)?;
+    file::<ContactPatchDto>(&cfg, &mut files)?;
+    file::<ContactSourceDto>(&cfg, &mut files)?;
+    file::<ContactSuggestionDto>(&cfg, &mut files)?;
+    file::<ContactSuggestionsDto>(&cfg, &mut files)?;
+    file::<ContactsDto>(&cfg, &mut files)?;
+    file::<NewContactDto>(&cfg, &mut files)?;
     files.insert(CSP_FILE.to_owned(), csp());
     let index: String = std::iter::once(INDEX_HEADER.to_owned())
         .chain(files.keys().map(|f| {

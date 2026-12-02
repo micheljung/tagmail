@@ -1206,3 +1206,63 @@ async fn folder_settings_default_off_and_follow_the_patch() {
     assert_eq!(anonymous.status(), 401);
     server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn contacts_import_beyond_the_default_body_limit_and_export() {
+    let dirs = Dirs::new();
+    let server = Server::start(&dirs.config(&dirs.key()), None)
+        .await
+        .unwrap();
+    let c = owner(&server).await;
+    let cards: String = (0..1000)
+        .map(|i| {
+            format!(
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Person {i}\r\n\
+                 EMAIL:person{i}@example.com\r\nEND:VCARD\r\n"
+            )
+        })
+        .collect();
+    assert!(cards.len() > tagmail_api_server::http::MAX_BODY);
+    let resp = c
+        .post(url(&server, "/api/contacts/import"))
+        .json(&json!({ "vcf": cards }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.json::<Value>().await.unwrap(),
+        json!({ "created": 1000, "updated": 0, "skipped": 0 })
+    );
+
+    let export = c
+        .get(url(&server, "/api/contacts/export"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(export.status(), 200);
+    assert_eq!(
+        export.headers()["content-type"],
+        "text/vcard; charset=utf-8"
+    );
+    let text = export.text().await.unwrap();
+    assert_eq!(text.matches("BEGIN:VCARD").count(), 1000);
+
+    let suggest = c
+        .get(url(&server, "/api/contacts/suggest?q=person99"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let emails: Vec<&str> = suggest["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["email"].as_str().unwrap())
+        .collect();
+    assert_eq!(emails[0], "person99@example.com");
+    assert_eq!(emails.len(), 10);
+    server.shutdown().await.unwrap();
+}

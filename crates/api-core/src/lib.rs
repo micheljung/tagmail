@@ -8,6 +8,8 @@ pub mod caldav;
 pub mod calendar_dto;
 pub mod compose;
 pub mod compose_dto;
+pub mod contact_dto;
+pub mod contacts;
 pub mod desktop_dto;
 pub mod dto;
 #[cfg(feature = "calendar")]
@@ -27,6 +29,8 @@ pub mod routes;
 pub mod signing;
 #[cfg(feature = "sqlite")]
 mod sqlite_calendar;
+#[cfg(feature = "sqlite")]
+mod sqlite_contacts;
 #[cfg(feature = "sqlite")]
 pub mod sqlite_store;
 pub mod store;
