@@ -1,4 +1,4 @@
-//! `/api/contacts` over the server's databases: CRUD, lookup, suggestions,
+//! `/api/contacts` over the server's databases: CRUD, suggestions,
 //! vCard import and export, and the `contact` change.
 #![cfg(feature = "sqlite")]
 
@@ -161,31 +161,6 @@ async fn invalid_contacts_are_refused() {
     let path = format!("/api/contacts/{}", ada["id"]);
     let resp = call(&api, Method::Patch, &path, json!({"emails": []})).await;
     assert_eq!(resp.status, 422, "a patch may not leave the contact empty");
-}
-
-#[tokio::test]
-async fn lookup_answers_known_emails_in_any_case() {
-    let dir = TempDir::new().unwrap();
-    let api = api(&dir).await;
-    let ada = create(
-        &api,
-        json!({"given": "Ada", "emails": [{"value": "Ada@Example.com"}, {"value": "a@x.example"}]}),
-    )
-    .await;
-    let resp = call(
-        &api,
-        Method::Post,
-        "/api/contacts/lookup",
-        json!({"emails": ["ada@example.com", "A@X.example", "other@example.com", "bad"]}),
-    )
-    .await;
-    assert_eq!(resp.status, 200);
-    let found = json_of(&resp);
-    let want = json!({"contactId": ada["id"], "displayName": "Ada"});
-    assert_eq!(
-        found,
-        json!({"ada@example.com": want.clone(), "A@X.example": want})
-    );
 }
 
 #[tokio::test]

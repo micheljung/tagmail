@@ -18,7 +18,7 @@ use crate::calendar_dto::{
     CalEventDto, CaldavSettingsDto, CalendarDto, CalendarTargetDto, EventInstanceDto,
     SchedulingDto, StoredEventDto,
 };
-use crate::contact_dto::{ContactDto, ContactImportResultDto, ContactLookupResultDto};
+use crate::contact_dto::{ContactDto, ContactImportResultDto};
 use crate::contacts::{ContactInput, Correspondent};
 use crate::dto::{
     AccountDto, AccountStateDto, AccountTestDto, AddressDto, AuthMethod, ChangeDto, LabelDto,
@@ -599,15 +599,6 @@ pub trait Store: Send + Sync + 'static {
         contacts: Vec<ContactInput>,
     ) -> impl Future<Output = StoreResult<ContactImportResultDto>> + Send {
         let _ = contacts;
-        feature_disabled()
-    }
-
-    /// The contacts of `emails`, keyed by the email as given.
-    fn lookup_contacts(
-        &self,
-        emails: Vec<String>,
-    ) -> impl Future<Output = StoreResult<ContactLookupResultDto>> + Send {
-        let _ = emails;
         feature_disabled()
     }
 

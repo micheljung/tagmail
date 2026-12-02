@@ -1,7 +1,5 @@
 //! Contact (address book) DTOs: `/api/contacts` and the `contact` change.
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -115,26 +113,6 @@ pub struct ContactSuggestionDto {
 pub struct ContactSuggestionsDto {
     pub suggestions: Vec<ContactSuggestionDto>,
 }
-
-/// `POST /api/contacts/lookup`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ContactLookupDto {
-    pub emails: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct ContactMatchDto {
-    pub contact_id: i64,
-    /// The contact's `name`.
-    pub display_name: String,
-}
-
-/// The `POST /api/contacts/lookup` answer: each requested email (as sent)
-/// that belongs to a contact, matched case-insensitively.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct ContactLookupResultDto(pub BTreeMap<String, ContactMatchDto>);
 
 /// `POST /api/contacts/import`: the text of a `.vcf` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

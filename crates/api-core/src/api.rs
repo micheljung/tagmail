@@ -328,7 +328,6 @@ impl<S: Store> Api<S> {
                 RouteId::Contacts
                 | RouteId::CreateContact
                 | RouteId::SuggestContacts
-                | RouteId::LookupContacts
                 | RouteId::ImportContacts
                 | RouteId::ExportContacts
                 | RouteId::Contact
