@@ -77,6 +77,30 @@ describe('Api', () => {
 		]);
 	});
 
+	it('reaches the contact routes with encoded queries and methods', async () => {
+		const seen: [string, string | undefined, string | undefined][] = [];
+		const client = api((path, init) => {
+			seen.push([path, init?.method, init?.body as string | undefined]);
+			if (path.startsWith('/api/contacts/suggest'))
+				return new Response(JSON.stringify({ suggestions: [] }));
+			if (path === '/api/contacts/export') return new Response('BEGIN:VCARD');
+			if (init?.method === 'DELETE') return new Response(null, { status: 204 });
+			return new Response(JSON.stringify({ contacts: [] }));
+		});
+		await client.contacts('a&b');
+		await client.suggestContacts('an a', 8);
+		await client.updateContact(3, { org: '' });
+		await client.deleteContact(3);
+		expect(await (await client.exportContacts()).text()).toBe('BEGIN:VCARD');
+		expect(seen).toEqual([
+			['/api/contacts?q=a%26b', undefined, undefined],
+			['/api/contacts/suggest?q=an+a&limit=8', undefined, undefined],
+			['/api/contacts/3', 'PATCH', '{"org":""}'],
+			['/api/contacts/3', 'DELETE', undefined],
+			['/api/contacts/export', undefined, undefined]
+		]);
+	});
+
 	it('posts a view sync and treats 202 as done', async () => {
 		const seen: [string, string | undefined][] = [];
 		const client = api((path, init) => {

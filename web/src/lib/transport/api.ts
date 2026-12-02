@@ -19,6 +19,12 @@ import type {
 	CalImportDto,
 	CalRsvpDto,
 	ConfirmHostDto,
+	ContactDto,
+	ContactImportResultDto,
+	ContactPatchDto,
+	ContactsDto,
+	ContactSuggestionDto,
+	ContactSuggestionsDto,
 	CurrentAuthDto,
 	DesktopPairDto,
 	DesktopSettingsDto,
@@ -35,6 +41,7 @@ import type {
 	LabelDto,
 	MailboxDto,
 	MessageDto,
+	NewContactDto,
 	OauthFinishDto,
 	OauthFinishedDto,
 	OauthProvidersDto,
@@ -527,6 +534,50 @@ export class Api {
 
 	updateCalendar(change: CalendarPatchDto): Promise<CalendarDto> {
 		return this.#post<CalendarDto>('/api/calendars', change, 'PATCH');
+	}
+
+	/** Sorted by name; `q` filters by name, email, organization or phone. */
+	async contacts(q = '', signal?: AbortSignal): Promise<ContactDto[]> {
+		const query = q ? `?${new URLSearchParams({ q })}` : '';
+		return (await this.#json<ContactsDto>(`/api/contacts${query}`, { signal })).contacts;
+	}
+
+	contact(id: number, signal?: AbortSignal): Promise<ContactDto> {
+		return this.#json<ContactDto>(`/api/contacts/${id}`, { signal });
+	}
+
+	createContact(contact: NewContactDto): Promise<ContactDto> {
+		return this.#post<ContactDto>('/api/contacts', contact);
+	}
+
+	/** Absent fields stay, `''` clears a text field, a list replaces the stored one. */
+	updateContact(id: number, change: ContactPatchDto): Promise<ContactDto> {
+		return this.#post<ContactDto>(`/api/contacts/${id}`, change, 'PATCH');
+	}
+
+	deleteContact(id: number): Promise<void> {
+		return this.#empty(`/api/contacts/${id}`, 'DELETE');
+	}
+
+	/** Recipient suggestions: contacts first, then frequent recent correspondents. */
+	async suggestContacts(
+		q: string,
+		limit: number,
+		signal?: AbortSignal
+	): Promise<ContactSuggestionDto[]> {
+		const query = new URLSearchParams({ q, limit: String(limit) });
+		return (
+			await this.#json<ContactSuggestionsDto>(`/api/contacts/suggest?${query}`, { signal })
+		).suggestions;
+	}
+
+	importContacts(vcf: string): Promise<ContactImportResultDto> {
+		return this.#post<ContactImportResultDto>('/api/contacts/import', { vcf });
+	}
+
+	/** Every contact as a vCard 3.0 file. */
+	async exportContacts(): Promise<Blob> {
+		return (await this.#send('/api/contacts/export')).blob();
 	}
 
 	exportLabels(): Promise<LabelExportDto> {
