@@ -109,6 +109,7 @@ jobs:
         if: failure()
         run: docker compose -f test/compose.yml logs ${{ matrix.services }}
 
+  # CalDAV and CardDAV: Radicale and Stalwart serve both.
   caldav:
     needs: changes
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.run == 'true') }}
@@ -151,6 +152,8 @@ jobs:
           TAGMAIL_IMAP_SERVER: ${{ matrix.server == 'stalwart' && 'stalwart' || '' }}
           TAGMAIL_IMAP_ADDR: ${{ matrix.imap }}
         run: cargo test -p tagmail-engine --features caldav-tests,mailpit-tests ${{ matrix.engine_tests }}
+      - name: Engine contacts suite
+        run: cargo test -p tagmail-engine --features carddav-tests --test contacts
       - name: Server logs
         if: failure()
         run: docker compose -f test/compose.yml logs ${{ matrix.services }}
