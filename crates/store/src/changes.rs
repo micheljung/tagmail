@@ -37,12 +37,17 @@ pub enum Entity {
     CalOp,
     /// A due reminder.
     Reminder,
-    /// A `config.db` contact (`contact.id`).
+    /// A cached contact (`contact.id`).
     Contact,
+    /// A cached address book (`addressbook.id`).
+    AddressBook,
+    /// A contact write's status (`config.db` `contact_op`); `entity_id` is
+    /// the op's seq.
+    ContactOp,
 }
 
 impl Entity {
-    const ALL: [Entity; 15] = [
+    const ALL: [Entity; 17] = [
         Entity::Account,
         Entity::Mailbox,
         Entity::Thread,
@@ -58,16 +63,20 @@ impl Entity {
         Entity::CalOp,
         Entity::Reminder,
         Entity::Contact,
+        Entity::AddressBook,
+        Entity::ContactOp,
     ];
 
-    /// Entities only readers whose filter includes calendars see; contacts
-    /// need their own include.
+    /// Entities only readers whose filter includes calendars see.
     pub const CALENDAR: [Entity; 4] = [
         Entity::Calendar,
         Entity::Event,
         Entity::CalOp,
         Entity::Reminder,
     ];
+
+    /// Entities only readers whose filter includes contacts see.
+    pub const CONTACTS: [Entity; 3] = [Entity::Contact, Entity::AddressBook, Entity::ContactOp];
 
     fn as_str(self) -> &'static str {
         match self {
@@ -86,6 +95,8 @@ impl Entity {
             Entity::CalOp => "cal_op",
             Entity::Reminder => "reminder",
             Entity::Contact => "contact",
+            Entity::AddressBook => "addressbook",
+            Entity::ContactOp => "contact_op",
         }
     }
 }
@@ -260,10 +271,11 @@ pub fn changes_since(
     }
     let fetch = i64::try_from(limit).unwrap_or(i64::MAX).saturating_add(1);
     let [a, b, c, d] = Entity::CALENDAR.map(Entity::as_str);
+    let [e, f, g] = Entity::CONTACTS.map(Entity::as_str);
     let mut stmt = conn.prepare_cached(
         "SELECT seq, entity, entity_id, op, payload FROM change_log \
          WHERE seq > ?1 AND (?3 OR entity NOT IN (?4, ?5, ?6, ?7)) \
-         AND (?8 OR entity != ?9) ORDER BY seq LIMIT ?2",
+         AND (?8 OR entity NOT IN (?9, ?10, ?11)) ORDER BY seq LIMIT ?2",
     )?;
     let mut changes = stmt
         .query_map(
@@ -276,7 +288,9 @@ pub fn changes_since(
                 c,
                 d,
                 filter.contacts(),
-                Entity::Contact.as_str()
+                e,
+                f,
+                g
             ],
             |r| {
                 Ok((

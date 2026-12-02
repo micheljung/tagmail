@@ -18,6 +18,7 @@ pub(crate) const CONFIG: &[&str] = &[
     include_str!("../migrations/config/V13__personal_namespace.sql"),
     include_str!("../migrations/config/V14__folder_job.sql"),
     include_str!("../migrations/config/V15__contacts.sql"),
+    include_str!("../migrations/config/V16__carddav.sql"),
 ];
 pub(crate) const CACHE: &[&str] = &[
     include_str!("../migrations/cache/V1__init.sql"),
@@ -28,6 +29,7 @@ pub(crate) const CACHE: &[&str] = &[
     include_str!("../migrations/cache/V6__calendar.sql"),
     include_str!("../migrations/cache/V7__cal_inbox_backoff.sql"),
     include_str!("../migrations/cache/V8__alarm_payload.sql"),
+    include_str!("../migrations/cache/V9__contacts.sql"),
 ];
 
 /// `user_version` of an up-to-date `config.db`.

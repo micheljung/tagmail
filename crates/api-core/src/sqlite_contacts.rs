@@ -1,11 +1,19 @@
-//! The contact half of [`crate::sqlite_store::SqliteStore`]: the address
-//! book in `config.db` and recent correspondents from `cache.db`.
+//! The contact half of [`crate::sqlite_store::SqliteStore`]: contacts from
+//! the CardDAV cache in `cache.db` and recent correspondents.
+//!
+//! Compatibility until the contacts API queues every write (contacts plan
+//! step 4): new contacts go to the local address book
+//! ([`contacts::LOCAL_HREF`]); edits and deletes of a contact that lives on
+//! a CardDAV server update the cache and queue a `contact_op` that carries
+//! them to the server.
 
 use std::collections::{HashMap, HashSet};
 
 use tagmail_core::ops::{DRAFTS_NAMES, JUNK_NAMES, TRASH_NAMES, folder_named};
-use tagmail_core::{Flags, SpecialUse};
-use tagmail_store::contacts::{self, ContactData, ContactField, ContactRow};
+use tagmail_core::vcard;
+use tagmail_core::{AccountId, Flags, SpecialUse};
+use tagmail_store::carddav::{ContactOp, ContactOpKind};
+use tagmail_store::contacts::{self, ContactData, ContactField, ContactRow, NewContact};
 use tagmail_store::rusqlite::Connection;
 use tagmail_store::search::delimiter_char;
 
@@ -15,6 +23,11 @@ use crate::contacts::{
     validate_contact,
 };
 use crate::dto::AddressDto;
+
+/// A random RFC 4122 version 4 UUID.
+const NEW_UID: &str = "lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || \
+     substr(hex(randomblob(2)), 2) || '-' || substr('89ab', 1 + (abs(random()) % 4), 1) || \
+     substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)))";
 
 fn store_fields(fields: Vec<ContactFieldDto>) -> Vec<ContactField> {
     fields
@@ -81,6 +94,113 @@ pub(crate) fn contact_dto(row: ContactRow) -> ContactDto {
     }
 }
 
+/// The `contact` change payload of a stored row.
+fn payload(row: &ContactRow) -> Option<String> {
+    serde_json::to_string(&contact_dto(row.clone())).ok()
+}
+
+/// The vCard holding `data`: `raw` patched when there is one, so what
+/// Tagmail does not model survives.
+fn card_text(raw: Option<&[u8]>, uid: &str, data: &ContactData) -> String {
+    let card = data.to_card(Some(uid));
+    match raw {
+        Some(raw) => vcard::patch(&String::from_utf8_lossy(raw), &card),
+        None => vcard::serialize(std::slice::from_ref(&card)),
+    }
+}
+
+/// A write of a server contact, for the caller to queue in `config.db`;
+/// `op_id` and `seq` are set there.
+fn queued(row: &ContactRow, kind: ContactOpKind, raw: String, vcard: Option<String>) -> ContactOp {
+    ContactOp {
+        href: Some(row.href.clone()),
+        vcard,
+        base_vcard: Some(raw),
+        if_match: row.etag.clone(),
+        ..ContactOp::new(
+            String::new(),
+            0,
+            row.account,
+            row.addressbook_href.clone(),
+            row.uid.clone(),
+            kind,
+            0,
+        )
+    }
+}
+
+/// Queues `op` (from [`queued`]) at `now` (Unix seconds) with a new op id.
+pub(crate) fn queue(conn: &Connection, mut op: ContactOp, now: i64) -> tagmail_store::Result<()> {
+    op.op_id = conn.query_row("SELECT 'compat-' || lower(hex(randomblob(16)))", [], |r| {
+        r.get(0)
+    })?;
+    let last: i64 = conn.query_row("SELECT coalesce(max(op_seq), 0) FROM contact_op", [], |r| {
+        r.get(0)
+    })?;
+    op.seq = (now.saturating_mul(1000)).max(last + 1);
+    op.created_at = now;
+    tagmail_store::carddav::insert_op(conn, &op)?;
+    Ok(())
+}
+
+/// Stores `data` over `row` (keeping its ETag until the queued write
+/// lands) and, for a server contact, the write to queue.
+fn rewrite(
+    conn: &Connection,
+    row: &ContactRow,
+    data: ContactData,
+    now: i64,
+) -> tagmail_store::Result<(ContactRow, Option<ContactOp>)> {
+    let raw = contacts::contact_vcard(conn, row.id)?;
+    let text = card_text(raw.as_deref(), &row.uid, &data);
+    let stored = contacts::put_contact(
+        conn,
+        row.addressbook_id,
+        &NewContact {
+            href: row.href.clone(),
+            etag: row.etag.clone(),
+            uid: row.uid.clone(),
+            vcard: text.clone().into_bytes(),
+            data,
+        },
+        now,
+        payload,
+    )?;
+    let op = (row.account != contacts::LOCAL_ACCOUNT).then(|| {
+        let raw = String::from_utf8_lossy(raw.as_deref().unwrap_or_default()).into_owned();
+        queued(row, ContactOpKind::Update, raw, Some(text))
+    });
+    Ok((stored, op))
+}
+
+/// Creates a contact in the local address book.
+pub(crate) fn create(
+    conn: &Connection,
+    contact: ContactInput,
+    now: i64,
+) -> tagmail_store::Result<ContactRow> {
+    let uid = match contact.uid.clone() {
+        Some(uid) => uid,
+        None => conn.query_row(&format!("SELECT {NEW_UID}"), [], |r| r.get(0))?,
+    };
+    let book = contacts::local_addressbook(conn)?;
+    let data = data(contact);
+    let vcard = card_text(None, &uid, &data).into_bytes();
+    contacts::put_contact(
+        conn,
+        book,
+        &NewContact {
+            href: format!("{}{uid}.vcf", contacts::LOCAL_HREF),
+            etag: None,
+            uid,
+            vcard,
+            data,
+        },
+        now,
+        payload,
+    )
+}
+
 /// The contact an imported card updates: same UID, else the first sharing
 /// an email.
 fn import_target(
@@ -88,13 +208,16 @@ fn import_target(
     contact: &ContactInput,
 ) -> tagmail_store::Result<Option<ContactRow>> {
     if let Some(uid) = &contact.uid
-        && let Some(row) = contacts::by_uid(conn, uid)?
+        && let Some(row) = contacts::contacts_by_uid(conn, uid)?.into_iter().next()
     {
         return Ok(Some(row));
     }
     for email in &contact.emails {
-        if let Some(id) = contacts::id_by_email(conn, &email.value)? {
-            return contacts::get(conn, id);
+        if let Some(row) = contacts::contacts_by_email(conn, &email.value)?
+            .into_iter()
+            .next()
+        {
+            return Ok(Some(row));
         }
     }
     Ok(None)
@@ -121,8 +244,7 @@ fn merged_emails(card: Vec<ContactField>, stored: &[ContactField]) -> Vec<Contac
 }
 
 /// What a card has replaces the stored value, except that emails are
-/// added to the stored ones; what it lacks stays, and so does `favorite`,
-/// which vCards do not carry.
+/// added to the stored ones; what it lacks stays, and so does `favorite`.
 fn merged(card: ContactData, stored: &ContactData) -> ContactData {
     let text = |new: Option<String>, old: &Option<String>| new.or_else(|| old.clone());
     let list = |new: Vec<ContactField>, old: &Vec<ContactField>| {
@@ -145,32 +267,55 @@ fn merged(card: ContactData, stored: &ContactData) -> ContactData {
 
 /// Applies `patch` to the stored contact and validates the result, in the
 /// caller's transaction so concurrent patches cannot lose each other's
-/// changes.
+/// changes; also returns the write to queue for a server contact.
 pub(crate) fn patch(
     conn: &Connection,
     id: i64,
     patch: ContactPatchDto,
-) -> tagmail_store::Result<ContactPatched> {
-    let Some(row) = contacts::get(conn, id)? else {
-        return Ok(ContactPatched::NotFound);
+    now: i64,
+) -> tagmail_store::Result<(ContactPatched, Option<ContactOp>)> {
+    let Some(row) = contacts::contact(conn, id)? else {
+        return Ok((ContactPatched::NotFound, None));
     };
-    let contact = match validate_contact(patched(&contact_dto(row), patch)) {
+    let contact = match validate_contact(patched(&contact_dto(row.clone()), patch)) {
         Ok(contact) => contact,
-        Err(resp) => return Ok(ContactPatched::Invalid(resp)),
+        Err(resp) => return Ok((ContactPatched::Invalid(resp), None)),
     };
-    Ok(match contacts::update(conn, id, &data(contact))? {
-        Some(row) => ContactPatched::Updated(Box::new(contact_dto(row))),
-        None => ContactPatched::NotFound,
-    })
+    let (stored, op) = rewrite(conn, &row, data(contact), now)?;
+    Ok((ContactPatched::Updated(Box::new(contact_dto(stored))), op))
 }
 
-/// Imports in one transaction; returns the counts and the contacts written.
+/// Deletes a contact; also returns the delete to queue for a server
+/// contact. `false` if it did not exist.
+pub(crate) fn delete(
+    conn: &Connection,
+    id: i64,
+) -> tagmail_store::Result<(bool, Option<ContactOp>)> {
+    let Some(row) = contacts::contact(conn, id)? else {
+        return Ok((false, None));
+    };
+    let raw = contacts::contact_vcard(conn, id)?.unwrap_or_default();
+    let deleted = contacts::delete_contact(conn, id)?;
+    let op = (deleted && row.account != contacts::LOCAL_ACCOUNT).then(|| {
+        queued(
+            &row,
+            ContactOpKind::Delete,
+            String::from_utf8_lossy(&raw).into_owned(),
+            None,
+        )
+    });
+    Ok((deleted, op))
+}
+
+/// Imports in one transaction; returns the counts and the writes to queue
+/// for server contacts.
 pub(crate) fn import(
     conn: &Connection,
     imported: Vec<ContactInput>,
-) -> tagmail_store::Result<(ContactImportResultDto, Vec<ContactRow>)> {
+    now: i64,
+) -> tagmail_store::Result<(ContactImportResultDto, Vec<ContactOp>)> {
     let mut result = ContactImportResultDto::default();
-    let mut written = Vec::new();
+    let mut ops = Vec::new();
     for contact in imported {
         match import_target(conn, &contact)? {
             Some(existing) => {
@@ -179,17 +324,23 @@ pub(crate) fn import(
                     result.skipped += 1;
                     continue;
                 }
-                written.extend(contacts::update(conn, existing.id, &data)?);
+                ops.extend(rewrite(conn, &existing, data, now)?.1);
                 result.updated += 1;
             }
             None => {
-                let uid = contact.uid.clone();
-                written.push(contacts::insert(conn, uid.as_deref(), &data(contact))?);
+                create(conn, contact, now)?;
                 result.created += 1;
             }
         }
     }
-    Ok((result, written))
+    Ok((result, ops))
+}
+
+/// Accounts that exist, so a queued write never names a removed one.
+pub(crate) fn known_accounts(conn: &Connection) -> tagmail_store::Result<HashSet<AccountId>> {
+    let mut stmt = conn.prepare_cached("SELECT id FROM account")?;
+    let rows = stmt.query_map([], |r| r.get(0).map(AccountId))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// The owner's addresses, lower case: identities and account emails.

@@ -86,6 +86,13 @@ fn account_aad(account: AccountId) -> [u8; 8] {
 
 const CALDAV_AAD_PREFIX: &[u8] = b"caldav";
 
+const CARDDAV_AAD_PREFIX: &[u8] = b"carddav";
+
+/// Distinct from [`account_aad`] and [`caldav_aad`].
+fn carddav_aad(account: AccountId) -> Vec<u8> {
+    [CARDDAV_AAD_PREFIX, &account_aad(account)].concat()
+}
+
 /// Distinct from [`account_aad`], so a CalDAV secret cannot be opened as
 /// the IMAP password or the other way round.
 fn caldav_aad(account: AccountId) -> Vec<u8> {
@@ -199,6 +206,23 @@ impl Vault {
         self.open_text(&caldav_aad(account), sealed)
     }
 
+    /// Seals a CardDAV password override (`carddav.secret_ct`).
+    pub fn seal_carddav(
+        &self,
+        account: AccountId,
+        secret: &str,
+    ) -> Result<Sealed, CredentialError> {
+        self.seal_bytes(&carddav_aad(account), secret.as_bytes())
+    }
+
+    pub fn open_carddav(
+        &self,
+        account: AccountId,
+        sealed: &Sealed,
+    ) -> Result<Zeroizing<String>, CredentialError> {
+        self.open_text(&carddav_aad(account), sealed)
+    }
+
     fn open_text(&self, aad: &[u8], sealed: &Sealed) -> Result<Zeroizing<String>, CredentialError> {
         let plain = self.open_bytes(aad, sealed)?;
         let text = std::str::from_utf8(&plain).map_err(|_| CredentialError::Crypto)?;
@@ -306,6 +330,10 @@ mod tests {
         let (vault, _) = Vault::create(&key(1)).unwrap();
         let sealed = vault.seal_caldav(AccountId(1), SECRET).unwrap();
         assert_eq!(*vault.open_caldav(AccountId(1), &sealed).unwrap(), SECRET);
+        assert!(vault.open_carddav(AccountId(1), &sealed).is_err());
+        let card = vault.seal_carddav(AccountId(1), SECRET).unwrap();
+        assert_eq!(*vault.open_carddav(AccountId(1), &card).unwrap(), SECRET);
+        assert!(vault.open_caldav(AccountId(1), &card).is_err());
         assert!(vault.open(AccountId(1), &sealed).is_err());
         assert!(vault.open_caldav(AccountId(2), &sealed).is_err());
         let imap = vault.seal(AccountId(1), SECRET).unwrap();

@@ -296,13 +296,15 @@ async fn contacts_need_their_own_include() {
     let dir = TempDir::new().unwrap();
     let db = CacheDb::open(&dir.path().join("cache.db")).unwrap();
     let start = db.head().await.unwrap();
-    let contact = NewChange {
-        entity: Entity::Contact,
+    let contact = |entity| NewChange {
+        entity,
         ..thread(7, ChangeOp::Upsert)
     };
     db.write(move |tx| {
         append(tx, &thread(1, ChangeOp::Upsert))?;
-        append(tx, &contact)?;
+        append(tx, &contact(Entity::Contact))?;
+        append(tx, &contact(Entity::AddressBook))?;
+        append(tx, &contact(Entity::ContactOp))?;
         append(tx, &event(2))
     })
     .await
@@ -316,7 +318,7 @@ async fn contacts_need_their_own_include() {
         }
     };
     assert_eq!(seqs(MAIL).await, [1]);
-    assert_eq!(seqs(ChangeFilter::WITH_CALENDAR).await, [1, 3]);
-    assert_eq!(seqs(ChangeFilter::new(false, true)).await, [1, 2]);
-    assert_eq!(seqs(ChangeFilter::ALL).await, [1, 2, 3]);
+    assert_eq!(seqs(ChangeFilter::WITH_CALENDAR).await, [1, 5]);
+    assert_eq!(seqs(ChangeFilter::new(false, true)).await, [1, 2, 3, 4]);
+    assert_eq!(seqs(ChangeFilter::ALL).await, [1, 2, 3, 4, 5]);
 }
