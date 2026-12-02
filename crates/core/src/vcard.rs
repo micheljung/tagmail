@@ -199,7 +199,18 @@ fn is_date(y: &str, m: &str, d: &str) -> bool {
         return false;
     }
     let (m, d): (u8, u8) = (m.parse().unwrap_or(0), d.parse().unwrap_or(0));
-    (1..=12).contains(&m) && (1..=31).contains(&d)
+    // Without a year, February 29 is allowed.
+    let leap = y.parse::<u32>().map_or(true, |y| {
+        y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400))
+    });
+    let days = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&d)
 }
 
 /// `YYYY-MM-DD`, `YYYYMMDD`, `--MMDD` or `--MM-DD`, optionally with a time,
@@ -535,6 +546,16 @@ mod tests {
             ("--12-10", Some("--12-10")),
             ("1815-13-10", None),
             ("1815-12-32", None),
+            ("1815-04-31", None),
+            ("1815-04-30", Some("1815-04-30")),
+            ("2023-02-29", None),
+            ("2024-02-29", Some("2024-02-29")),
+            ("1900-02-29", None),
+            ("2000-02-29", Some("2000-02-29")),
+            ("--0229", Some("--02-29")),
+            ("--02-30", None),
+            ("1815-00-10", None),
+            ("1815-12-00", None),
             ("abcd-ef-gh", None),
             ("", None),
             ("ä", None),
