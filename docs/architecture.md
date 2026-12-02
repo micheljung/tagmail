@@ -26,11 +26,11 @@ disposable and rebuild from IMAP.
 
 | Path | Contents |
 |------|----------|
-| `crates/core` | Domain types, email identity, label codec, search query parser, operations and their optimistic overlay |
+| `crates/core` | Domain types, email identity, label codec, search query parser, operations and their optimistic overlay, vCard reader and writer |
 | `crates/store` | SQLite databases and migrations, single writer and reader pool, full-text search, blob store, change log, credential encryption |
 | `crates/imap` | IMAP session (on `imap-next`): capabilities, IDLE, CONDSTORE/QRESYNC, chunked fetches |
 | `crates/engine` | Library: per-account supervisor, sync, threading, operation executor, labels, drafts, outbox and SMTP (lettre), MIME |
-| `crates/api-core` | API handlers and DTOs shared by server and desktop, HTML sanitizer, signed URLs, event sessions |
+| `crates/api-core` | API handlers and DTOs shared by server and desktop, HTML sanitizer, signed URLs, event sessions, contacts (search, suggestions, vCard import and export) |
 | `crates/api-server` | Binary `tagmail-server` (axum): auth, passkeys, sessions, pairing, uploads, image proxy, Web Push, SSE, replica routes, static web app |
 | `crates/replica` | The desktop's local copy: bootstrap, pull, offline writes, version check |
 | `desktop/src-tauri` | Tauri 2 shell: `app://` protocol, tray, notifications, `mailto:`, keychain |
@@ -44,7 +44,7 @@ The data directory holds two SQLite databases (WAL mode) and files:
 
 | Path | Kind | Contents |
 |------|------|----------|
-| `config.db` | durable | Owner, passkeys, sessions, devices, accounts (encrypted passwords), identities, label registry, queued operations, outbox queue, push subscriptions |
+| `config.db` | durable | Owner, passkeys, sessions, devices, accounts (encrypted passwords), identities, label registry, queued operations, outbox queue, push subscriptions, contacts |
 | `uploads/`, `outbox/` | durable | Draft attachments, queued outgoing messages |
 | `cache.db` | disposable | Mailboxes, messages, their locations (mailbox, UID, flags, keywords), threads, labels, full-text index, change log |
 | `blobs/` | disposable | zstd-compressed raw messages (evicted by size, fetched again on demand) and plain text (at most 64 KB per message, feeds search) |
@@ -181,6 +181,19 @@ Every cache change appends to a change log. Its cursor is
 clients about changes (coalesced over 100 ms, heartbeat every 25 s,
 resumable with `Last-Event-ID`). A cursor from another epoch or older
 than the trimmed log answers `410 Gone`, and the client reloads.
+
+Clients see calendar and contact entities in `/api/changes` and
+`/api/events` only when they ask with `include=calendar` and
+`include=contacts`. Contacts live in `config.db`; their changes are
+logged like the cache's, so a cache rebuild makes clients refetch them
+too.
+
+Contacts (`/api/contacts`) are the owner's address book. Recipient
+suggestions merge contacts with frequent correspondents from the From,
+To and Cc of the newest 5,000 cached messages (the owner's own addresses
+left out); those correspondents are not stored. Import and export use
+vCard (`.vcf`, written as 3.0). The desktop replica does not hold
+contacts: their routes go to the server.
 
 ## Desktop
 
