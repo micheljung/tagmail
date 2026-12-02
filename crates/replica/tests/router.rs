@@ -106,6 +106,36 @@ async fn folder_delete_convert_and_jobs_pass_through() {
 }
 
 #[tokio::test]
+async fn contact_and_carddav_routes_pass_through() {
+    let stack = Stack::start().await;
+    let router = Router::new(stack.replica().await);
+    let settings = get(&router, &format!("/api/accounts/{}/carddav", stack.account)).await;
+    assert_eq!(
+        settings.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&settings.body)
+    );
+    assert_eq!(json(&settings)["status"], "unconfigured");
+    let contacts = get(&router, "/api/contacts").await;
+    assert_eq!(
+        json(&contacts),
+        serde_json::json!({ "contacts": [], "configured": false })
+    );
+    let books = get(&router, "/api/addressbooks").await;
+    assert_eq!(json(&books), serde_json::json!({ "addressbooks": [] }));
+    let created = call(
+        &router,
+        Method::Post,
+        "/api/contacts",
+        br#"{"given":"Ada"}"#,
+    )
+    .await;
+    assert_eq!(created.status, 409, "the server has no address book");
+    assert_eq!(json(&created)["error"], "no_addressbook");
+}
+
+#[tokio::test]
 async fn calendar_routes_pass_through() {
     let stack = Stack::start().await;
     let router = Router::new(stack.replica().await);

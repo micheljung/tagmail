@@ -75,6 +75,12 @@ pub enum RouteId {
     Contact,
     UpdateContact,
     DeleteContact,
+    CarddavSettings,
+    UpdateCarddavSettings,
+    DiscoverCarddav,
+    ConfirmCarddavHost,
+    AddressBooks,
+    UpdateAddressBook,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -225,6 +231,32 @@ pub const ROUTES: &[Route] = &[
     route(Method::Get, "/api/contacts/{id}", RouteId::Contact),
     route(Method::Patch, "/api/contacts/{id}", RouteId::UpdateContact),
     route(Method::Delete, "/api/contacts/{id}", RouteId::DeleteContact),
+    route(
+        Method::Get,
+        "/api/accounts/{id}/carddav",
+        RouteId::CarddavSettings,
+    ),
+    route(
+        Method::Put,
+        "/api/accounts/{id}/carddav",
+        RouteId::UpdateCarddavSettings,
+    ),
+    route(
+        Method::Post,
+        "/api/accounts/{id}/carddav/discover",
+        RouteId::DiscoverCarddav,
+    ),
+    route(
+        Method::Post,
+        "/api/accounts/{id}/carddav/confirm-host",
+        RouteId::ConfirmCarddavHost,
+    ),
+    route(Method::Get, "/api/addressbooks", RouteId::AddressBooks),
+    route(
+        Method::Patch,
+        "/api/addressbooks",
+        RouteId::UpdateAddressBook,
+    ),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,6 +380,14 @@ mod tests {
         assert_eq!(
             resolve(Method::Get, &["contacts", "12"]),
             Ok((RouteId::Contact, vec!["12"]))
+        );
+        assert_eq!(
+            resolve(Method::Post, &["accounts", "3", "carddav", "confirm-host"]),
+            Ok((RouteId::ConfirmCarddavHost, vec!["3"]))
+        );
+        assert_eq!(
+            resolve(Method::Patch, &["addressbooks"]),
+            Ok((RouteId::UpdateAddressBook, vec![]))
         );
         assert_eq!(
             resolve(Method::Post, &["contacts", "12"]),

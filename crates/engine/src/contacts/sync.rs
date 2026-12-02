@@ -9,12 +9,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use tagmail_api_core::sqlite_contacts;
 use tagmail_core::AccountId;
 use tagmail_core::vcard;
 use tagmail_dav::{AddressBookInfo, DavError, MultigetItem, ResourceRef};
-use tagmail_store::CacheDb;
-use tagmail_store::carddav::{self, CarddavStatus};
+use tagmail_store::carddav::{self, CarddavStatus, ContactOp};
 use tagmail_store::contacts::{self, AddressBookRow, ContactData, NewContact};
+use tagmail_store::{CacheDb, ConfigDb, changes};
 use tokio::sync::{Notify, watch};
 use url::Url;
 
@@ -172,6 +173,9 @@ pub(crate) struct BookSync<'a> {
     pub dav: &'a dyn CardDav,
     pub info: &'a AddressBookInfo,
     pub row: &'a AddressBookRow,
+    /// The unsettled ops of the account, which the `contact` changes of
+    /// what is fetched show.
+    pub unsettled: &'a [ContactOp],
     /// Unix seconds.
     pub now: i64,
 }
@@ -232,9 +236,12 @@ impl BookSync<'_> {
             }
             written += puts.len() + skipped.len() + gone.len();
             let now = self.now;
+            let unsettled = self.unsettled.to_vec();
             write(self.cache, self.removing, self.row.account, move |tx| {
                 for card in &puts {
-                    contacts::put_contact(tx, book, card, now, |_| None)?;
+                    contacts::put_contact(tx, book, card, now, |row| {
+                        sqlite_contacts::payload(row, &unsettled)
+                    })?;
                 }
                 contacts::skip_contacts(tx, book, &skipped)?;
                 contacts::delete_contacts(tx, book, &gone)?;
@@ -354,10 +361,78 @@ impl AccountSync {
     }
 }
 
+/// Makes sure new contacts of `account` have an address book to go to:
+/// keeps its default while it is `listed`, else picks the first by href.
+/// Returns whether the default changed. An account without a `carddav`
+/// row is left alone.
+async fn ensure_default(
+    config: &ConfigDb,
+    account: AccountId,
+    listed: Vec<String>,
+) -> SyncResult<bool> {
+    Ok(config
+        .write(move |tx| {
+            let Some(c) = carddav::load_carddav(tx, account)? else {
+                return Ok(false);
+            };
+            let current = c.default_addressbook_href;
+            if current.as_ref().is_some_and(|d| listed.contains(d)) {
+                return Ok(false);
+            }
+            let next = listed.iter().min().cloned();
+            if next == current {
+                return Ok(false);
+            }
+            carddav::set_default_addressbook(tx, account, next.as_deref())?;
+            Ok(true)
+        })
+        .await?)
+}
+
+/// Caches the address books `listed` (href, name) of `account` and drops
+/// its others, with `addressbook` changes that carry their DTOs; returns
+/// the cached rows.
+pub(crate) async fn store_addressbooks(
+    cache: &CacheDb,
+    config: &ConfigDb,
+    removing: &Removing,
+    account: AccountId,
+    listed: Vec<(String, Option<String>)>,
+) -> SyncResult<Vec<AddressBookRow>> {
+    let hrefs: Vec<String> = listed.iter().map(|(h, _)| h.clone()).collect();
+    let moved = ensure_default(config, account, hrefs.clone()).await?;
+    let (prefs, defaults) = config
+        .read(|c| {
+            Ok((
+                carddav::addressbook_prefs(c)?,
+                carddav::default_addressbooks(c)?,
+            ))
+        })
+        .await?;
+    write(cache, removing, account, move |tx| {
+        for (href, name) in &listed {
+            contacts::upsert_addressbook(tx, account, href, name.as_deref(), true, |row| {
+                sqlite_contacts::addressbook_payload(row, &prefs, &defaults)
+            })?;
+        }
+        contacts::retain_addressbooks(tx, account, &hrefs)?;
+        let rows = contacts::addressbooks(tx, Some(account))?;
+        if moved {
+            changes::append_all(
+                tx,
+                &sqlite_contacts::addressbook_changes(&rows, &prefs, &defaults),
+            )?;
+        }
+        Ok(rows)
+    })
+    .await
+}
+
 /// Syncs every address book in the account's home at `now` (Unix
 /// seconds).
 pub(crate) async fn sync_account(
     cache: &CacheDb,
+    config: &ConfigDb,
     removing: &Removing,
     dav: &dyn CardDav,
     account: &CardAccount,
@@ -371,15 +446,13 @@ pub(crate) async fn sync_account(
         .iter()
         .map(|i| (href(&i.href), i.display_name.clone()))
         .collect();
-    let rows = write(cache, removing, id, move |tx| {
-        let hrefs: Vec<String> = listed.iter().map(|(h, _)| h.clone()).collect();
-        for (href, name) in &listed {
-            contacts::upsert_addressbook(tx, id, href, name.as_deref(), true)?;
-        }
-        contacts::retain_addressbooks(tx, id, &hrefs)?;
-        contacts::addressbooks(tx, Some(id))
-    })
-    .await?;
+    let rows = store_addressbooks(cache, config, removing, id, listed).await?;
+    let unsettled: Vec<ContactOp> = config
+        .read(|c| carddav::unsettled_ops(c, None))
+        .await?
+        .into_iter()
+        .filter(|o| o.account == id)
+        .collect();
     let mut report = AccountSync::default();
     for info in &infos {
         let key = href(&info.href);
@@ -393,6 +466,7 @@ pub(crate) async fn sync_account(
             dav,
             info,
             row,
+            unsettled: &unsettled,
             now,
         };
         match sync.run(&mut report_broken).await {
@@ -451,6 +525,7 @@ impl Runner {
         let dav = self.connect(&account)?;
         sync_account(
             &self.stores.cache,
+            &self.stores.config,
             &self.removing,
             dav.as_ref(),
             &account,

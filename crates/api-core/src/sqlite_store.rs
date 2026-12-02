@@ -6,8 +6,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::calendar_dto::{CalEventDto, CaldavSettingsDto, CalendarDto};
-use crate::contact_dto::{ContactDto, ContactImportResultDto, ContactPatchDto};
-use crate::contacts::{ContactInput, ContactPatched, Correspondent};
+use crate::contact_dto::{AddressBookDto, CarddavSettingsDto, ContactDto};
+use crate::contacts::{ContactSource, Correspondent};
 use crate::dto::{
     AccountDto, AccountStateDto, AddressDto, ArchiveModeDto, AuthMethod, ChangeDto, ChangeOpDto,
     EntityDto, LabelDto, MailboxDto, SpecialUseDto, ThreadRowDto, TlsMode,
@@ -17,9 +17,9 @@ use crate::signing::{KEY_LEN, UrlKeys};
 use crate::sqlite_calendar;
 use crate::sqlite_contacts;
 use crate::{
-    AccountPatch, AccountSummary, CaldavSettingsUpdate, CalendarPatch, ChangeFeed, ChangePage,
-    InvitationContext, MarkDeleting, MessageRecord, NewAccount, Secret, Store, StoreResult,
-    ThreadDetail, ThreadRows, View, ViewIndex,
+    AccountPatch, AccountSummary, AddressBookPatch, CaldavSettingsUpdate, CalendarPatch,
+    CarddavSettingsUpdate, ChangeFeed, ChangePage, InvitationContext, MarkDeleting, MessageRecord,
+    NewAccount, Secret, Store, StoreResult, ThreadDetail, ThreadRows, View, ViewIndex,
 };
 use tagmail_core::ops::{self, ArchiveMode};
 use tagmail_core::query::{Query, Term};
@@ -54,9 +54,6 @@ pub struct SqliteStore {
     blobs: Arc<BlobStore>,
     /// Woken after account changes are logged; set once the feed exists.
     feed: OnceLock<Arc<ChangeFeed>>,
-    /// Held across a contact write and logging its change, so changes are
-    /// logged in the order they were written.
-    contact_writes: tokio::sync::Mutex<()>,
 }
 
 const ACCOUNT_COLUMNS: &str = "id, name, imap_host, imap_port, imap_tls, smtp_host, smtp_port, \
@@ -171,7 +168,6 @@ impl SqliteStore {
             vault: Arc::new(vault),
             blobs: Arc::new(blobs),
             feed: OnceLock::new(),
-            contact_writes: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -253,30 +249,20 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Queues the writes of server contacts that a contact write made
-    /// (compatibility, see [`sqlite_contacts`]) and wakes the event
-    /// streams for the `contact` changes it logged.
-    async fn publish_contacts(
-        &self,
-        ops: Vec<tagmail_store::carddav::ContactOp>,
-    ) -> StoreResult<()> {
-        if !ops.is_empty() {
-            let now = now_secs();
-            self.config
-                .write(move |tx| {
-                    let known = sqlite_contacts::known_accounts(tx)?;
-                    for op in ops.into_iter().filter(|op| known.contains(&op.account)) {
-                        sqlite_contacts::queue(tx, op, now)?;
-                    }
-                    Ok(())
-                })
-                .await?;
-        }
-        let head = self.cache.head().await?;
-        if let Some(feed) = self.feed.get() {
-            feed.publish(head);
-        }
-        Ok(())
+    /// The unsettled contact ops, then what `rows` read from the cache
+    /// show under them.
+    async fn contact_view<F>(&self, rows: F) -> StoreResult<sqlite_contacts::View>
+    where
+        F: FnOnce(&rusqlite::Connection) -> tagmail_store::Result<Vec<contacts::ContactRow>>
+            + Send
+            + 'static,
+    {
+        let ops = self
+            .config
+            .read(|c| tagmail_store::carddav::unsettled_ops(c, None))
+            .await?;
+        let rows = self.cache.read(rows).await?;
+        Ok(sqlite_contacts::view(rows, &ops))
     }
 
     /// Dismisses a reminder on every device: `None` for an unknown key,
@@ -1516,62 +1502,210 @@ impl Store for SqliteStore {
     }
 
     async fn contacts(&self) -> StoreResult<Vec<ContactDto>> {
-        let rows = self.cache.read(contacts::contacts).await?;
-        Ok(rows.into_iter().map(sqlite_contacts::contact_dto).collect())
+        let view = self.contact_view(contacts::contacts).await?;
+        Ok(view.shown.into_iter().map(|s| s.contact).collect())
+    }
+
+    async fn contacts_configured(&self) -> StoreResult<bool> {
+        let accounts = self
+            .config
+            .read(tagmail_store::carddav::carddav_accounts)
+            .await?;
+        Ok(!accounts.is_empty())
     }
 
     async fn contact(&self, id: i64) -> StoreResult<Option<ContactDto>> {
-        let row = self
-            .cache
-            .read(move |conn| contacts::contact(conn, id))
-            .await?;
-        Ok(row.map(sqlite_contacts::contact_dto))
+        let view = if id > 0 {
+            self.contact_view(move |c| Ok(contacts::contact(c, id)?.into_iter().collect()))
+                .await?
+        } else {
+            self.contact_view(|_| Ok(Vec::new())).await?
+        };
+        Ok(view
+            .shown
+            .into_iter()
+            .map(|s| s.contact)
+            .find(|c| c.id == id))
     }
 
-    async fn create_contact(&self, contact: ContactInput) -> StoreResult<ContactDto> {
-        let now = now_secs();
-        let _order = self.contact_writes.lock().await;
-        let row = self
-            .cache
-            .write(move |tx| sqlite_contacts::create(tx, contact, now))
-            .await?;
-        self.publish_contacts(Vec::new()).await?;
-        Ok(sqlite_contacts::contact_dto(row))
-    }
-
-    async fn patch_contact(&self, id: i64, patch: ContactPatchDto) -> StoreResult<ContactPatched> {
-        let now = now_secs();
-        let _order = self.contact_writes.lock().await;
-        let (patched, op) = self
-            .cache
-            .write(move |tx| sqlite_contacts::patch(tx, id, patch, now))
-            .await?;
-        self.publish_contacts(op.into_iter().collect()).await?;
-        Ok(patched)
-    }
-
-    async fn delete_contact(&self, id: i64) -> StoreResult<bool> {
-        let _order = self.contact_writes.lock().await;
-        let (deleted, op) = self
-            .cache
-            .write(move |tx| sqlite_contacts::delete(tx, id))
-            .await?;
-        self.publish_contacts(op.into_iter().collect()).await?;
-        Ok(deleted)
-    }
-
-    async fn import_contacts(
+    async fn contact_by_uid(
         &self,
-        imported: Vec<ContactInput>,
-    ) -> StoreResult<ContactImportResultDto> {
-        let now = now_secs();
-        let _order = self.contact_writes.lock().await;
-        let (result, ops) = self
-            .cache
-            .write(move |tx| sqlite_contacts::import(tx, imported, now))
+        account: AccountId,
+        addressbook: String,
+        uid: String,
+    ) -> StoreResult<Option<ContactDto>> {
+        let (book, of) = (addressbook.clone(), uid.clone());
+        let ops = self
+            .config
+            .read(move |c| tagmail_store::carddav::unsettled_ops(c, Some((account, &book, &of))))
             .await?;
-        self.publish_contacts(ops).await?;
-        Ok(result)
+        let rows = self
+            .cache
+            .read(move |c| sqlite_contacts::rows_of(c, account, &addressbook, &uid))
+            .await?;
+        Ok(sqlite_contacts::view(rows, &ops)
+            .shown
+            .into_iter()
+            .next()
+            .map(|s| s.contact))
+    }
+
+    async fn contact_source(&self, id: i64) -> StoreResult<Option<ContactSource>> {
+        if id <= 0 {
+            return Ok(None);
+        }
+        let Some((row, raw)) = self
+            .cache
+            .read(move |c| {
+                Ok(match contacts::contact(c, id)? {
+                    Some(row) => Some((row, contacts::contact_vcard(c, id)?.unwrap_or_default())),
+                    None => None,
+                })
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        let (account, book, uid) = (row.account, row.addressbook_href.clone(), row.uid.clone());
+        let ops = self
+            .config
+            .read(move |c| tagmail_store::carddav::unsettled_ops(c, Some((account, &book, &uid))))
+            .await?;
+        let (href, etag) = (row.href.clone(), row.etag.clone());
+        let Some(shown) = sqlite_contacts::view(vec![row], &ops).shown.pop() else {
+            return Ok(None);
+        };
+        Ok(Some(ContactSource {
+            contact: shown.contact,
+            vcard: shown
+                .vcard
+                .unwrap_or_else(|| String::from_utf8_lossy(&raw).into_owned()),
+            href,
+            etag,
+        }))
+    }
+
+    async fn contact_vcards(&self) -> StoreResult<Vec<String>> {
+        let ops = self
+            .config
+            .read(|c| tagmail_store::carddav::unsettled_ops(c, None))
+            .await?;
+        Ok(self
+            .cache
+            .read(move |c| {
+                let rows = contacts::contacts(c)?;
+                let mut shown = sqlite_contacts::view(rows, &ops).shown;
+                shown.sort_by_cached_key(|s| (s.contact.name.to_lowercase(), s.contact.id));
+                let mut cards = Vec::with_capacity(shown.len());
+                for s in shown {
+                    let text = match s.vcard {
+                        Some(text) => text,
+                        None => String::from_utf8_lossy(
+                            &contacts::contact_vcard(c, s.contact.id)?.unwrap_or_default(),
+                        )
+                        .into_owned(),
+                    };
+                    cards.push(text);
+                }
+                Ok(cards)
+            })
+            .await?)
+    }
+
+    async fn addressbooks(&self) -> StoreResult<Vec<AddressBookDto>> {
+        let (prefs, defaults) = self
+            .config
+            .read(|c| {
+                Ok((
+                    tagmail_store::carddav::addressbook_prefs(c)?,
+                    tagmail_store::carddav::default_addressbooks(c)?,
+                ))
+            })
+            .await?;
+        let rows = self.cache.read(|c| contacts::addressbooks(c, None)).await?;
+        Ok(sqlite_contacts::addressbooks(&rows, &prefs, &defaults))
+    }
+
+    async fn update_addressbook(
+        &self,
+        patch: AddressBookPatch,
+    ) -> StoreResult<Option<AddressBookDto>> {
+        let account = patch.account;
+        let rows = self
+            .cache
+            .read(move |c| contacts::addressbooks(c, Some(account)))
+            .await?;
+        if !rows.iter().any(|r| r.href == patch.href) {
+            return Ok(None);
+        }
+        let href = patch.href.clone();
+        let (prefs, defaults, default_moved) = self
+            .config
+            .write(move |tx| {
+                use tagmail_store::carddav;
+                carddav::update_addressbook_pref(
+                    tx,
+                    patch.account,
+                    &patch.href,
+                    patch.visible,
+                    patch.sort,
+                )?;
+                let default = carddav::load_carddav(tx, patch.account)?
+                    .and_then(|c| c.default_addressbook_href);
+                let is_default = default.as_deref() == Some(patch.href.as_str());
+                let moved = match patch.default {
+                    Some(true) if !is_default => {
+                        carddav::set_default_addressbook(tx, patch.account, Some(&patch.href))?;
+                        true
+                    }
+                    Some(false) if is_default => {
+                        carddav::set_default_addressbook(tx, patch.account, None)?;
+                        true
+                    }
+                    _ => false,
+                };
+                Ok((
+                    carddav::addressbook_prefs(tx)?,
+                    carddav::default_addressbooks(tx)?,
+                    moved.then_some(patch.href),
+                ))
+            })
+            .await?;
+        let touched: Vec<contacts::AddressBookRow> = rows
+            .into_iter()
+            .filter(|r| default_moved.is_some() || r.href == href)
+            .collect();
+        self.emit_all(sqlite_contacts::addressbook_changes(
+            &touched, &prefs, &defaults,
+        ))
+        .await?;
+        Ok(sqlite_contacts::addressbooks(&touched, &prefs, &defaults)
+            .into_iter()
+            .find(|b| b.href == href))
+    }
+
+    async fn carddav_settings(&self, id: AccountId) -> StoreResult<Option<CarddavSettingsDto>> {
+        let config = self
+            .config
+            .read(move |conn| sqlite_contacts::settings(conn, id))
+            .await?;
+        Ok(config.as_ref().map(sqlite_contacts::settings_dto))
+    }
+
+    async fn save_carddav_settings(
+        &self,
+        id: AccountId,
+        update: CarddavSettingsUpdate,
+    ) -> StoreResult<Option<CarddavSettingsDto>> {
+        let sealed = match (&update.username, &update.password) {
+            (Some(_), Some(password)) => Some(self.vault.seal_carddav(id, password.expose())?),
+            _ => None,
+        };
+        let config = self
+            .config
+            .write(move |tx| sqlite_contacts::save_settings(tx, id, update, sealed))
+            .await?;
+        Ok(config.as_ref().map(sqlite_contacts::settings_dto))
     }
 
     async fn recent_correspondents(&self, window: usize) -> StoreResult<Vec<Correspondent>> {

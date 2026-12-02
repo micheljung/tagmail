@@ -454,11 +454,14 @@ async fn version_reports_api_and_min_client() {
     let body = json_body(&resp);
     assert_eq!(body["api"], json!({ "major": 1, "minor": 5 }));
     assert_eq!(body["minClient"], json!({ "major": 1, "minor": 0 }));
-    let features = if cfg!(feature = "calendar") {
-        json!(["calendar"])
-    } else {
-        json!([])
-    };
+    let features: Vec<&str> = [
+        cfg!(feature = "calendar").then_some("calendar"),
+        cfg!(feature = "contacts").then_some("contacts"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let features = json!(features);
     assert_eq!(body["features"], features);
     assert_eq!(resp.header("x-content-type-options"), Some("nosniff"));
     assert!(resp.header("content-security-policy").is_some());
@@ -1133,6 +1136,7 @@ fn op_dto(id: &str, status: OpStatusDto) -> OpDto {
         created_at: 1,
         domain: tagmail_api_core::ops_dto::OpDomainDto::Mail,
         calendar: None,
+        contact: None,
     }
 }
 

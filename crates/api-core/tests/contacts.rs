@@ -1,5 +1,8 @@
-//! `/api/contacts` over the server's databases: CRUD, suggestions,
-//! vCard import and export, and the `contact` change.
+//! `/api/contacts`, `/api/addressbooks` and `/api/accounts/{id}/carddav`
+//! over the server's databases: reads from the CardDAV cache, writes
+//! queued as contact ops (a stand-in for the engine runs them), the
+//! `contact`, `addressbook` and `contact_op` changes, suggestions and vCard
+//! import and export.
 #![cfg(feature = "sqlite")]
 
 use std::sync::Arc;
@@ -7,17 +10,318 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tagmail_api_core::sqlite_store::SqliteStore;
 use tagmail_api_core::{Api, Method, Request, Response, Store};
+use tagmail_core::AccountId;
+use tagmail_store::contacts::{ContactData, NewContact};
 use tagmail_store::{BlobStore, CacheDb, ConfigDb, MasterKey};
 use tempfile::TempDir;
 
-async fn api(dir: &TempDir) -> Api<SqliteStore> {
+const ACCOUNT: AccountId = AccountId(1);
+const BOOK: &str = "/dav/ab/contacts/";
+
+#[cfg(feature = "contacts")]
+mod queue {
+    //! A [`ContactService`] that queues like the engine and runs ops on
+    //! demand ([`land`]) the way the contacts runner does.
+
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    use tagmail_api_core::contact_dto::CarddavDiscoveryDto;
+    use tagmail_api_core::ops_dto::OpDto;
+    use tagmail_api_core::sqlite_contacts;
+    use tagmail_api_core::{
+        BoxFuture, CarddavError, ContactService, ContactWrite, ContactWriteKind, Submitted,
+        WriteError, WriteResult,
+    };
+    use tagmail_core::ops::OpState;
+    use tagmail_store::carddav::{self, ContactOp, ContactOpKind, Inserted};
+    use tagmail_store::contacts;
+
+    use super::*;
+
+    pub struct Queue {
+        pub store: Arc<SqliteStore>,
+        seq: AtomicI64,
+    }
+
+    impl Queue {
+        pub fn new(store: Arc<SqliteStore>) -> Queue {
+            Queue {
+                store,
+                seq: AtomicI64::new(1_000),
+            }
+        }
+    }
+
+    impl ContactService for Queue {
+        fn discover(
+            &self,
+            _account: AccountId,
+        ) -> BoxFuture<Result<CarddavDiscoveryDto, CarddavError>> {
+            Box::pin(async { Err(CarddavError::Unavailable("offline".into())) })
+        }
+
+        fn confirm_host(
+            &self,
+            _account: AccountId,
+            _host: String,
+        ) -> BoxFuture<Result<CarddavDiscoveryDto, CarddavError>> {
+            Box::pin(async { Err(CarddavError::HostMismatch) })
+        }
+
+        fn settings_changed(&self, _account: AccountId) {}
+
+        fn submit(&self, writes: Vec<ContactWrite>) -> BoxFuture<WriteResult<Vec<Submitted>>> {
+            let ops: Vec<ContactOp> = writes
+                .into_iter()
+                .map(|w| ContactOp {
+                    href: w.href,
+                    vcard: w.vcard,
+                    base_vcard: w.base_vcard,
+                    if_match: w.if_match,
+                    ..ContactOp::new(
+                        w.op_id,
+                        self.seq.fetch_add(1, Ordering::SeqCst),
+                        w.account,
+                        w.addressbook_href,
+                        w.uid,
+                        match w.kind {
+                            ContactWriteKind::Create => ContactOpKind::Create,
+                            ContactWriteKind::Update => ContactOpKind::Update,
+                            ContactWriteKind::Delete => ContactOpKind::Delete,
+                        },
+                        5,
+                    )
+                })
+                .collect();
+            let store = self.store.clone();
+            Box::pin(async move {
+                let (inserted, _) =
+                    sqlite_contacts::queue(store.config(), store.cache(), ops.clone())
+                        .await
+                        .map_err(WriteError::internal)?;
+                ops.iter()
+                    .zip(inserted)
+                    .map(|(op, i)| match i {
+                        Inserted::Created => Ok(Submitted::Created(sqlite_contacts::op_dto(op))),
+                        Inserted::Existing(e) => {
+                            Ok(Submitted::Existing(sqlite_contacts::op_dto(&e)))
+                        }
+                        Inserted::OtherDomain => Err(WriteError::Conflict("taken".into())),
+                    })
+                    .collect()
+            })
+        }
+
+        fn existing(&self, op_id: String) -> BoxFuture<WriteResult<Option<OpDto>>> {
+            let store = self.store.clone();
+            Box::pin(async move {
+                let op = store
+                    .config()
+                    .read(move |c| carddav::load_op(c, &op_id))
+                    .await
+                    .map_err(WriteError::internal)?;
+                Ok(op.as_ref().map(sqlite_contacts::op_dto))
+            })
+        }
+    }
+
+    /// Runs every pending op as the server accepting it would: the cache
+    /// holds the written card, the op is done.
+    pub async fn land(store: &SqliteStore) {
+        let ops = store
+            .config()
+            .read(|c| carddav::unsettled_ops(c, None))
+            .await
+            .unwrap();
+        let mut ran = Vec::new();
+        for mut op in ops.into_iter().filter(|o| o.state == OpState::Pending) {
+            let href = op
+                .href
+                .clone()
+                .unwrap_or_else(|| format!("{}{}.vcf", op.addressbook_href, op.uid));
+            let (account, book, uid, text, kind) = (
+                op.account,
+                op.addressbook_href.clone(),
+                op.uid.clone(),
+                op.vcard.clone(),
+                op.kind,
+            );
+            let etag = format!("\"{}\"", op.seq);
+            let tag = etag.clone();
+            let key = href.clone();
+            store
+                .cache()
+                .write(move |tx| {
+                    let book = contacts::addressbook(tx, account, &book)?.unwrap();
+                    match kind {
+                        ContactOpKind::Delete => {
+                            contacts::delete_contacts(tx, book.id, &[key])?;
+                        }
+                        _ => {
+                            let text = text.unwrap();
+                            let card = tagmail_core::vcard::parse(&text).remove(0);
+                            contacts::put_contact(
+                                tx,
+                                book.id,
+                                &NewContact {
+                                    href: key,
+                                    etag: Some(tag),
+                                    uid,
+                                    vcard: text.into_bytes(),
+                                    data: ContactData::from_card(&card),
+                                },
+                                9,
+                                |row| sqlite_contacts::payload(row, &[]),
+                            )?;
+                        }
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            op.state = OpState::Done;
+            op.href = Some(href);
+            op.if_match = Some(etag);
+            let saved = op.clone();
+            store
+                .config()
+                .write(move |tx| carddav::save_op_state(tx, &saved))
+                .await
+                .unwrap();
+            ran.push(op);
+        }
+        sqlite_contacts::log_ops(store.config(), store.cache(), ran)
+            .await
+            .unwrap();
+    }
+
+    /// Fails the op `op_id` as a conflict with the server copy `theirs`.
+    pub async fn conflict(store: &SqliteStore, op_id: &str, theirs: &str) {
+        let (id, theirs) = (op_id.to_owned(), theirs.to_owned());
+        let op = store
+            .config()
+            .write(move |tx| {
+                let mut op = carddav::load_op(tx, &id)?.unwrap();
+                op.state = OpState::Failed;
+                op.error = Some("conflict".into());
+                op.conflict_vcard = Some(theirs);
+                op.conflict_etag = Some("\"theirs\"".into());
+                carddav::save_op_state(tx, &op)?;
+                Ok(op)
+            })
+            .await
+            .unwrap();
+        sqlite_contacts::log_ops(store.config(), store.cache(), vec![op])
+            .await
+            .unwrap();
+    }
+}
+
+struct Fixture {
+    api: Api<SqliteStore>,
+    store: Arc<SqliteStore>,
+    _dir: TempDir,
+}
+
+async fn fixture() -> Fixture {
+    let dir = TempDir::new().unwrap();
     let config = ConfigDb::open(&dir.path().join("config.db")).unwrap();
     let cache = CacheDb::open(&dir.path().join("cache.db")).unwrap();
     let blobs = BlobStore::open(&dir.path().join("blobs")).unwrap();
-    let store = SqliteStore::open(config, cache, blobs, &MasterKey::generate())
+    let store = Arc::new(
+        SqliteStore::open(config, cache, blobs, &MasterKey::generate())
+            .await
+            .unwrap(),
+    );
+    #[cfg_attr(not(feature = "contacts"), expect(unused_mut))]
+    let mut api = Api::new(store.clone(), None);
+    #[cfg(feature = "contacts")]
+    {
+        api = api.with_contacts(Arc::new(queue::Queue::new(store.clone())));
+    }
+    store
+        .config()
+        .write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO account (id, name, imap_host, imap_port, imap_tls, smtp_host, \
+                 smtp_port, smtp_tls, username, secret_ct, secret_nonce, email) \
+                 VALUES (1, 'a', 'h', 993, 'tls', 'h', 465, 'tls', 'u', x'00', x'00', \
+                 'me@example.com');",
+            )?;
+            Ok(())
+        })
         .await
         .unwrap();
-    Api::new(Arc::new(store), None)
+    Fixture {
+        api,
+        store,
+        _dir: dir,
+    }
+}
+
+/// Account 1 with a discovered address book home holding [`BOOK`], the
+/// default for new contacts.
+async fn configured() -> Fixture {
+    let f = fixture().await;
+    f.store
+        .config()
+        .write(|tx| {
+            let config = tagmail_store::carddav::CarddavConfig {
+                home_url: Some("https://dav.example.com/dav/ab/".into()),
+                confirmed_host: Some("dav.example.com".into()),
+                default_addressbook_href: Some(BOOK.into()),
+                status: tagmail_store::carddav::CarddavStatus::Ok,
+                ..Default::default()
+            };
+            tagmail_store::carddav::save_carddav(tx, ACCOUNT, &config)
+        })
+        .await
+        .unwrap();
+    f.store
+        .cache()
+        .write(|tx| {
+            tagmail_store::contacts::upsert_addressbook(
+                tx,
+                ACCOUNT,
+                BOOK,
+                Some("Contacts"),
+                true,
+                |_| None,
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    f
+}
+
+/// Caches `raw` as the server's copy at `href`; returns its id.
+async fn server_card(store: &SqliteStore, href: &str, raw: &str) -> i64 {
+    let (href, raw) = (href.to_owned(), raw.to_owned());
+    store
+        .cache()
+        .write(move |tx| {
+            let book = tagmail_store::contacts::addressbook(tx, ACCOUNT, BOOK)?
+                .unwrap()
+                .id;
+            let card = tagmail_core::vcard::parse(&raw).remove(0);
+            let row = tagmail_store::contacts::put_contact(
+                tx,
+                book,
+                &NewContact {
+                    href,
+                    etag: Some("\"e1\"".to_owned()),
+                    uid: card.uid.clone().unwrap(),
+                    vcard: raw.clone().into_bytes(),
+                    data: ContactData::from_card(&card),
+                },
+                1,
+                |_| Some("{}".to_owned()),
+            )?;
+            Ok(row.id)
+        })
+        .await
+        .unwrap()
 }
 
 async fn call(api: &Api<SqliteStore>, method: Method, path: &str, body: Value) -> Response {
@@ -46,9 +350,9 @@ fn json_of(resp: &Response) -> Value {
     })
 }
 
-async fn create(api: &Api<SqliteStore>, body: Value) -> Value {
-    let resp = call(api, Method::Post, "/api/contacts", body).await;
-    assert_eq!(resp.status, 201, "{}", String::from_utf8_lossy(&resp.body));
+async fn get(api: &Api<SqliteStore>, path: &str) -> Value {
+    let resp = call(api, Method::Get, path, Value::Null).await;
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
     json_of(&resp)
 }
 
@@ -61,121 +365,568 @@ fn names(list: &Value) -> Vec<&str> {
         .collect()
 }
 
+async fn changes_since(api: &Api<SqliteStore>, start: &str) -> Vec<Value> {
+    let path = format!("/api/changes?since={start}&include=contacts");
+    get(api, &path).await["changes"].as_array().unwrap().clone()
+}
+
+const GRACE: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:srv-1\r\nFN:Grace Hopper\r\n\
+     N:Hopper;Grace;;;\r\nitem1.EMAIL;type=INTERNET:grace@example.com\r\n\
+     item1.X-ABLabel:Navy\r\nPHOTO;ENCODING=b;TYPE=JPEG:AAAA\r\nEND:VCARD\r\n";
+
 #[tokio::test]
-async fn contacts_are_created_listed_updated_and_deleted() {
-    let dir = TempDir::new().unwrap();
-    let api = api(&dir).await;
-    let ada = create(
-        &api,
-        json!({
-            "given": " Ada ",
-            "family": "Lovelace",
-            "emails": [{"value": "ada@example.com", "label": "work"}],
-            "phones": [{"value": "+44 20 7946 0000"}],
-            "birthday": "1815-12-10",
-        }),
+async fn without_carddav_the_list_is_empty_and_unconfigured() {
+    let f = fixture().await;
+    assert_eq!(
+        get(&f.api, "/api/contacts").await,
+        json!({ "contacts": [], "configured": false })
+    );
+    let resp = call(
+        &f.api,
+        Method::Post,
+        "/api/contacts",
+        json!({ "given": "Ada" }),
     )
     .await;
-    assert_eq!(ada["name"], "Ada Lovelace");
+    if cfg!(feature = "contacts") {
+        assert_eq!(resp.status, 409);
+        assert_eq!(json_of(&resp)["error"], "no_addressbook");
+        let settings = get(&f.api, "/api/accounts/1/carddav").await;
+        assert_eq!(settings["status"], "unconfigured");
+        assert_eq!(settings["hasPassword"], false);
+        assert_eq!(
+            get(&f.api, "/api/addressbooks").await,
+            json!({ "addressbooks": [] })
+        );
+    } else {
+        assert_eq!(resp.status, 404);
+        assert_eq!(json_of(&resp)["error"], "feature_disabled");
+    }
+}
+
+#[cfg(feature = "contacts")]
+#[tokio::test]
+async fn writes_without_an_engine_answer_503() {
+    let dir = TempDir::new().unwrap();
+    let store = SqliteStore::open(
+        ConfigDb::open(&dir.path().join("config.db")).unwrap(),
+        CacheDb::open(&dir.path().join("cache.db")).unwrap(),
+        BlobStore::open(&dir.path().join("blobs")).unwrap(),
+        &MasterKey::generate(),
+    )
+    .await
+    .unwrap();
+    let api = Api::new(Arc::new(store), None);
+    for (method, path) in [
+        (Method::Post, "/api/contacts"),
+        (Method::Patch, "/api/contacts/1"),
+        (Method::Delete, "/api/contacts/1"),
+        (Method::Post, "/api/contacts/import"),
+        (Method::Post, "/api/accounts/1/carddav/discover"),
+    ] {
+        let resp = call(&api, method, path, json!({})).await;
+        assert_eq!(resp.status, 503, "{path}");
+        assert_eq!(json_of(&resp)["error"], "engine_unavailable");
+    }
+}
+
+#[cfg(feature = "contacts")]
+#[tokio::test]
+async fn a_new_contact_is_pending_until_the_server_has_it() {
+    let f = configured().await;
+    let start = f.store.head().await.unwrap().to_string();
+    let body = json!({
+        "opId": "new-ada",
+        "given": " Ada ",
+        "family": "Lovelace",
+        "emails": [{"value": "ada@example.com", "label": "work"}],
+        "favorite": true,
+    });
+    let resp = call(&f.api, Method::Post, "/api/contacts", body.clone()).await;
+    assert_eq!(resp.status, 202, "{}", String::from_utf8_lossy(&resp.body));
+    let written = json_of(&resp);
+    let op = &written["op"];
+    assert_eq!(op["opId"], "new-ada");
+    assert_eq!(op["kind"], "contact.create");
+    assert_eq!(op["domain"], "contact");
+    assert_eq!(op["status"], "pending");
+    assert_eq!(op["contact"]["addressbookHref"], BOOK);
+    assert_eq!(op["contact"]["name"], "Ada Lovelace");
+    let ada = &written["contact"];
+    let seq = op["seq"].as_i64().unwrap();
+    assert_eq!(ada["id"], -seq, "a new contact has its op's negative seq");
+    assert_eq!(ada["accountId"], 1);
+    assert_eq!(ada["addressbookHref"], BOOK);
+    assert_eq!(ada["syncState"], "pending");
+    assert_eq!(ada["opId"], "new-ada");
     assert_eq!(ada["given"], "Ada");
-    assert_eq!(ada["displayName"], Value::Null);
-    assert_eq!(ada["favorite"], false);
-    assert_eq!(ada["uid"].as_str().unwrap().len(), 36);
-    let id = ada["id"].as_i64().unwrap();
-    create(&api, json!({"org": "ACME"})).await;
-    create(&api, json!({"emails": [{"value": "zed@example.com"}]})).await;
+    assert_eq!(ada["favorite"], true);
 
-    let list = json_of(&call(&api, Method::Get, "/api/contacts", Value::Null).await);
-    assert_eq!(names(&list), ["ACME", "Ada Lovelace", "zed@example.com"]);
-    let found = json_of(&call(&api, Method::Get, "/api/contacts?q=7946", Value::Null).await);
-    assert_eq!(names(&found), ["Ada Lovelace"]);
-
-    let path = format!("/api/contacts/{id}");
-    let got = json_of(&call(&api, Method::Get, &path, Value::Null).await);
-    assert_eq!(got, ada);
-
+    let again = call(&f.api, Method::Post, "/api/contacts", body).await;
+    assert_eq!(again.status, 200, "the same op id answers the same op");
+    assert_eq!(json_of(&again)["op"]["seq"], seq);
+    let list = get(&f.api, "/api/contacts").await;
+    assert_eq!(list["configured"], true);
+    assert_eq!(names(&list), ["Ada Lovelace"]);
+    assert_eq!(get(&f.api, &format!("/api/contacts/{}", -seq)).await, *ada);
     let resp = call(
-        &api,
+        &f.api,
+        Method::Patch,
+        &format!("/api/contacts/{}", -seq),
+        json!({"title": "Countess"}),
+    )
+    .await;
+    assert_eq!(resp.status, 409);
+    assert_eq!(json_of(&resp)["error"], "pending");
+
+    queue::land(&f.store).await;
+    let list = get(&f.api, "/api/contacts").await;
+    let landed = &list["contacts"][0];
+    assert!(landed["id"].as_i64().unwrap() > 0);
+    assert_eq!(landed["syncState"], "synced");
+    assert_eq!(landed["opId"], Value::Null);
+    assert_eq!(landed["uid"], ada["uid"]);
+    let vcf = String::from_utf8(
+        call(&f.api, Method::Get, "/api/contacts/export", Value::Null)
+            .await
+            .body,
+    )
+    .unwrap();
+    assert!(vcf.contains("X-TAGMAIL-FAVORITE:1\r\n"), "{vcf}");
+
+    let log = changes_since(&f.api, &start).await;
+    let kinds: Vec<(&str, i64, &str)> = log
+        .iter()
+        .map(|c| {
+            (
+                c["entity"].as_str().unwrap(),
+                c["id"].as_i64().unwrap(),
+                c["op"]["kind"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let real = landed["id"].as_i64().unwrap();
+    assert_eq!(
+        kinds,
+        [
+            ("contact_op", seq, "upsert"),
+            ("contact", -seq, "upsert"),
+            ("contact", real, "upsert"),
+            ("contact_op", seq, "upsert"),
+            ("contact", real, "upsert"),
+            ("contact", -seq, "delete"),
+        ]
+    );
+    assert_eq!(log[1]["payload"], *ada);
+    assert_eq!(log[3]["payload"]["status"], "done");
+    for upsert in log.iter().filter(|c| c["op"]["kind"] == "upsert") {
+        assert!(upsert["payload"].is_object(), "{upsert}");
+    }
+    assert_eq!(log[4]["payload"], *landed);
+}
+
+#[cfg(feature = "contacts")]
+#[tokio::test]
+async fn edits_keep_what_tagmail_does_not_model_and_deletes_hide_the_contact() {
+    let f = configured().await;
+    let id = server_card(&f.store, &format!("{BOOK}srv-1.vcf"), GRACE).await;
+    let path = format!("/api/contacts/{id}");
+    let resp = call(
+        &f.api,
         Method::Patch,
         &path,
-        json!({"favorite": true, "family": "", "displayName": "Countess"}),
+        json!({"opId": "edit-1", "title": "Rear Admiral"}),
+    )
+    .await;
+    assert_eq!(resp.status, 202);
+    let written = json_of(&resp);
+    assert_eq!(written["contact"]["id"], id);
+    assert_eq!(written["contact"]["title"], "Rear Admiral");
+    assert_eq!(written["contact"]["syncState"], "pending");
+    assert_eq!(written["op"]["kind"], "contact.update");
+
+    // A second edit is made over the first, still queued one.
+    let resp = call(
+        &f.api,
+        Method::Patch,
+        &path,
+        json!({"opId": "edit-2", "org": "US Navy"}),
+    )
+    .await;
+    assert_eq!(resp.status, 202);
+    let shown = get(&f.api, &path).await;
+    assert_eq!(shown["title"], "Rear Admiral");
+    assert_eq!(shown["org"], "US Navy");
+    assert_eq!(shown["opId"], "edit-2");
+
+    let ops = f
+        .store
+        .config()
+        .read(|c| tagmail_store::carddav::ops(c, None))
+        .await
+        .unwrap();
+    assert_eq!(ops.len(), 2);
+    let first = &ops[0];
+    assert_eq!(first.href.as_deref(), Some(&*format!("{BOOK}srv-1.vcf")));
+    assert_eq!(first.if_match.as_deref(), Some("\"e1\""));
+    assert_eq!(first.base_vcard.as_deref(), Some(GRACE));
+    assert_eq!(ops[1].base_vcard, first.vcard, "made over the first edit");
+    let written = ops[1].vcard.as_deref().unwrap();
+    for kept in [
+        "PHOTO;ENCODING=b;TYPE=JPEG:AAAA\r\n",
+        "item1.X-ABLabel:Navy\r\n",
+        "UID:srv-1\r\n",
+        "TITLE:Rear Admiral\r\n",
+        "ORG:US Navy\r\n",
+    ] {
+        assert!(written.contains(kept), "lost {kept:?}: {written}");
+    }
+    let export = String::from_utf8(
+        call(&f.api, Method::Get, "/api/contacts/export", Value::Null)
+            .await
+            .body,
+    )
+    .unwrap();
+    assert_eq!(export, written, "export carries the queued card");
+
+    let resp = call(
+        &f.api,
+        Method::Delete,
+        &format!("{path}?opId=gone-1"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(resp.status, 202);
+    let deleted = json_of(&resp);
+    assert_eq!(deleted["contact"], Value::Null);
+    assert_eq!(deleted["op"]["kind"], "contact.delete");
+    assert_eq!(get(&f.api, "/api/contacts").await["contacts"], json!([]));
+    assert_eq!(
+        call(&f.api, Method::Get, &path, Value::Null).await.status,
+        404
+    );
+    let ops = f
+        .store
+        .config()
+        .read(|c| tagmail_store::carddav::ops(c, None))
+        .await
+        .unwrap();
+    assert_eq!(ops[2].base_vcard, ops[1].vcard, "a delete over the edits");
+    assert_eq!(ops[2].if_match.as_deref(), Some("\"e1\""));
+    let replay = call(
+        &f.api,
+        Method::Delete,
+        &format!("{path}?opId=gone-1"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(replay.status, 200);
+    assert_eq!(json_of(&replay)["op"]["opId"], "gone-1");
+
+    queue::land(&f.store).await;
+    assert_eq!(get(&f.api, "/api/contacts").await["contacts"], json!([]));
+}
+
+#[cfg(feature = "contacts")]
+#[tokio::test]
+async fn a_conflict_shows_the_server_copy() {
+    let f = configured().await;
+    let id = server_card(&f.store, &format!("{BOOK}srv-1.vcf"), GRACE).await;
+    let path = format!("/api/contacts/{id}");
+    call(
+        &f.api,
+        Method::Patch,
+        &path,
+        json!({"opId": "edit", "title": "Mine"}),
+    )
+    .await;
+    let start = f.store.head().await.unwrap().to_string();
+    queue::conflict(&f.store, "edit", GRACE).await;
+    let shown = get(&f.api, &path).await;
+    assert_eq!(shown["syncState"], "conflict");
+    assert_eq!(shown["opId"], "edit");
+    assert_eq!(shown["title"], Value::Null, "the server copy shows");
+    let log = changes_since(&f.api, &start).await;
+    assert_eq!(log[0]["entity"], "contact_op");
+    assert_eq!(log[0]["payload"]["status"], "failed");
+    assert_eq!(log[0]["payload"]["contact"]["conflict"], true);
+    assert_eq!(log[1]["entity"], "contact");
+    assert_eq!(log[1]["payload"], shown);
+
+    // A new edit is made over the server copy and shows as pending.
+    let resp = call(
+        &f.api,
+        Method::Patch,
+        &path,
+        json!({"opId": "again", "title": "Second"}),
+    )
+    .await;
+    assert_eq!(resp.status, 202);
+    let shown = get(&f.api, &path).await;
+    assert_eq!(shown["syncState"], "pending");
+    assert_eq!(shown["opId"], "again");
+    assert_eq!(shown["title"], "Second");
+    let ops = f
+        .store
+        .config()
+        .read(|c| tagmail_store::carddav::ops(c, None))
+        .await
+        .unwrap();
+    assert_eq!(ops[1].base_vcard.as_deref(), Some(GRACE));
+}
+
+#[cfg(feature = "contacts")]
+#[tokio::test]
+async fn invalid_writes_are_refused() {
+    let f = configured().await;
+    for (body, field) in [
+        (json!({}), "displayName"),
+        (json!({"emails": [{"value": "nope"}]}), "emails"),
+        (json!({"opId": "bad id", "given": "A"}), "opId"),
+        (
+            json!({"given": "A", "accountId": 1, "addressbookHref": "/other/"}),
+            "addressbookHref",
+        ),
+        (json!({"given": "A", "addressbookHref": BOOK}), "accountId"),
+    ] {
+        let resp = call(&f.api, Method::Post, "/api/contacts", body.clone()).await;
+        assert_eq!(resp.status, 422, "{body}");
+        assert_eq!(json_of(&resp)["field"], field, "{body}");
+    }
+    let id = server_card(&f.store, &format!("{BOOK}srv-1.vcf"), GRACE).await;
+    let resp = call(
+        &f.api,
+        Method::Patch,
+        &format!("/api/contacts/{id}"),
+        json!({"given": "", "family": "", "displayName": "", "emails": []}),
+    )
+    .await;
+    assert_eq!(resp.status, 422, "a patch may not leave the contact empty");
+    for path in ["/api/contacts/999", "/api/contacts/x", "/api/contacts/0"] {
+        let resp = call(&f.api, Method::Patch, path, json!({"title": "T"})).await;
+        assert_eq!(resp.status, 404, "{path}");
+    }
+}
+
+#[cfg(feature = "contacts")]
+#[tokio::test]
+async fn imports_queue_creates_and_updates() {
+    let f = configured().await;
+    let id = server_card(&f.store, &format!("{BOOK}srv-1.vcf"), GRACE).await;
+    let import = |vcf: String| {
+        let api = &f.api;
+        async move {
+            let resp = call(
+                api,
+                Method::Post,
+                "/api/contacts/import",
+                json!({"vcf": vcf}),
+            )
+            .await;
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+            json_of(&resp)
+        }
+    };
+    let export = String::from_utf8(
+        call(&f.api, Method::Get, "/api/contacts/export", Value::Null)
+            .await
+            .body,
+    )
+    .unwrap();
+    assert_eq!(export, GRACE, "the server's card, unchanged");
+    assert_eq!(
+        import(export).await,
+        json!({"created": 0, "updated": 0, "skipped": 1, "queued": 0}),
+        "re-importing an export changes nothing"
+    );
+
+    let file = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:New Person\r\n\
+        EMAIL:new@example.com\r\nEND:VCARD\r\n\
+        BEGIN:VCARD\r\nVERSION:4.0\r\nUID:dup\r\nFN:New Again\r\n\
+        EMAIL:NEW@example.com\r\nTEL:+1\r\nEND:VCARD\r\n\
+        BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Grace by mail\r\n\
+        EMAIL:hopper@new.example\r\nEMAIL:GRACE@example.com\r\nEND:VCARD\r\n\
+        BEGIN:VCARD\r\nVERSION:4.0\r\nEMAIL:not-an-email\r\nEND:VCARD\r\n";
+    assert_eq!(
+        import(file.to_owned()).await,
+        json!({"created": 1, "updated": 2, "skipped": 1, "queued": 2})
+    );
+    let list = get(&f.api, "/api/contacts").await;
+    assert_eq!(names(&list), ["Grace by mail", "New Again"]);
+    let grace = get(&f.api, &format!("/api/contacts/{id}")).await;
+    assert_eq!(grace["syncState"], "pending");
+    assert_eq!(
+        grace["emails"],
+        json!([
+            {"value": "grace@example.com", "label": null},
+            {"value": "hopper@new.example", "label": null},
+        ]),
+        "stored emails first, new ones appended"
+    );
+    let ops = f
+        .store
+        .config()
+        .read(|c| tagmail_store::carddav::ops(c, None))
+        .await
+        .unwrap();
+    assert_eq!(ops.len(), 2);
+    assert!(
+        ops[0]
+            .vcard
+            .as_deref()
+            .unwrap()
+            .contains("PHOTO;ENCODING=b;TYPE=JPEG:AAAA\r\n"),
+        "an imported update keeps the server's properties"
+    );
+    assert_eq!(ops[1].kind, tagmail_store::carddav::ContactOpKind::Create);
+    assert_eq!(ops[1].addressbook_href, BOOK);
+    let new = ops[1].vcard.as_deref().unwrap();
+    assert!(new.contains("TEL:+1") || new.contains("TEL;"), "{new}");
+
+    let resp = call(
+        &f.api,
+        Method::Post,
+        "/api/contacts/import",
+        json!({"vcf": "hello"}),
+    )
+    .await;
+    assert_eq!(resp.status, 422);
+}
+
+#[cfg(feature = "contacts")]
+#[tokio::test]
+async fn address_books_and_carddav_settings() {
+    let f = configured().await;
+    let books = get(&f.api, "/api/addressbooks").await;
+    let book = &books["addressbooks"][0];
+    assert_eq!(book["href"], BOOK);
+    assert_eq!(book["displayName"], "Contacts");
+    assert_eq!(book["visible"], true);
+    assert_eq!(book["isDefault"], true);
+    assert_eq!(book["writable"], true);
+
+    let start = f.store.head().await.unwrap().to_string();
+    let resp = call(
+        &f.api,
+        Method::Patch,
+        "/api/addressbooks",
+        json!({"accountId": 1, "href": BOOK, "visible": false, "sort": 2, "default": false}),
     )
     .await;
     assert_eq!(resp.status, 200);
     let patched = json_of(&resp);
-    assert_eq!(patched["name"], "Countess");
-    assert_eq!(patched["family"], Value::Null);
-    assert_eq!(patched["favorite"], true);
-    assert_eq!(patched["emails"], ada["emails"], "absent fields stay");
-    assert_eq!(patched["uid"], ada["uid"]);
+    assert_eq!(patched["visible"], false);
+    assert_eq!(patched["sort"], 2);
+    assert_eq!(patched["isDefault"], false);
+    let log = changes_since(&f.api, &start).await;
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0]["entity"], "address_book");
+    assert_eq!(log[0]["payload"], patched);
+    let resp = call(
+        &f.api,
+        Method::Patch,
+        "/api/addressbooks",
+        json!({"accountId": 1, "href": "/nope/", "visible": true}),
+    )
+    .await;
+    assert_eq!(resp.status, 404);
 
+    let settings = "/api/accounts/1/carddav";
+    let saved = get(&f.api, settings).await;
+    assert_eq!(saved["status"], "ok");
+    let put = |body: Value| call(&f.api, Method::Put, settings, body);
+    let resp = put(json!({"url": "http://dav.example.com/"})).await;
+    assert_eq!(json_of(&resp)["field"], "url");
+    let resp = put(json!({"url": "https://dav.example.com/", "username": "me"})).await;
+    assert_eq!(json_of(&resp)["field"], "password");
+    let resp = put(json!({
+        "url": "https://webmail.your-server.de/rpc/",
+        "username": "me@example.com",
+        "password": "hunter2",
+        "defaultAddressbookHref": BOOK,
+    }))
+    .await;
+    assert_eq!(resp.status, 200);
+    let body = String::from_utf8(resp.body).unwrap();
+    assert!(!body.contains("hunter2"));
+    let saved: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(saved["hasPassword"], true);
     assert_eq!(
-        call(&api, Method::Delete, &path, Value::Null).await.status,
-        204
+        saved["status"], "unconfigured",
+        "a new URL is discovered again"
+    );
+    assert_eq!(saved["defaultAddressbookHref"], BOOK);
+    let resp = put(json!({
+        "url": "https://webmail.your-server.de/rpc/",
+        "username": "me@example.com",
+    }))
+    .await;
+    assert_eq!(
+        json_of(&resp)["hasPassword"],
+        true,
+        "an unchanged login keeps it"
     );
     assert_eq!(
-        call(&api, Method::Get, &path, Value::Null).await.status,
-        404
-    );
-    assert_eq!(
-        call(&api, Method::Delete, &path, Value::Null).await.status,
-        404
-    );
-    assert_eq!(
-        call(&api, Method::Patch, &path, json!({"given": "x"}))
+        call(&f.api, Method::Get, "/api/accounts/7/carddav", Value::Null)
             .await
             .status,
         404
     );
-    assert_eq!(
-        call(&api, Method::Get, "/api/contacts/abc", Value::Null)
-            .await
-            .status,
-        404
-    );
+    let resp = call(
+        &f.api,
+        Method::Post,
+        "/api/accounts/1/carddav/discover",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(resp.status, 503, "the stand-in engine is offline");
+    let resp = call(
+        &f.api,
+        Method::Post,
+        "/api/accounts/1/carddav/confirm-host",
+        json!({"host": "bad host"}),
+    )
+    .await;
+    assert_eq!(json_of(&resp)["field"], "host");
 }
 
+#[cfg(feature = "contacts")]
 #[tokio::test]
-async fn invalid_contacts_are_refused() {
-    let dir = TempDir::new().unwrap();
-    let api = api(&dir).await;
-    for (body, status, field) in [
-        (json!({}), 422, Some("displayName")),
-        (json!({"given": "  "}), 422, Some("displayName")),
-        (json!({"emails": [{"value": "nope"}]}), 422, Some("emails")),
-        (
-            json!({"given": "A", "birthday": "yesterday"}),
-            422,
-            Some("birthday"),
-        ),
-        (json!({"given": "A", "nickname": "x"}), 400, None),
-        (json!({"given": 3}), 400, None),
-    ] {
-        let resp = call(&api, Method::Post, "/api/contacts", body.clone()).await;
-        assert_eq!(resp.status, status, "{body}");
-        if let Some(field) = field {
-            assert_eq!(json_of(&resp)["field"], field, "{body}");
+async fn contact_changes_reach_only_clients_that_include_contacts() {
+    let f = configured().await;
+    let start = f.store.head().await.unwrap().to_string();
+    let resp = call(
+        &f.api,
+        Method::Post,
+        "/api/contacts",
+        json!({"given": "Ada"}),
+    )
+    .await;
+    assert_eq!(resp.status, 202);
+    let changes = |include: &'static str| {
+        let api = &f.api;
+        let start = start.clone();
+        async move {
+            let path = format!("/api/changes?since={start}{include}");
+            get(api, &path).await["changes"].clone()
         }
-    }
-    let ada = create(&api, json!({"emails": [{"value": "ada@example.com"}]})).await;
-    let path = format!("/api/contacts/{}", ada["id"]);
-    let resp = call(&api, Method::Patch, &path, json!({"emails": []})).await;
-    assert_eq!(resp.status, 422, "a patch may not leave the contact empty");
+    };
+    assert_eq!(changes("").await, json!([]));
+    assert_eq!(changes("&include=calendar").await, json!([]));
+    assert_eq!(
+        changes("&include=contacts").await.as_array().unwrap().len(),
+        2
+    );
 }
 
 #[tokio::test]
 async fn suggestions_merge_contacts_and_recent_mail_without_own_addresses() {
-    let dir = TempDir::new().unwrap();
-    let api = api(&dir).await;
-    api.store()
+    let f = configured().await;
+    f.store
         .config()
         .write(|tx| {
             tx.execute_batch(
-                "INSERT INTO account (id, name, imap_host, imap_port, imap_tls, smtp_host, \
-                 smtp_port, smtp_tls, username, secret_ct, secret_nonce, email) \
-                 VALUES (1, 'a', 'h', 993, 'tls', 'h', 465, 'tls', 'u', x'00', x'00', \
-                 'me@example.com'); \
-                 INSERT INTO identity (account_id, address) VALUES (1, 'alias@example.com');",
+                "INSERT INTO identity (account_id, address) VALUES (1, 'alias@example.com');",
             )?;
             Ok(())
         })
@@ -185,7 +936,7 @@ async fn suggestions_merge_contacts_and_recent_mail_without_own_addresses() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    api.store()
+    f.store
         .cache()
         .write(move |tx| {
             let mut insert = tx.prepare(
@@ -222,47 +973,32 @@ async fn suggestions_merge_contacts_and_recent_mail_without_own_addresses() {
         })
         .await
         .unwrap();
-    let sara = create(
-        &api,
-        json!({"displayName": "Sara Contact", "emails": [{"value": "sara@example.com"}]}),
+    let sara = server_card(
+        &f.store,
+        &format!("{BOOK}sara.vcf"),
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:sara\r\nFN:Sara Contact\r\n\
+         EMAIL:sara@example.com\r\nEND:VCARD\r\n",
     )
     .await;
 
-    let resp = call(&api, Method::Get, "/api/contacts/suggest?q=sa", Value::Null).await;
-    assert_eq!(resp.status, 200);
-    let got = json_of(&resp);
+    let got = get(&f.api, "/api/contacts/suggest?q=sa").await;
     assert_eq!(
         got["suggestions"],
         json!([
-            {"name": "Sara Contact", "email": "sara@example.com", "contactId": sara["id"], "source": "contact"},
+            {"name": "Sara Contact", "email": "sara@example.com", "contactId": sara, "source": "contact"},
             {"name": "Sam Recent", "email": "sam@example.com", "contactId": null, "source": "recent"},
             {"name": null, "email": "sally@example.com", "contactId": null, "source": "recent"},
         ])
     );
     for own in ["me", "alias"] {
-        let resp = call(
-            &api,
-            Method::Get,
-            &format!("/api/contacts/suggest?q={own}"),
-            Value::Null,
-        )
-        .await;
-        assert_eq!(json_of(&resp)["suggestions"], json!([]), "{own}");
+        let got = get(&f.api, &format!("/api/contacts/suggest?q={own}")).await;
+        assert_eq!(got["suggestions"], json!([]), "{own}");
     }
-    let limited = call(
-        &api,
-        Method::Get,
-        "/api/contacts/suggest?q=s&limit=1",
-        Value::Null,
-    )
-    .await;
-    assert_eq!(
-        json_of(&limited)["suggestions"].as_array().unwrap().len(),
-        1
-    );
+    let limited = get(&f.api, "/api/contacts/suggest?q=s&limit=1").await;
+    assert_eq!(limited["suggestions"].as_array().unwrap().len(), 1);
     for bad in ["limit=0", "limit=51", "limit=x"] {
         let resp = call(
-            &api,
+            &f.api,
             Method::Get,
             &format!("/api/contacts/suggest?{bad}"),
             Value::Null,
@@ -273,192 +1009,9 @@ async fn suggestions_merge_contacts_and_recent_mail_without_own_addresses() {
 }
 
 #[tokio::test]
-async fn export_and_import_round_trip() {
-    let dir = TempDir::new().unwrap();
-    let api = api(&dir).await;
-    let ada = create(
-        &api,
-        json!({
-            "given": "Ada",
-            "family": "Lovelace",
-            "org": "Engines; Ltd.",
-            "notes": "first line\nsecond, line",
-            "birthday": "--12-10",
-            "favorite": true,
-            "emails": [{"value": "ada@example.com", "label": "work"}],
-            "phones": [{"value": "+44 20", "label": "cell"}],
-            "addresses": [{"value": "12 St James's Square\nLondon", "label": "home"}],
-        }),
-    )
-    .await;
-    create(&api, json!({"emails": [{"value": "bare@example.com"}]})).await;
-
-    let export = call(&api, Method::Get, "/api/contacts/export", Value::Null).await;
-    assert_eq!(export.status, 200);
-    assert_eq!(
-        export.header("content-type"),
-        Some("text/vcard; charset=utf-8")
-    );
-    assert!(
-        export
-            .header("content-disposition")
-            .is_some_and(|d| d.contains("tagmail-contacts.vcf"))
-    );
-    let vcf = String::from_utf8(export.body).unwrap();
-    assert_eq!(vcf.matches("BEGIN:VCARD").count(), 2);
-
-    let import = |vcf: String| {
-        let api = &api;
-        async move {
-            let resp = call(
-                api,
-                Method::Post,
-                "/api/contacts/import",
-                json!({"vcf": vcf}),
-            )
-            .await;
-            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
-            json_of(&resp)
-        }
-    };
-    assert_eq!(
-        import(vcf.clone()).await,
-        json!({"created": 0, "updated": 0, "skipped": 2}),
-        "re-importing an export changes nothing"
-    );
-
-    let changed = vcf.replace("TITLE", "X-TITLE").replace("+44 20", "+44 21");
-    assert_eq!(
-        import(changed).await,
-        json!({"created": 0, "updated": 1, "skipped": 1})
-    );
-    let path = format!("/api/contacts/{}", ada["id"]);
-    let updated = json_of(&call(&api, Method::Get, &path, Value::Null).await);
-    assert_eq!(updated["phones"][0]["value"], "+44 21");
-    assert_eq!(updated["favorite"], true, "import keeps favorites");
-    assert_eq!(updated["notes"], ada["notes"]);
-    assert_eq!(updated["addresses"], ada["addresses"]);
-    assert_eq!(updated["org"], ada["org"]);
-
-    let other_client = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:New Person\r\n\
-        EMAIL:new@example.com\r\nEND:VCARD\r\n\
-        BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada by mail\r\n\
-        EMAIL:lovelace@new.example\r\nEMAIL:ADA@example.com\r\nEND:VCARD\r\n\
-        BEGIN:VCARD\r\nVERSION:4.0\r\nEMAIL:not-an-email\r\nEND:VCARD\r\n";
-    assert_eq!(
-        import(other_client.to_owned()).await,
-        json!({"created": 1, "updated": 1, "skipped": 1})
-    );
-    let by_mail = json_of(&call(&api, Method::Get, &path, Value::Null).await);
-    assert_eq!(by_mail["displayName"], "Ada by mail", "matched by email");
-    assert_eq!(
-        by_mail["emails"],
-        json!([
-            {"value": "ada@example.com", "label": "work"},
-            {"value": "lovelace@new.example", "label": null},
-        ]),
-        "stored emails first, new ones appended"
-    );
-    let list = json_of(&call(&api, Method::Get, "/api/contacts", Value::Null).await);
-    assert_eq!(list["contacts"].as_array().unwrap().len(), 3);
-
-    let resp = call(
-        &api,
-        Method::Post,
-        "/api/contacts/import",
-        json!({"vcf": "hello"}),
-    )
-    .await;
-    assert_eq!(resp.status, 422);
-}
-
-#[tokio::test]
-async fn contact_changes_reach_only_clients_that_include_contacts() {
-    let dir = TempDir::new().unwrap();
-    let api = api(&dir).await;
-    let start = api.store().head().await.unwrap().to_string();
-    let ada = create(&api, json!({"given": "Ada"})).await;
-    let id = ada["id"].as_i64().unwrap();
-    call(
-        &api,
-        Method::Delete,
-        &format!("/api/contacts/{id}"),
-        Value::Null,
-    )
-    .await;
-
-    let changes = |include: &'static str| {
-        let api = &api;
-        let start = start.clone();
-        async move {
-            let path = format!("/api/changes?since={start}{include}");
-            json_of(&call(api, Method::Get, &path, Value::Null).await)["changes"].clone()
-        }
-    };
-    assert_eq!(changes("").await, json!([]));
-    assert_eq!(changes("&include=calendar").await, json!([]));
-    let seen = changes("&include=contacts").await;
-    assert_eq!(seen.as_array().unwrap().len(), 2);
-    assert_eq!(seen[0]["entity"], "contact");
-    assert_eq!(seen[0]["id"], id);
-    assert_eq!(seen[0]["op"], json!({"kind": "upsert"}));
-    assert_eq!(seen[0]["payload"], ada);
-    assert_eq!(seen[1]["op"], json!({"kind": "delete"}));
-    assert_eq!(seen[1]["payload"], Value::Null);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_patches_keep_every_change_and_log_the_last_state() {
-    let dir = TempDir::new().unwrap();
-    let api = api(&dir).await;
-    let start = api.store().head().await.unwrap().to_string();
-    let ada = create(&api, json!({"given": "Ada"})).await;
-    let path = format!("/api/contacts/{}", ada["id"]);
-    let patch = |body: Value| {
-        let (api, path) = (&api, &path);
-        async move {
-            let resp = call(api, Method::Patch, path, body).await;
-            assert_eq!(resp.status, 200);
-        }
-    };
-    tokio::join!(
-        patch(json!({"family": "Lovelace"})),
-        patch(json!({"org": "Engines"})),
-        patch(json!({"title": "Countess"})),
-        patch(json!({"notes": "Notes"})),
-        patch(json!({"birthday": "1815-12-10"})),
-        patch(json!({"favorite": true})),
-        patch(json!({"phones": [{"value": "+44"}]})),
-    );
-    let got = json_of(&call(&api, Method::Get, &path, Value::Null).await);
-    for (field, want) in [
-        ("family", json!("Lovelace")),
-        ("org", json!("Engines")),
-        ("title", json!("Countess")),
-        ("notes", json!("Notes")),
-        ("birthday", json!("1815-12-10")),
-        ("favorite", json!(true)),
-        ("phones", json!([{"value": "+44", "label": null}])),
-    ] {
-        assert_eq!(got[field], want, "{field} lost");
-    }
-
-    let path = format!("/api/changes?since={start}&include=contacts");
-    let changes = json_of(&call(&api, Method::Get, &path, Value::Null).await)["changes"].clone();
-    let changes = changes.as_array().unwrap();
-    assert_eq!(changes.len(), 8);
-    assert_eq!(
-        changes.last().unwrap()["payload"],
-        got,
-        "the last logged change is the stored state"
-    );
-}
-
-#[tokio::test]
 async fn junk_trash_and_drafts_do_not_feed_suggestions() {
-    let dir = TempDir::new().unwrap();
-    let api = api(&dir).await;
-    api.store()
+    let f = fixture().await;
+    f.store
         .cache()
         .write(|tx| {
             tx.execute_batch(
@@ -488,8 +1041,7 @@ async fn junk_trash_and_drafts_do_not_feed_suggestions() {
         })
         .await
         .unwrap();
-    let resp = call(&api, Method::Get, "/api/contacts/suggest", Value::Null).await;
-    let got = json_of(&resp);
+    let got = get(&f.api, "/api/contacts/suggest").await;
     let emails: Vec<&str> = got["suggestions"]
         .as_array()
         .unwrap()
@@ -504,9 +1056,8 @@ async fn junk_trash_and_drafts_do_not_feed_suggestions() {
 #[tokio::test]
 async fn suggestions_stay_fast_over_a_full_window() {
     const MESSAGES: i64 = 5_000;
-    let dir = TempDir::new().unwrap();
-    let api = api(&dir).await;
-    api.store()
+    let f = configured().await;
+    f.store
         .cache()
         .write(|tx| {
             tx.execute_batch(
@@ -531,16 +1082,11 @@ async fn suggestions_stay_fast_over_a_full_window() {
                 message.execute(tagmail_store::rusqlite::params![id, from, to, cc])?;
                 location.execute(tagmail_store::rusqlite::params![1 + id % 10 / 9, id])?;
             }
-            Ok(())
-        })
-        .await
-        .unwrap();
-    api.store()
-        .cache()
-        .write(|tx| {
-            let book = tagmail_store::contacts::local_addressbook(tx)?;
+            let book = tagmail_store::contacts::addressbook(tx, ACCOUNT, BOOK)?
+                .unwrap()
+                .id;
             for i in 0..500 {
-                let data = tagmail_store::contacts::ContactData {
+                let data = ContactData {
                     display_name: Some(format!("Contact {i}")),
                     emails: vec![tagmail_store::contacts::ContactField {
                         value: format!("person{}@example.com", i * 3),
@@ -548,8 +1094,8 @@ async fn suggestions_stay_fast_over_a_full_window() {
                     }],
                     ..Default::default()
                 };
-                let card = tagmail_store::contacts::NewContact {
-                    href: format!("/local/{i}.vcf"),
+                let card = NewContact {
+                    href: format!("{BOOK}{i}.vcf"),
                     etag: None,
                     uid: format!("u{i}"),
                     vcard: Vec::new(),
@@ -566,7 +1112,7 @@ async fn suggestions_stay_fast_over_a_full_window() {
     for q in ["p", "person1", "contact 4", "zzz"] {
         let started = std::time::Instant::now();
         let resp = call(
-            &api,
+            &f.api,
             Method::Get,
             &format!("/api/contacts/suggest?q={q}"),
             Value::Null,
@@ -578,90 +1124,4 @@ async fn suggestions_stay_fast_over_a_full_window() {
         best = best.min(took);
     }
     assert!(best.as_millis() < 2_000, "suggest took {best:?}");
-}
-
-#[tokio::test]
-async fn edits_of_server_contacts_are_queued_without_losing_vcard_properties() {
-    let dir = TempDir::new().unwrap();
-    let api = api(&dir).await;
-    api.store()
-        .config()
-        .write(|tx| {
-            tx.execute(
-                "INSERT INTO account (id, name, imap_host, imap_port, imap_tls, smtp_host, \
-                 smtp_port, smtp_tls, username, secret_ct, secret_nonce) \
-                 VALUES (1, 'a', 'h', 993, 'tls', 'h', 465, 'tls', 'u', x'00', x'00')",
-                [],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    let raw = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:srv-1\r\nFN:Grace Hopper\r\n\
-               N:Hopper;Grace;;;\r\nitem1.EMAIL;type=INTERNET:grace@example.com\r\n\
-               item1.X-ABLabel:Navy\r\nPHOTO;ENCODING=b;TYPE=JPEG:AAAA\r\nEND:VCARD\r\n";
-    let id = api
-        .store()
-        .cache()
-        .write(move |tx| {
-            let book = tagmail_store::contacts::upsert_addressbook(
-                tx,
-                tagmail_core::AccountId(1),
-                "/ab/",
-                None,
-                true,
-            )?;
-            let card = tagmail_core::vcard::parse(raw).remove(0);
-            let row = tagmail_store::contacts::put_contact(
-                tx,
-                book,
-                &tagmail_store::contacts::NewContact {
-                    href: "/ab/srv-1.vcf".to_owned(),
-                    etag: Some("\"e1\"".to_owned()),
-                    uid: "srv-1".to_owned(),
-                    vcard: raw.as_bytes().to_vec(),
-                    data: tagmail_store::contacts::ContactData::from_card(&card),
-                },
-                1,
-                |_| None,
-            )?;
-            Ok(row.id)
-        })
-        .await
-        .unwrap();
-
-    let path = format!("/api/contacts/{id}");
-    let resp = call(&api, Method::Patch, &path, json!({"title": "Rear Admiral"})).await;
-    assert_eq!(resp.status, 200);
-    assert_eq!(json_of(&resp)["title"], "Rear Admiral");
-    assert_eq!(
-        call(&api, Method::Delete, &path, Value::Null).await.status,
-        204
-    );
-
-    let ops = api
-        .store()
-        .config()
-        .read(|c| tagmail_store::carddav::ops(c, None))
-        .await
-        .unwrap();
-    assert_eq!(ops.len(), 2, "{ops:?}");
-    let update = &ops[0];
-    assert_eq!(update.kind, tagmail_store::carddav::ContactOpKind::Update);
-    assert_eq!(update.href.as_deref(), Some("/ab/srv-1.vcf"));
-    assert_eq!(update.if_match.as_deref(), Some("\"e1\""));
-    assert_eq!(update.base_vcard.as_deref(), Some(raw));
-    let written = update.vcard.as_deref().unwrap();
-    for kept in [
-        "PHOTO;ENCODING=b;TYPE=JPEG:AAAA\r\n",
-        "item1.X-ABLabel:Navy\r\n",
-        "UID:srv-1\r\n",
-    ] {
-        assert!(written.contains(kept), "lost {kept:?}: {written}");
-    }
-    assert!(written.contains("TITLE:Rear Admiral\r\n"));
-    let delete = &ops[1];
-    assert_eq!(delete.kind, tagmail_store::carddav::ContactOpKind::Delete);
-    assert_eq!(delete.vcard, None);
-    assert!(delete.seq > update.seq);
 }

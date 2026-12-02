@@ -12,6 +12,9 @@ workspace = true
 
 [features]
 calendar = ["dep:psl", "dep:tagmail-calendar", "dep:time"]
+# The CardDAV routes: settings, discovery, address books and contact
+# writes, which the engine runs.
+contacts = []
 # The `Store` over the server's databases; the desktop replica reads
 # through it too.
 sqlite = ["dep:hex", "dep:tagmail-store"]
@@ -21,6 +24,7 @@ ammonia.workspace = true
 base64.workspace = true
 cssparser.workspace = true
 form_urlencoded.workspace = true
+getrandom.workspace = true
 hex = { workspace = true, optional = true }
 hmac.workspace = true
 html5ever.workspace = true

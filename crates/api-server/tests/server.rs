@@ -1217,7 +1217,7 @@ async fn contacts_import_beyond_the_default_body_limit_and_export() {
     let cards: String = (0..1000)
         .map(|i| {
             format!(
-                "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Person {i}\r\n\
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:p{i}\r\nFN:Person {i}\r\n\
                  EMAIL:person{i}@example.com\r\nEND:VCARD\r\n"
             )
         })
@@ -1229,11 +1229,38 @@ async fn contacts_import_beyond_the_default_body_limit_and_export() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.json::<Value>().await.unwrap(),
-        json!({ "created": 1000, "updated": 0, "skipped": 0 })
-    );
+    // Past the body limit to the handler, which needs the engine.
+    let expected = if cfg!(feature = "contacts") { 503 } else { 404 };
+    assert_eq!(resp.status(), expected);
+
+    let parsed = tagmail_core::vcard::parse(&cards);
+    server
+        .store()
+        .cache()
+        .write(move |tx| {
+            use tagmail_store::contacts;
+            let book =
+                contacts::upsert_addressbook(tx, AccountId(1), "/ab/", None, true, |_| None)?;
+            for (i, card) in parsed.iter().enumerate() {
+                let raw = tagmail_core::vcard::serialize(std::slice::from_ref(card));
+                contacts::put_contact(
+                    tx,
+                    book,
+                    &contacts::NewContact {
+                        href: format!("/ab/p{i}.vcf"),
+                        etag: Some("\"1\"".into()),
+                        uid: format!("p{i}"),
+                        vcard: raw.into_bytes(),
+                        data: contacts::ContactData::from_card(card),
+                    },
+                    1,
+                    |_| None,
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
 
     let export = c
         .get(url(&server, "/api/contacts/export"))
@@ -1264,5 +1291,89 @@ async fn contacts_import_beyond_the_default_body_limit_and_export() {
         .collect();
     assert_eq!(emails[0], "person99@example.com");
     assert_eq!(emails.len(), 10);
+    server.shutdown().await.unwrap();
+}
+
+#[cfg(feature = "contacts")]
+#[tokio::test]
+async fn carddav_settings_are_validated_and_never_return_the_password() {
+    let dirs = Dirs::new();
+    let server = server_with_account(&dirs).await;
+    let client = owner(&server).await;
+    let settings = url(&server, "/api/accounts/1/carddav");
+    let got: Value = client
+        .get(&settings)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["status"], "unconfigured");
+    let resp = client
+        .put(&settings)
+        .json(&json!({
+            "url": "https://webmail.your-server.de/rpc/",
+            "username": "me@example.com",
+            "password": "hunter2",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(!body.contains("hunter2"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["hasPassword"],
+        true
+    );
+    let resp = client
+        .post(url(&server, "/api/accounts/1/carddav/discover"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503, "no engine runs in this test");
+    let books: Value = client
+        .get(url(&server, "/api/addressbooks"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(books, json!({ "addressbooks": [] }));
+    let contacts: Value = client
+        .get(url(&server, "/api/contacts"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(contacts, json!({ "contacts": [], "configured": false }));
+    server.shutdown().await.unwrap();
+}
+
+#[cfg(not(feature = "contacts"))]
+#[tokio::test]
+async fn carddav_routes_need_the_contacts_feature() {
+    let dirs = Dirs::new();
+    let server = server_with_account(&dirs).await;
+    let client = owner(&server).await;
+    for path in ["/api/accounts/1/carddav", "/api/addressbooks"] {
+        let resp = client.get(url(&server, path)).send().await.unwrap();
+        assert_eq!(resp.status(), 404, "{path}");
+        assert_eq!(
+            resp.json::<Value>().await.unwrap()["error"],
+            "feature_disabled"
+        );
+    }
+    let resp = client
+        .post(url(&server, "/api/contacts"))
+        .json(&json!({ "given": "Ada" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
     server.shutdown().await.unwrap();
 }

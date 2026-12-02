@@ -920,8 +920,9 @@ async fn local_counts(replica: &Replica) -> [i64; 3] {
 /// feature once `drop` is set, as a server rebuilt without it would.
 #[cfg(feature = "calendar")]
 async fn feature_proxy(upstream: std::net::SocketAddr) -> (std::net::SocketAddr, Arc<AtomicBool>) {
-    const OFFERED: &[u8] = br#""features":["calendar"]"#;
-    const DROPPED: &[u8] = br#""features":["xxxxxxxx"]"#;
+    // The first feature, whatever follows it (`contacts`).
+    const OFFERED: &[u8] = br#""features":["calendar""#;
+    const DROPPED: &[u8] = br#""features":["xxxxxxxx""#;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let drop = Arc::new(AtomicBool::new(false));

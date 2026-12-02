@@ -15,13 +15,6 @@ use crate::blobs::ZSTD_LEVEL;
 use crate::changes::{self, ChangeOp, Entity, NewChange};
 use crate::error::{Error, Result};
 
-/// The account of the local compatibility address book, which holds the
-/// contacts the API writes until it queues them to a CardDAV server. No
-/// real account has id 0.
-pub const LOCAL_ACCOUNT: AccountId = AccountId(0);
-/// The href of the local compatibility address book.
-pub const LOCAL_HREF: &str = "tagmail:local/";
-
 /// One email, phone or address with an optional label such as `work`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContactField {
@@ -207,13 +200,15 @@ pub fn addressbook(
 }
 
 /// Inserts or renames an address book, keeping its sync state; returns
-/// its id. Only an actual change is logged.
+/// its id. Only an actual change is logged, with the payload `payload`
+/// makes of the stored row.
 pub fn upsert_addressbook(
     conn: &Connection,
     account: AccountId,
     href: &str,
     display_name: Option<&str>,
     writable: bool,
+    payload: impl FnOnce(&AddressBookRow) -> Option<String>,
 ) -> Result<i64> {
     let unchanged: Option<i64> = conn
         .query_row(
@@ -233,22 +228,16 @@ pub fn upsert_addressbook(
         params![account.0, href, display_name, writable],
         |r| r.get(0),
     )?;
-    emit(conn, Entity::AddressBook, id, ChangeOp::Upsert, None)?;
-    Ok(id)
-}
-
-/// The local compatibility address book's id, created on first use. It
-/// is no server's, so it is not logged as a change.
-pub fn local_addressbook(conn: &Connection) -> Result<i64> {
-    conn.execute(
-        "INSERT OR IGNORE INTO addressbook (account_id, href) VALUES (?1, ?2)",
-        params![LOCAL_ACCOUNT.0, LOCAL_HREF],
+    let row = addressbook(conn, account, href)?
+        .ok_or_else(|| Error::Corrupt(format!("address book {id} vanished")))?;
+    emit(
+        conn,
+        Entity::AddressBook,
+        id,
+        ChangeOp::Upsert,
+        payload(&row),
     )?;
-    Ok(conn.query_row(
-        "SELECT id FROM addressbook WHERE account_id = ?1 AND href = ?2",
-        params![LOCAL_ACCOUNT.0, LOCAL_HREF],
-        |r| r.get(0),
-    )?)
+    Ok(id)
 }
 
 /// Records a complete sync at `now` (Unix seconds).
@@ -304,10 +293,10 @@ pub fn retain_addressbooks(
 }
 
 /// Purges the address books of every account not in `keep` (removed,
-/// disabled or no longer configured). The local book stays.
+/// disabled or no longer configured).
 pub fn retain_accounts(conn: &Connection, keep: &[AccountId]) -> Result<()> {
     for book in addressbooks(conn, None)? {
-        if book.account != LOCAL_ACCOUNT && !keep.contains(&book.account) {
+        if !keep.contains(&book.account) {
             delete_addressbook(conn, book.id)?;
         }
     }
@@ -512,7 +501,8 @@ fn index_emails(conn: &Connection, id: i64, emails: &[ContactField]) -> Result<(
 
 /// Stores `card` in `addressbook` at `now` (Unix seconds), replacing what
 /// its href held, and logs a `contact` upsert with the payload `payload`
-/// makes of the stored row.
+/// makes of the stored row. A `None` payload logs a delete: the contact is
+/// not shown, as while a queued delete of it waits.
 pub fn put_contact(
     conn: &Connection,
     addressbook: i64,
@@ -565,7 +555,10 @@ pub fn put_contact(
     )?;
     index_emails(conn, id, &d.emails)?;
     let row = contact(conn, id)?.ok_or_else(|| Error::Corrupt(format!("contact {id} vanished")))?;
-    emit(conn, Entity::Contact, id, ChangeOp::Upsert, payload(&row))?;
+    match payload(&row) {
+        Some(payload) => emit(conn, Entity::Contact, id, ChangeOp::Upsert, Some(payload))?,
+        None => emit(conn, Entity::Contact, id, ChangeOp::Delete, None)?,
+    }
     Ok(row)
 }
 
@@ -605,15 +598,6 @@ pub fn delete_contacts(conn: &Connection, addressbook: i64, hrefs: &[String]) ->
             deleted += 1;
         }
         unskip.execute(params![addressbook, href])?;
-    }
-    Ok(deleted)
-}
-
-/// Deletes one contact by id; `false` if it did not exist.
-pub fn delete_contact(conn: &Connection, id: i64) -> Result<bool> {
-    let deleted = conn.execute("DELETE FROM contact WHERE id = ?1", [id])? > 0;
-    if deleted {
-        emit(conn, Entity::Contact, id, ChangeOp::Delete, None)?;
     }
     Ok(deleted)
 }
@@ -661,6 +645,10 @@ mod tests {
         }
     }
 
+    fn shown(_: &ContactRow) -> Option<String> {
+        Some("{}".to_owned())
+    }
+
     fn changes(conn: &Connection) -> Vec<(String, i64, String, Option<String>)> {
         let mut stmt = conn
             .prepare("SELECT entity, entity_id, op, payload FROM change_log ORDER BY seq")
@@ -674,7 +662,10 @@ mod tests {
     #[test]
     fn contacts_are_stored_found_and_deleted() {
         let conn = db();
-        let book = upsert_addressbook(&conn, AccountId(1), "/ab/", Some("Book"), true).unwrap();
+        let book = upsert_addressbook(&conn, AccountId(1), "/ab/", Some("Book"), true, |b| {
+            Some(format!("\"{}\"", b.href))
+        })
+        .unwrap();
         let row = put_contact(&conn, book, &card("/ab/a.vcf", "u1", ada()), 100, |r| {
             Some(format!("\"{}\"", r.data.name()))
         })
@@ -705,10 +696,8 @@ mod tests {
             emails: vec![field("new@example.com", None)],
             ..ada()
         };
-        let updated = put_contact(&conn, book, &card("/ab/a.vcf", "u1", changed), 200, |_| {
-            None
-        })
-        .unwrap();
+        let updated =
+            put_contact(&conn, book, &card("/ab/a.vcf", "u1", changed), 200, shown).unwrap();
         assert_eq!(updated.id, row.id, "the href keeps its id");
         assert_eq!((updated.created_at, updated.updated_at), (100, 200));
         assert!(
@@ -754,7 +743,7 @@ mod tests {
     #[test]
     fn list_and_search_sort_by_name() {
         let conn = db();
-        let book = upsert_addressbook(&conn, AccountId(1), "/ab/", None, true).unwrap();
+        let book = upsert_addressbook(&conn, AccountId(1), "/ab/", None, true, |_| None).unwrap();
         for (href, data) in [
             ("/ab/1.vcf", ada()),
             (
@@ -772,7 +761,7 @@ mod tests {
                 },
             ),
         ] {
-            put_contact(&conn, book, &card(href, href, data), 1, |_| None).unwrap();
+            put_contact(&conn, book, &card(href, href, data), 1, shown).unwrap();
         }
         let names =
             |rows: Vec<ContactRow>| -> Vec<String> { rows.iter().map(|r| r.data.name()).collect() };
@@ -795,8 +784,8 @@ mod tests {
     #[test]
     fn skipped_resources_count_as_cached_until_they_change() {
         let conn = db();
-        let book = upsert_addressbook(&conn, AccountId(1), "/ab/", None, true).unwrap();
-        put_contact(&conn, book, &card("/ab/g.vcf", "g", ada()), 1, |_| None).unwrap();
+        let book = upsert_addressbook(&conn, AccountId(1), "/ab/", None, true, |_| None).unwrap();
+        put_contact(&conn, book, &card("/ab/g.vcf", "g", ada()), 1, shown).unwrap();
         skip_contacts(
             &conn,
             book,
@@ -808,7 +797,7 @@ mod tests {
             "a skip replaces the contact"
         );
         assert_eq!(contact_etags(&conn, book).unwrap().len(), 1);
-        put_contact(&conn, book, &card("/ab/g.vcf", "g", ada()), 2, |_| None).unwrap();
+        put_contact(&conn, book, &card("/ab/g.vcf", "g", ada()), 2, shown).unwrap();
         let skips: i64 = conn
             .query_row("SELECT count(*) FROM contact_skip", [], |r| r.get(0))
             .unwrap();
@@ -816,17 +805,16 @@ mod tests {
     }
 
     #[test]
-    fn address_books_go_with_their_account_but_the_local_one_stays() {
+    fn address_books_go_with_their_account() {
         let conn = db();
-        let a = upsert_addressbook(&conn, AccountId(1), "/a/", None, true).unwrap();
-        let b = upsert_addressbook(&conn, AccountId(2), "/b/", None, true).unwrap();
-        let local = local_addressbook(&conn).unwrap();
-        assert_eq!(local_addressbook(&conn).unwrap(), local);
-        for book in [a, b, local] {
-            put_contact(&conn, book, &card("/x.vcf", "x", ada()), 1, |_| None).unwrap();
+        let a = upsert_addressbook(&conn, AccountId(1), "/a/", None, true, |_| None).unwrap();
+        let b = upsert_addressbook(&conn, AccountId(2), "/b/", None, true, |_| None).unwrap();
+        for book in [a, b] {
+            put_contact(&conn, book, &card("/x.vcf", "x", ada()), 1, shown).unwrap();
         }
         assert_eq!(
-            upsert_addressbook(&conn, AccountId(1), "/a/", Some("Renamed"), true).unwrap(),
+            upsert_addressbook(&conn, AccountId(1), "/a/", Some("Renamed"), true, |_| None)
+                .unwrap(),
             a
         );
         set_sync_state(&conn, a, Some("c"), Some("t"), 5).unwrap();
@@ -845,14 +833,24 @@ mod tests {
             .into_iter()
             .map(|b| b.href)
             .collect();
-        assert_eq!(books, [LOCAL_HREF, "/b/"]);
+        assert_eq!(books, ["/b/"]);
         purge_account(&conn, AccountId(2)).unwrap();
-        assert_eq!(contacts(&conn).unwrap().len(), 1);
+        assert!(contacts(&conn).unwrap().is_empty());
         let deletes = changes(&conn)
             .into_iter()
             .filter(|(_, _, op, _)| op == "delete")
             .count();
         assert_eq!(deletes, 4, "two contacts and two address books");
+    }
+
+    #[test]
+    fn a_contact_without_payload_is_logged_as_deleted() {
+        let conn = db();
+        let book = upsert_addressbook(&conn, AccountId(1), "/ab/", None, true, |_| None).unwrap();
+        let row = put_contact(&conn, book, &card("/ab/a.vcf", "u", ada()), 1, |_| None).unwrap();
+        assert_eq!(contact(&conn, row.id).unwrap(), Some(row), "still cached");
+        let log = changes(&conn);
+        assert_eq!(log[1].2, "delete");
     }
 
     #[test]
@@ -876,8 +874,8 @@ mod tests {
     #[test]
     fn corrupt_json_is_reported() {
         let conn = db();
-        let book = upsert_addressbook(&conn, AccountId(1), "/ab/", None, true).unwrap();
-        let row = put_contact(&conn, book, &card("/ab/a.vcf", "u", ada()), 1, |_| None).unwrap();
+        let book = upsert_addressbook(&conn, AccountId(1), "/ab/", None, true, |_| None).unwrap();
+        let row = put_contact(&conn, book, &card("/ab/a.vcf", "u", ada()), 1, shown).unwrap();
         conn.execute("UPDATE contact SET phones = 'nope' WHERE id = ?1", [row.id])
             .unwrap();
         assert!(matches!(contact(&conn, row.id), Err(Error::Corrupt(_))));

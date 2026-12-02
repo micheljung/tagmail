@@ -2,6 +2,13 @@
 import type { ContactDto } from "./ContactDto";
 
 /**
- * `GET /api/contacts?q=`: sorted by `name`, case-insensitively.
+ * `GET /api/contacts?q=`: sorted by `name`, case-insensitively. Contacts
+ * of every address book, hidden ones included (`AddressBookDto.visible`
+ * is for the client to apply); a queued delete hides its contact.
  */
-export type ContactsDto = { contacts: Array<ContactDto>, };
+export type ContactsDto = { contacts: Array<ContactDto>, 
+/**
+ * Some account has a CardDAV address book home; `false`: connect an
+ * address book (`PUT /api/accounts/{id}/carddav`, then discover).
+ */
+configured: boolean, };

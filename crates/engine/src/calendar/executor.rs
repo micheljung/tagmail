@@ -394,6 +394,7 @@ fn dto(op: &CalOp, reply: Option<CalReplyStateDto>, retry_only: bool) -> OpDto {
             reply,
             retry_only,
         }),
+        contact: None,
     }
 }
 

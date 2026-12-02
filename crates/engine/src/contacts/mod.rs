@@ -14,16 +14,24 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use tagmail_api_core::contact_dto::CarddavDiscoveryDto;
 use tagmail_api_core::dto::AuthMethod;
+use tagmail_api_core::ops_dto::{OpDto, OpStatusDto};
+use tagmail_api_core::sqlite_contacts;
+use tagmail_api_core::{
+    BoxFuture, CarddavError, ContactService, ContactWrite, ContactWriteKind, Submitted, WriteError,
+    WriteResult,
+};
 use tagmail_core::AccountId;
+use tagmail_core::ops::OpState;
 use tagmail_dav::{
     AddressBookInfo, Client, ClientOptions, DavError, DiscoveredAddressBooks, Discovery,
     DiscoveryEnv, DiscoveryTarget, MultigetItem, PutCondition, Resource, ResourceRef, SyncPage,
 };
 use tagmail_store::carddav::{
-    self, CarddavConfig, CarddavDiscoveryResult, CarddavStatus, ContactOp, Inserted,
+    self, CarddavConfig, CarddavDiscoveryResult, CarddavStatus, ContactOp, ContactOpKind, Inserted,
 };
-use tagmail_store::contacts::{self, AddressBookRow};
+use tagmail_store::contacts::AddressBookRow;
 use tagmail_store::rusqlite::OptionalExtension;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -576,18 +584,17 @@ impl<F: ConnectorFactory> Engine<F> {
                 .iter()
                 .map(|b| (sync::href(&b.href), b.display_name.clone()))
                 .collect();
-            stores
-                .cache
-                .write(move |tx| {
-                    let hrefs: Vec<String> = listed.iter().map(|(h, _)| h.clone()).collect();
-                    for (href, name) in &listed {
-                        contacts::upsert_addressbook(tx, id, href, name.as_deref(), true)?;
-                    }
-                    contacts::retain_addressbooks(tx, id, &hrefs)?;
-                    contacts::addressbooks(tx, Some(id))
-                })
-                .await
-                .map_err(unavailable)?
+            let stored = sync::store_addressbooks(
+                &stores.cache,
+                &stores.config,
+                &self.inner.contacts.removing,
+                id,
+                listed,
+            )
+            .await
+            .map_err(unavailable)?;
+            executor::publish_head(stores).await;
+            stored
         };
         if discovered.status == CarddavStatus::Ok {
             self.wake_contacts();
@@ -596,5 +603,239 @@ impl<F: ConnectorFactory> Engine<F> {
             addressbooks,
             ..discovered
         })
+    }
+}
+
+/// The ops endpoints' contacts half and the API's [`ContactService`].
+impl<F: ConnectorFactory> Engine<F> {
+    /// The contact op `op_id`; `None` when there is none.
+    pub(crate) async fn contact_op_dto(&self, op_id: String) -> WriteResult<Option<OpDto>> {
+        let op = self
+            .inner
+            .stores
+            .config
+            .read(move |c| carddav::load_op(c, &op_id))
+            .await
+            .map_err(WriteError::internal)?;
+        Ok(op.as_ref().map(sqlite_contacts::op_dto))
+    }
+
+    /// The contact ops not done, by `status` as `GET /api/ops` filters.
+    pub(crate) async fn contact_ops(&self, status: Option<OpStatusDto>) -> WriteResult<Vec<OpDto>> {
+        let ops = self
+            .inner
+            .stores
+            .config
+            .read(|c| carddav::unsettled_ops(c, None))
+            .await
+            .map_err(WriteError::internal)?;
+        Ok(ops
+            .iter()
+            .map(sqlite_contacts::op_dto)
+            .filter(|op| status.is_none_or(|s| op.status == s))
+            .collect())
+    }
+
+    /// Puts a failed contact op back in the queue; a conflicting edit is
+    /// written over the server copy it lost to. `None` when no contact op
+    /// has this id.
+    pub(crate) async fn retry_contact_op(&self, op_id: String) -> WriteResult<Option<OpDto>> {
+        let stores = &self.inner.stores;
+        let id = op_id.clone();
+        let retried = stores
+            .config
+            .write(move |tx| {
+                let Some(op) = carddav::load_op(tx, &id)? else {
+                    return Ok(None);
+                };
+                if op.state != OpState::Failed {
+                    return Ok(Some(None));
+                }
+                Ok(Some(carddav::retry_op(tx, &id)?))
+            })
+            .await
+            .map_err(WriteError::internal)?;
+        let op = match retried {
+            None => return Ok(None),
+            Some(None) => {
+                return Err(WriteError::Conflict(
+                    "only failed ops can be retried".to_owned(),
+                ));
+            }
+            Some(Some(op)) => op,
+        };
+        executor::emit(stores, &op).await;
+        self.inner.contacts.ops.notify_one();
+        Ok(Some(sqlite_contacts::op_dto(&op)))
+    }
+
+    /// Drops a pending or failed contact op; its id stays used. `None`
+    /// when no contact op has this id.
+    pub(crate) async fn discard_contact_op(&self, op_id: String) -> WriteResult<Option<()>> {
+        let stores = &self.inner.stores;
+        let id = op_id.clone();
+        let removed = stores
+            .config
+            .write(move |tx| {
+                let Some(op) = carddav::load_op(tx, &id)? else {
+                    return Ok(None);
+                };
+                Ok(Some(carddav::discard_op(tx, &id)?.ok_or(op)))
+            })
+            .await
+            .map_err(WriteError::internal)?;
+        match removed {
+            None => Ok(None),
+            Some(Err(_running)) => Err(WriteError::Conflict(
+                "the op is running; try again".to_owned(),
+            )),
+            Some(Ok(op)) => {
+                executor::emit(stores, &op).await;
+                Ok(Some(()))
+            }
+        }
+    }
+
+    async fn submit_contact_writes(
+        &self,
+        writes: Vec<ContactWrite>,
+    ) -> WriteResult<Vec<Submitted>> {
+        let now = crate::executor::now_secs();
+        let ops: Vec<ContactOp> = writes
+            .into_iter()
+            .map(|w| ContactOp {
+                href: w.href,
+                vcard: w.vcard,
+                base_vcard: w.base_vcard,
+                if_match: w.if_match,
+                ..ContactOp::new(
+                    w.op_id,
+                    self.next_contact_op_seq(),
+                    w.account,
+                    w.addressbook_href,
+                    w.uid,
+                    match w.kind {
+                        ContactWriteKind::Create => ContactOpKind::Create,
+                        ContactWriteKind::Update => ContactOpKind::Update,
+                        ContactWriteKind::Delete => ContactOpKind::Delete,
+                    },
+                    now,
+                )
+            })
+            .collect();
+        let stores = &self.inner.stores;
+        let (inserted, head) = sqlite_contacts::queue(&stores.config, &stores.cache, ops.clone())
+            .await
+            .map_err(WriteError::internal)?;
+        if let Some(head) = head {
+            stores.feed.publish(head);
+            self.inner.contacts.ops.notify_one();
+        }
+        ops.iter()
+            .zip(inserted)
+            .map(|(op, inserted)| match inserted {
+                Inserted::Created => Ok(Submitted::Created(sqlite_contacts::op_dto(op))),
+                Inserted::Existing(existing) => {
+                    Ok(Submitted::Existing(sqlite_contacts::op_dto(&existing)))
+                }
+                Inserted::OtherDomain => Err(WriteError::Conflict(OP_ID_TAKEN.to_owned())),
+            })
+            .collect()
+    }
+
+    async fn existing_contact_op(&self, op_id: String) -> WriteResult<Option<OpDto>> {
+        let found = self
+            .inner
+            .stores
+            .config
+            .read(move |c| {
+                let op = carddav::load_op(c, &op_id)?;
+                let seen = op.is_none()
+                    && c.query_row("SELECT 1 FROM op_seen WHERE op_id = ?1", [&op_id], |_| {
+                        Ok(())
+                    })
+                    .optional()?
+                    .is_some();
+                Ok((op, seen))
+            })
+            .await
+            .map_err(WriteError::internal)?;
+        match found {
+            (Some(op), _) => Ok(Some(sqlite_contacts::op_dto(&op))),
+            (None, true) => Err(WriteError::Conflict(OP_ID_TAKEN.to_owned())),
+            (None, false) => Ok(None),
+        }
+    }
+
+    async fn discovery_dto(
+        &self,
+        found: std::result::Result<CarddavDiscovered, ContactError>,
+    ) -> std::result::Result<CarddavDiscoveryDto, CarddavError> {
+        let found = found.map_err(|e| match e {
+            ContactError::NoAccount => CarddavError::NoAccount,
+            ContactError::HostMismatch => CarddavError::HostMismatch,
+            e => CarddavError::Unavailable(e.to_string()),
+        })?;
+        let (prefs, defaults) = self
+            .inner
+            .stores
+            .config
+            .read(|c| {
+                Ok((
+                    carddav::addressbook_prefs(c)?,
+                    carddav::default_addressbooks(c)?,
+                ))
+            })
+            .await
+            .map_err(|e| CarddavError::Unavailable(e.to_string()))?;
+        Ok(CarddavDiscoveryDto {
+            status: sqlite_contacts::status_dto(found.status),
+            host: found.host,
+            url: found.url,
+            addressbooks: sqlite_contacts::addressbooks(&found.addressbooks, &prefs, &defaults),
+            error: found.error,
+        })
+    }
+}
+
+/// Why an op id cannot be used for a contact op.
+const OP_ID_TAKEN: &str = "the op id is used by another op";
+
+impl<F: ConnectorFactory> ContactService for Engine<F> {
+    fn discover(
+        &self,
+        account: AccountId,
+    ) -> BoxFuture<std::result::Result<CarddavDiscoveryDto, CarddavError>> {
+        let engine = self.clone();
+        Box::pin(async move {
+            let found = engine.discover_carddav(account, None).await;
+            engine.discovery_dto(found).await
+        })
+    }
+
+    fn confirm_host(
+        &self,
+        account: AccountId,
+        host: String,
+    ) -> BoxFuture<std::result::Result<CarddavDiscoveryDto, CarddavError>> {
+        let engine = self.clone();
+        Box::pin(async move {
+            let found = engine.discover_carddav(account, Some(host)).await;
+            engine.discovery_dto(found).await
+        })
+    }
+
+    fn settings_changed(&self, account: AccountId) {
+        self.contact_settings_changed(account);
+    }
+
+    fn submit(&self, writes: Vec<ContactWrite>) -> BoxFuture<WriteResult<Vec<Submitted>>> {
+        let engine = self.clone();
+        Box::pin(async move { engine.submit_contact_writes(writes).await })
+    }
+
+    fn existing(&self, op_id: String) -> BoxFuture<WriteResult<Option<OpDto>>> {
+        let engine = self.clone();
+        Box::pin(async move { engine.existing_contact_op(op_id).await })
     }
 }

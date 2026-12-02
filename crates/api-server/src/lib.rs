@@ -213,6 +213,11 @@ impl Server {
                 api =
                     api.with_calendar(engine.clone() as Arc<dyn tagmail_api_core::CalendarService>);
             }
+            #[cfg(feature = "contacts")]
+            {
+                api =
+                    api.with_contacts(engine.clone() as Arc<dyn tagmail_api_core::ContactService>);
+            }
         }
         let state = http::AppState {
             api: Arc::new(api),

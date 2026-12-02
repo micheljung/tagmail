@@ -133,6 +133,7 @@ impl CalIntent {
             created_at: self.created_at,
             domain: OpDomainDto::Cal,
             calendar: self.calendar.clone(),
+            contact: None,
         }
     }
 

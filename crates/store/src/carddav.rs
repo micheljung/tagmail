@@ -487,6 +487,36 @@ pub fn open_ops(conn: &Connection, account: AccountId) -> Result<Vec<ContactOp>>
     )
 }
 
+/// The ops not done yet (pending, running or failed), of every contact or
+/// of the contact `uid` in the address book `book` of `account`, by seq:
+/// what the cache does not show yet.
+pub fn unsettled_ops(
+    conn: &Connection,
+    contact: Option<(AccountId, &str, &str)>,
+) -> Result<Vec<ContactOp>> {
+    let (account, book, uid) = match contact {
+        Some((account, book, uid)) => (Some(account.0), Some(book), Some(uid)),
+        None => (None, None, None),
+    };
+    load_ops(
+        conn,
+        "state != 'done' AND (?1 IS NULL OR (account_id = ?1 AND addressbook_href = ?2 \
+         AND uid = ?3))",
+        None,
+        params![account, book, uid],
+    )
+}
+
+/// Where new contacts go, of every account that has a default.
+pub fn default_addressbooks(conn: &Connection) -> Result<HashMap<AccountId, String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT account_id, default_addressbook_href FROM carddav \
+         WHERE default_addressbook_href IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((AccountId(r.get(0)?), r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// A write of a contact waits while an earlier one of the same UID is
 /// pending or running, so they reach the server in order; a failed one
 /// no longer holds later ones back.
@@ -662,6 +692,13 @@ mod tests {
         );
         set_default_addressbook(&conn, AccountId(2), Some("/b/")).unwrap();
         assert_eq!(
+            default_addressbooks(&conn).unwrap(),
+            HashMap::from([
+                (AccountId(1), "/ab/main/".to_owned()),
+                (AccountId(2), "/b/".to_owned())
+            ])
+        );
+        assert_eq!(
             load_carddav(&conn, AccountId(2))
                 .unwrap()
                 .unwrap()
@@ -748,6 +785,16 @@ mod tests {
         assert_eq!(next_due(&conn).unwrap(), Some(0));
         assert_eq!(ids(open_ops(&conn, AccountId(1)).unwrap()), ["o2", "o3"]);
         assert_eq!(ids(ops(&conn, None).unwrap()), ["o1", "o2", "o3"]);
+        assert_eq!(ids(unsettled_ops(&conn, None).unwrap()), ["o2", "o3"]);
+        assert_eq!(
+            ids(unsettled_ops(&conn, Some((AccountId(1), "/ab/", "u1"))).unwrap()),
+            ["o2"]
+        );
+        assert!(
+            unsettled_ops(&conn, Some((AccountId(1), "/other/", "u1")))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

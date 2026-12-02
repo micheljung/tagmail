@@ -136,6 +136,7 @@ fn op_dto(conn: &Connection, i: &Intent) -> tagmail_store::Result<OpDto> {
         created_at: i.created_at,
         domain: tagmail_api_core::ops_dto::OpDomainDto::Mail,
         calendar: None,
+        contact: None,
     })
 }
 
@@ -277,6 +278,7 @@ impl Replica {
                 created_at: i.created_at,
                 domain: tagmail_api_core::ops_dto::OpDomainDto::Mail,
                 calendar: None,
+                contact: None,
             });
         };
         store

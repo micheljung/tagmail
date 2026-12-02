@@ -76,6 +76,12 @@ fn server_only(route: RouteId) -> bool {
             | RouteId::Contact
             | RouteId::UpdateContact
             | RouteId::DeleteContact
+            | RouteId::CarddavSettings
+            | RouteId::UpdateCarddavSettings
+            | RouteId::DiscoverCarddav
+            | RouteId::ConfirmCarddavHost
+            | RouteId::AddressBooks
+            | RouteId::UpdateAddressBook
     )
 }
 

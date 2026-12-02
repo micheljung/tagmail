@@ -138,12 +138,15 @@ pub enum EntityDto {
     CalOp,
     /// A due reminder; only with `include=calendar`.
     Reminder,
-    /// A contact: `upsert` carries a `ContactDto` (none yet when it came
-    /// from a CardDAV sync), `delete` none. Only with `include=contacts`.
+    /// A contact as it shows: `upsert` carries a `ContactDto`, `delete`
+    /// none (gone, hidden by a queued delete, or a new contact's negative
+    /// id once it has its cached one). Only with `include=contacts`.
     Contact,
-    /// A cached CardDAV address book; only with `include=contacts`.
+    /// A CardDAV address book: `upsert` carries an `AddressBookDto`,
+    /// `delete` none. Only with `include=contacts`.
     AddressBook,
-    /// A contact write's status; `id` is the op's seq. Only with
+    /// A contact write's status: `upsert` carries an `OpDto`, `delete`
+    /// (discarded) carries `{ opId }`; `id` is the op's seq. Only with
     /// `include=contacts`.
     ContactOp,
     /// An entity this client does not know; skipped.

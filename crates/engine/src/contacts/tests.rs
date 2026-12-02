@@ -52,6 +52,7 @@ fn account() -> CardAccount {
 
 struct Cache {
     db: CacheDb,
+    config: ConfigDb,
     _dir: TempDir,
 }
 
@@ -59,14 +60,28 @@ fn cache() -> Cache {
     let dir = TempDir::new().unwrap();
     Cache {
         db: CacheDb::open(&dir.path().join("cache.db")).unwrap(),
+        config: ConfigDb::open(&dir.path().join("config.db")).unwrap(),
         _dir: dir,
     }
 }
 
-async fn sync(cache: &CacheDb, dav: &FakeCardDav, broken: &mut BrokenReports) -> usize {
-    let report = sync::sync_account(cache, &Removing::default(), dav, &account(), 100, broken)
-        .await
-        .unwrap();
+async fn sync(
+    cache: &CacheDb,
+    config: &ConfigDb,
+    dav: &FakeCardDav,
+    broken: &mut BrokenReports,
+) -> usize {
+    let report = sync::sync_account(
+        cache,
+        config,
+        &Removing::default(),
+        dav,
+        &account(),
+        100,
+        broken,
+    )
+    .await
+    .unwrap();
     assert!(report.failed.is_empty(), "{:?}", report.failed);
     report.written
 }
@@ -96,7 +111,7 @@ async fn horde_style_etag_poll_fetches_only_changes_and_drops_deletions() {
     );
     dav.put("group.vcf", "\"3\"", GROUP);
     let mut broken = BrokenReports::new();
-    assert_eq!(sync(&c.db, &dav, &mut broken).await, 3);
+    assert_eq!(sync(&c.db, &c.config, &dav, &mut broken).await, 3);
     assert_eq!(names(&c.db).await, ["Hopper", "Lovelace"]);
     let ada = &rows(&c.db).await[1];
     assert_eq!(ada.uid, "ada");
@@ -109,7 +124,7 @@ async fn horde_style_etag_poll_fetches_only_changes_and_drops_deletions() {
     );
 
     dav.clear_calls();
-    assert_eq!(sync(&c.db, &dav, &mut broken).await, 0);
+    assert_eq!(sync(&c.db, &c.config, &dav, &mut broken).await, 0);
     assert_eq!(
         dav.calls(),
         ["list_addressbooks", "list_etags"],
@@ -119,7 +134,7 @@ async fn horde_style_etag_poll_fetches_only_changes_and_drops_deletions() {
     dav.clear_calls();
     dav.remove("grace.vcf");
     dav.put("ada.vcf", "\"9\"", &vcard("ada", "King", "ada@example.com"));
-    assert_eq!(sync(&c.db, &dav, &mut broken).await, 2);
+    assert_eq!(sync(&c.db, &c.config, &dav, &mut broken).await, 2);
     assert_eq!(names(&c.db).await, ["King"]);
     assert_eq!(
         dav.calls(),
@@ -134,13 +149,13 @@ async fn an_unchanged_ctag_skips_the_listing() {
     dav.book(Some("c1"), None);
     dav.put("ada.vcf", "\"1\"", &vcard("ada", "Ada", "ada@example.com"));
     let mut broken = BrokenReports::new();
-    sync(&c.db, &dav, &mut broken).await;
+    sync(&c.db, &c.config, &dav, &mut broken).await;
     dav.clear_calls();
-    sync(&c.db, &dav, &mut broken).await;
+    sync(&c.db, &c.config, &dav, &mut broken).await;
     assert_eq!(dav.calls(), ["list_addressbooks"]);
     dav.book(Some("c2"), None);
     dav.clear_calls();
-    sync(&c.db, &dav, &mut broken).await;
+    sync(&c.db, &c.config, &dav, &mut broken).await;
     assert_eq!(dav.calls(), ["list_addressbooks", "list_etags"]);
 }
 
@@ -172,7 +187,7 @@ async fn sync_collection_pages_and_resyncs_on_an_invalid_token() {
         );
     }
     let mut broken = BrokenReports::new();
-    sync(&c.db, &dav, &mut broken).await;
+    sync(&c.db, &c.config, &dav, &mut broken).await;
     assert_eq!(rows(&c.db).await.len(), 3);
 
     // A truncated (507) page, then the rest.
@@ -185,7 +200,7 @@ async fn sync_collection_pages_and_resyncs_on_an_invalid_token() {
     dav.page(Ok(page("t2", &["d.vcf"], &[], true)));
     dav.page(Ok(page("t3", &[], &["a.vcf"], false)));
     dav.clear_calls();
-    assert_eq!(sync(&c.db, &dav, &mut broken).await, 2);
+    assert_eq!(sync(&c.db, &c.config, &dav, &mut broken).await, 2);
     assert_eq!(
         dav.calls(),
         [
@@ -207,7 +222,7 @@ async fn sync_collection_pages_and_resyncs_on_an_invalid_token() {
     dav.page(Err(DavError::InvalidSyncToken));
     dav.remove("b.vcf");
     dav.clear_calls();
-    sync(&c.db, &dav, &mut broken).await;
+    sync(&c.db, &c.config, &dav, &mut broken).await;
     assert_eq!(
         dav.calls(),
         ["list_addressbooks", "sync_collection:t3", "list_etags"]
@@ -218,10 +233,10 @@ async fn sync_collection_pages_and_resyncs_on_an_invalid_token() {
     // A server that refuses the report is not asked again.
     dav.page(Err(DavError::ReportUnsupported("sync-collection")));
     dav.clear_calls();
-    sync(&c.db, &dav, &mut broken).await;
+    sync(&c.db, &c.config, &dav, &mut broken).await;
     assert_eq!(broken.len(), 1);
     dav.clear_calls();
-    sync(&c.db, &dav, &mut broken).await;
+    sync(&c.db, &c.config, &dav, &mut broken).await;
     assert_eq!(dav.calls(), ["list_addressbooks", "list_etags"]);
 }
 
@@ -232,8 +247,8 @@ async fn a_new_cache_rebuilds_the_same_contacts_from_the_server() {
     dav.put("ada.vcf", "\"1\"", &vcard("ada", "Ada", "ada@example.com"));
     dav.put("bob.vcf", "\"2\"", &vcard("bob", "Bob", "bob@example.com"));
     let (first, second) = (cache(), cache());
-    sync(&first.db, &dav, &mut BrokenReports::new()).await;
-    sync(&second.db, &dav, &mut BrokenReports::new()).await;
+    sync(&first.db, &first.config, &dav, &mut BrokenReports::new()).await;
+    sync(&second.db, &second.config, &dav, &mut BrokenReports::new()).await;
     let strip = |rows: Vec<ContactRow>| -> Vec<_> {
         rows.into_iter()
             .map(|r| (r.href, r.etag, r.uid, r.data))
@@ -321,7 +336,13 @@ impl Fixture {
             .write(move |tx| carddav::save_carddav(tx, ACCOUNT, &config))
             .await
             .unwrap();
-        sync(&self.stores.cache, &self.dav, &mut BrokenReports::new()).await;
+        sync(
+            &self.stores.cache,
+            &self.stores.config,
+            &self.dav,
+            &mut BrokenReports::new(),
+        )
+        .await;
     }
 
     async fn run_ops(&self) {
@@ -685,4 +706,132 @@ async fn discovery_reuses_the_imap_login_and_caches_address_books() {
         .unwrap();
     assert!(books.is_empty(), "{books:?}");
     f.engine.shutdown().await;
+}
+
+/// `(entity, id, op, payload)` of every logged change, in order.
+async fn change_log(stores: &Stores) -> Vec<(String, i64, String, Option<serde_json::Value>)> {
+    stores
+        .cache
+        .read(|c| {
+            let mut stmt =
+                c.prepare("SELECT entity, entity_id, op, payload FROM change_log ORDER BY seq")?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get::<_, Option<String>>(3)?
+                            .map(|p| serde_json::from_str(&p).unwrap()),
+                    ))
+                })?
+                .collect::<tagmail_store::rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn synced_contacts_and_address_books_are_logged_with_their_dtos() {
+    let f = fixture().await;
+    f.dav
+        .put("ada.vcf", "\"1\"", &vcard("ada", "Ada", "ada@example.com"));
+    f.configured().await;
+    let log = change_log(&f.stores).await;
+    let book = log
+        .iter()
+        .find(|(e, ..)| e == "addressbook")
+        .expect("an addressbook change");
+    let book = book.3.as_ref().expect("with its DTO");
+    assert_eq!(book["href"], BOOK);
+    assert_eq!(book["isDefault"], true, "the only book becomes the default");
+    let default = f
+        .stores
+        .config
+        .read(|c| carddav::load_carddav(c, ACCOUNT))
+        .await
+        .unwrap()
+        .unwrap()
+        .default_addressbook_href;
+    assert_eq!(default.as_deref(), Some(BOOK));
+    let contact = log
+        .iter()
+        .find(|(e, ..)| e == "contact")
+        .expect("a contact change");
+    assert_eq!(contact.2, "upsert");
+    let dto = contact.3.as_ref().expect("a synced upsert carries its DTO");
+    assert_eq!(dto["uid"], "ada");
+    assert_eq!(dto["syncState"], "synced");
+    assert_eq!(dto["addressbookHref"], BOOK);
+}
+
+#[tokio::test]
+async fn contact_ops_are_listed_retried_and_discarded_beside_mail_ops() {
+    use tagmail_api_core::{ContactService, ContactWrite, ContactWriteKind, WriteService};
+
+    let f = fixture().await;
+    f.configured().await;
+    let write = ContactWrite {
+        op_id: "w1".into(),
+        account: ACCOUNT,
+        addressbook_href: BOOK.into(),
+        href: None,
+        uid: "new".into(),
+        kind: ContactWriteKind::Create,
+        vcard: Some(vcard("new", "Newman", "new@example.com")),
+        base_vcard: None,
+        if_match: None,
+    };
+    let submitted = f.engine.submit(vec![write.clone()]).await.unwrap();
+    assert!(matches!(
+        &submitted[..],
+        [tagmail_api_core::Submitted::Created(op)] if op.op_id == "w1"
+    ));
+    let again = f.engine.submit(vec![write]).await.unwrap();
+    assert!(matches!(
+        &again[..],
+        [tagmail_api_core::Submitted::Existing(_)]
+    ));
+    assert_eq!(
+        f.engine.existing("w1".into()).await.unwrap().unwrap().op_id,
+        "w1"
+    );
+    let listed = f.engine.ops(None).await.unwrap();
+    let op = listed.iter().find(|o| o.op_id == "w1").unwrap();
+    assert_eq!(op.domain, tagmail_api_core::ops_dto::OpDomainDto::Contact);
+    assert_eq!(op.kind, tagmail_api_core::ops_dto::OpKindDto::ContactCreate);
+    assert_eq!(op.contact.as_ref().unwrap().name.as_deref(), Some("Newman"));
+    assert!(matches!(
+        f.engine.retry_op("w1".into()).await,
+        Err(tagmail_api_core::WriteError::Conflict(_))
+    ));
+
+    // A failed op is retried, then discarded with its pending contact.
+    let mut failed = f.op("w1").await;
+    failed.state = OpState::Failed;
+    failed.error = Some("boom".into());
+    let saved = failed.clone();
+    f.stores
+        .config
+        .write(move |tx| carddav::save_op_state(tx, &saved))
+        .await
+        .unwrap();
+    let retried = f.engine.retry_op("w1".into()).await.unwrap();
+    assert_eq!(
+        retried.status,
+        tagmail_api_core::ops_dto::OpStatusDto::Pending
+    );
+    f.engine.discard_op("w1".into()).await.unwrap();
+    assert!(f.engine.ops(None).await.unwrap().is_empty());
+    let log = change_log(&f.stores).await;
+    let last_op = log.iter().rev().find(|(e, ..)| e == "contact_op").unwrap();
+    assert_eq!(last_op.2, "delete");
+    assert_eq!(last_op.3, Some(serde_json::json!({ "opId": "w1" })));
+    let last_contact = log.iter().rev().find(|(e, ..)| e == "contact").unwrap();
+    assert_eq!(
+        (last_contact.1, last_contact.2.as_str()),
+        (-failed.seq, "delete"),
+        "the pending contact goes with its op"
+    );
 }
