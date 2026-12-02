@@ -164,6 +164,19 @@ test('a new contact shows as saving until the server has it, then takes its id',
 		.toBe('Sousa & Filhos');
 });
 
+test('an edit the server writes before answering does not stay saving', async ({ page }) => {
+	await openContacts(page, '/contacts/2');
+	const detail = page.getByRole('article', { name: 'Jonas Albrecht' });
+	await expect(detail).toBeVisible();
+	await nextOp(page, 'instant');
+	await detail.getByRole('button', { name: 'Edit' }).click();
+	await page.getByRole('form', { name: 'Edit contact' }).getByLabel('Job title').fill('Editor');
+	await page.keyboard.press('Enter');
+	await expect(detail).toContainText('Editor');
+	await expect(detail.getByRole('status')).toHaveCount(0);
+	await expect(contactList(page).getByRole('link', { name: /Jonas/ })).not.toContainText('Saving');
+});
+
 test('a failed save says so and is retried from the contact', async ({ page }) => {
 	await openContacts(page, '/contacts/2');
 	await nextOp(page, 'failed');
