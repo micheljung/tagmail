@@ -54,7 +54,8 @@ describe('ContactsStore', () => {
 		const server = {
 			contacts: [
 				contact(1, 'Ana', { emails: [{ value: 'Ana@Sousa.family' }, { value: 'a@b.ch' }] })
-			]
+			],
+			lists: 0
 		};
 		const contacts = store(server);
 		expect(contacts.byEmail('ana@sousa.family')).toBeUndefined();
