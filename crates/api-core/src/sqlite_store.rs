@@ -6,6 +6,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::calendar_dto::{CalEventDto, CaldavSettingsDto, CalendarDto};
+use crate::contact_dto::{ContactDto, ContactImportResultDto, ContactLookupResultDto};
+use crate::contacts::{ContactInput, Correspondent};
 use crate::dto::{
     AccountDto, AccountStateDto, AddressDto, ArchiveModeDto, AuthMethod, ChangeDto, ChangeOpDto,
     EntityDto, LabelDto, MailboxDto, SpecialUseDto, ThreadRowDto, TlsMode,
@@ -13,6 +15,7 @@ use crate::dto::{
 use crate::mime::reduce::CalendarParts;
 use crate::signing::{KEY_LEN, UrlKeys};
 use crate::sqlite_calendar;
+use crate::sqlite_contacts;
 use crate::{
     AccountPatch, AccountSummary, CaldavSettingsUpdate, CalendarPatch, ChangeFeed, ChangePage,
     InvitationContext, MarkDeleting, MessageRecord, NewAccount, Secret, Store, StoreResult,
@@ -29,7 +32,7 @@ use tagmail_store::rusqlite::{
 };
 use tagmail_store::{
     BlobKey, BlobStore, CacheDb, Change, ChangeOp, Changes, ConfigDb, DEFAULT_RAW_CAP, Entity,
-    MasterKey, NewChange, Sealed, Vault, changes, search,
+    MasterKey, NewChange, Sealed, Vault, changes, contacts, search,
 };
 use zeroize::Zeroizing;
 
@@ -224,11 +227,19 @@ impl SqliteStore {
 
     /// Logs `change` and wakes the event streams.
     async fn emit(&self, change: NewChange) -> StoreResult<()> {
+        self.emit_all(vec![change]).await
+    }
+
+    /// Logs `changes` in order and wakes the event streams.
+    async fn emit_all(&self, changes: Vec<NewChange>) -> StoreResult<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
         let epoch = self.cache.epoch();
         let head = self
             .cache
             .write(move |tx| {
-                changes::append(tx, &change)?;
+                changes::append_all(tx, &changes)?;
                 changes::head(tx, epoch)
             })
             .await?;
@@ -236,6 +247,20 @@ impl SqliteStore {
             feed.publish(head);
         }
         Ok(())
+    }
+
+    /// Logs a contact upsert (`Some`) or delete.
+    fn contact_change(id: i64, contact: Option<&ContactDto>) -> StoreResult<NewChange> {
+        Ok(NewChange {
+            entity: Entity::Contact,
+            entity_id: id,
+            op: if contact.is_some() {
+                ChangeOp::Upsert
+            } else {
+                ChangeOp::Delete
+            },
+            payload: contact.map(serde_json::to_string).transpose()?,
+        })
     }
 
     /// Dismisses a reminder on every device: `None` for an unknown key,
@@ -1469,6 +1494,94 @@ impl Store for SqliteStore {
         Ok(self
             .cache
             .read(move |conn| sqlite_calendar::events_where(conn, account, None, Some(&uid)))
+            .await?)
+    }
+
+    async fn contacts(&self) -> StoreResult<Vec<ContactDto>> {
+        let rows = self.config.read(contacts::list).await?;
+        Ok(rows.into_iter().map(sqlite_contacts::contact_dto).collect())
+    }
+
+    async fn contact(&self, id: i64) -> StoreResult<Option<ContactDto>> {
+        let row = self
+            .config
+            .read(move |conn| contacts::get(conn, id))
+            .await?;
+        Ok(row.map(sqlite_contacts::contact_dto))
+    }
+
+    async fn create_contact(&self, contact: ContactInput) -> StoreResult<ContactDto> {
+        let uid = contact.uid.clone();
+        let data = sqlite_contacts::data(contact);
+        let row = self
+            .config
+            .write(move |tx| contacts::insert(tx, uid.as_deref(), &data))
+            .await?;
+        let dto = sqlite_contacts::contact_dto(row);
+        self.emit(Self::contact_change(dto.id, Some(&dto))?).await?;
+        Ok(dto)
+    }
+
+    async fn update_contact(
+        &self,
+        id: i64,
+        contact: ContactInput,
+    ) -> StoreResult<Option<ContactDto>> {
+        let data = sqlite_contacts::data(contact);
+        let row = self
+            .config
+            .write(move |tx| contacts::update(tx, id, &data))
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let dto = sqlite_contacts::contact_dto(row);
+        self.emit(Self::contact_change(id, Some(&dto))?).await?;
+        Ok(Some(dto))
+    }
+
+    async fn delete_contact(&self, id: i64) -> StoreResult<bool> {
+        let deleted = self
+            .config
+            .write(move |tx| contacts::delete(tx, id))
+            .await?;
+        if deleted {
+            self.emit(Self::contact_change(id, None)?).await?;
+        }
+        Ok(deleted)
+    }
+
+    async fn import_contacts(
+        &self,
+        imported: Vec<ContactInput>,
+    ) -> StoreResult<ContactImportResultDto> {
+        let (result, written) = self
+            .config
+            .write(move |tx| sqlite_contacts::import(tx, imported))
+            .await?;
+        let changes = written
+            .into_iter()
+            .map(|row| {
+                let dto = sqlite_contacts::contact_dto(row);
+                Self::contact_change(dto.id, Some(&dto))
+            })
+            .collect::<StoreResult<Vec<_>>>()?;
+        self.emit_all(changes).await?;
+        Ok(result)
+    }
+
+    async fn lookup_contacts(&self, emails: Vec<String>) -> StoreResult<ContactLookupResultDto> {
+        Ok(self
+            .config
+            .read(move |conn| sqlite_contacts::lookup(conn, emails))
+            .await?)
+    }
+
+    async fn recent_correspondents(&self, window: usize) -> StoreResult<Vec<Correspondent>> {
+        let own = self.config.read(sqlite_contacts::own_addresses).await?;
+        Ok(self
+            .cache
+            .read(move |conn| sqlite_contacts::correspondents(conn, window, &own))
             .await?)
     }
 

@@ -18,6 +18,8 @@ use crate::calendar_dto::{
     CalEventDto, CaldavSettingsDto, CalendarDto, CalendarTargetDto, EventInstanceDto,
     SchedulingDto, StoredEventDto,
 };
+use crate::contact_dto::{ContactDto, ContactImportResultDto, ContactLookupResultDto};
+use crate::contacts::{ContactInput, Correspondent};
 use crate::dto::{
     AccountDto, AccountStateDto, AccountTestDto, AddressDto, AuthMethod, ChangeDto, LabelDto,
     MailboxDto, TestStepDto, ThreadRowDto, TlsMode,
@@ -265,14 +267,14 @@ pub trait ImageProxy: Send + Sync + 'static {
     fn fetch(&self, url: String) -> BoxFuture<Result<ProxiedImage, ProxyError>>;
 }
 
-/// What a store without calendar data answers to calendar calls; the API
-/// maps it to `404 feature_disabled`.
+/// What a store without calendar or contact data answers to their calls;
+/// the API maps it to `404 feature_disabled`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FeatureDisabled;
 
 impl fmt::Display for FeatureDisabled {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("calendar support is not available here")
+        f.write_str("this feature is not available here")
     }
 }
 
@@ -552,6 +554,71 @@ pub trait Store: Send + Sync + 'static {
     ) -> impl Future<Output = StoreResult<InvitationContext>> + Send {
         let _ = (account, message, uids);
         std::future::ready(Ok(InvitationContext::default()))
+    }
+
+    /// Every contact, in no particular order.
+    fn contacts(&self) -> impl Future<Output = StoreResult<Vec<ContactDto>>> + Send {
+        feature_disabled()
+    }
+
+    fn contact(&self, id: i64) -> impl Future<Output = StoreResult<Option<ContactDto>>> + Send {
+        let _ = id;
+        feature_disabled()
+    }
+
+    /// Saves a new contact under `contact.uid` or a new UID.
+    fn create_contact(
+        &self,
+        contact: ContactInput,
+    ) -> impl Future<Output = StoreResult<ContactDto>> + Send {
+        let _ = contact;
+        feature_disabled()
+    }
+
+    /// Replaces the contact's fields (not its UID); `None` if it does not
+    /// exist.
+    fn update_contact(
+        &self,
+        id: i64,
+        contact: ContactInput,
+    ) -> impl Future<Output = StoreResult<Option<ContactDto>>> + Send {
+        let _ = (id, contact);
+        feature_disabled()
+    }
+
+    /// `false` if it did not exist.
+    fn delete_contact(&self, id: i64) -> impl Future<Output = StoreResult<bool>> + Send {
+        let _ = id;
+        feature_disabled()
+    }
+
+    /// Updates the contact with the same UID, else the first one sharing
+    /// an email, with the fields the card has; else creates one.
+    fn import_contacts(
+        &self,
+        contacts: Vec<ContactInput>,
+    ) -> impl Future<Output = StoreResult<ContactImportResultDto>> + Send {
+        let _ = contacts;
+        feature_disabled()
+    }
+
+    /// The contacts of `emails`, keyed by the email as given.
+    fn lookup_contacts(
+        &self,
+        emails: Vec<String>,
+    ) -> impl Future<Output = StoreResult<ContactLookupResultDto>> + Send {
+        let _ = emails;
+        feature_disabled()
+    }
+
+    /// The From, To and Cc addresses of the newest `window` cached
+    /// messages, without the owner's own addresses.
+    fn recent_correspondents(
+        &self,
+        window: usize,
+    ) -> impl Future<Output = StoreResult<Vec<Correspondent>>> + Send {
+        let _ = window;
+        feature_disabled()
     }
 }
 

@@ -68,6 +68,15 @@ fn server_only(route: RouteId) -> bool {
             | RouteId::DiscoverCaldav
             | RouteId::ConfirmCaldavHost
             | RouteId::UpdateCalendar
+            | RouteId::Contacts
+            | RouteId::CreateContact
+            | RouteId::SuggestContacts
+            | RouteId::LookupContacts
+            | RouteId::ImportContacts
+            | RouteId::ExportContacts
+            | RouteId::Contact
+            | RouteId::UpdateContact
+            | RouteId::DeleteContact
     )
 }
 

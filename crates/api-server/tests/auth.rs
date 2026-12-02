@@ -126,6 +126,7 @@ const EXTRA_PROTECTED: &[(&str, &str)] = &[
     ("PUT", "/api/threads/1"),
     ("PATCH", "/api/labels/1"),
     ("DELETE", "/api/messages/1"),
+    ("PUT", "/api/contacts/1"),
     ("GET", "/api/no-such-route"),
     ("GET", "/api"),
     ("GET", "/api/"),
@@ -190,6 +191,15 @@ fn the_route_table_covers_every_api_area() {
         "GET /api/oauth/providers",
         "POST /api/oauth/google/start",
         "POST /api/oauth/google/finish",
+        "GET /api/contacts",
+        "POST /api/contacts",
+        "GET /api/contacts/suggest",
+        "POST /api/contacts/lookup",
+        "POST /api/contacts/import",
+        "GET /api/contacts/export",
+        "GET /api/contacts/{id}",
+        "PATCH /api/contacts/{id}",
+        "DELETE /api/contacts/{id}",
     ] {
         assert!(
             routes.iter().any(|r| r == expected),

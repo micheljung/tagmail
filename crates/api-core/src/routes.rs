@@ -67,6 +67,15 @@ pub enum RouteId {
     CalendarApply,
     CalendarEvent,
     CalendarEdit,
+    Contacts,
+    CreateContact,
+    SuggestContacts,
+    LookupContacts,
+    ImportContacts,
+    ExportContacts,
+    Contact,
+    UpdateContact,
+    DeleteContact,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -200,6 +209,28 @@ pub const ROUTES: &[Route] = &[
         RouteId::CalendarEvent,
     ),
     route(Method::Post, "/api/calendar/ops", RouteId::CalendarEdit),
+    route(Method::Get, "/api/contacts", RouteId::Contacts),
+    route(Method::Post, "/api/contacts", RouteId::CreateContact),
+    // Before `{id}`: the first matching route wins.
+    route(
+        Method::Get,
+        "/api/contacts/suggest",
+        RouteId::SuggestContacts,
+    ),
+    route(
+        Method::Post,
+        "/api/contacts/lookup",
+        RouteId::LookupContacts,
+    ),
+    route(
+        Method::Post,
+        "/api/contacts/import",
+        RouteId::ImportContacts,
+    ),
+    route(Method::Get, "/api/contacts/export", RouteId::ExportContacts),
+    route(Method::Get, "/api/contacts/{id}", RouteId::Contact),
+    route(Method::Patch, "/api/contacts/{id}", RouteId::UpdateContact),
+    route(Method::Delete, "/api/contacts/{id}", RouteId::DeleteContact),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,6 +342,22 @@ mod tests {
         assert_eq!(
             resolve(Method::Get, &["folder-jobs"]),
             Ok((RouteId::FolderJobs, vec![]))
+        );
+        assert_eq!(
+            resolve(Method::Get, &["contacts", "suggest"]),
+            Ok((RouteId::SuggestContacts, vec![]))
+        );
+        assert_eq!(
+            resolve(Method::Get, &["contacts", "export"]),
+            Ok((RouteId::ExportContacts, vec![]))
+        );
+        assert_eq!(
+            resolve(Method::Get, &["contacts", "12"]),
+            Ok((RouteId::Contact, vec!["12"]))
+        );
+        assert_eq!(
+            resolve(Method::Post, &["contacts", "12"]),
+            Err(Miss::MethodNotAllowed)
         );
     }
 

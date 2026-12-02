@@ -39,6 +39,7 @@ use tagmail_api_core::sqlite_store::SqliteStore;
 /// [`crate::upload`]).
 pub const MAX_BODY: usize = 64 * 1024;
 pub use tagmail_api_core::compose::MAX_DRAFT_BODY;
+pub use tagmail_api_core::contacts::MAX_CONTACT_IMPORT;
 pub use tagmail_api_core::writes::MAX_LABEL_IMPORT;
 const IMAGE_PROXY_PREFIX: &str = "/api/proxy/img/";
 /// SSE comment interval; keeps proxies from closing idle streams.
@@ -186,6 +187,8 @@ fn body_limit(method: &HttpMethod, path: &str) -> usize {
         MAX_DRAFT_BODY
     } else if *method == HttpMethod::POST && path == "/api/labels/import" {
         MAX_LABEL_IMPORT
+    } else if *method == HttpMethod::POST && path == "/api/contacts/import" {
+        MAX_CONTACT_IMPORT
     } else {
         MAX_BODY
     }

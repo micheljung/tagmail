@@ -23,7 +23,7 @@ use crate::store::{
 };
 use crate::writes::WriteService;
 
-pub const API_VERSION: ApiVersion = ApiVersion { major: 1, minor: 4 };
+pub const API_VERSION: ApiVersion = ApiVersion { major: 1, minor: 5 };
 pub const MIN_CLIENT: ApiVersion = ApiVersion { major: 1, minor: 0 };
 /// Optional features of this build, as `VersionDto.features` reports them.
 pub const FEATURES: &[&str] = &[
@@ -324,6 +324,17 @@ impl<S: Store> Api<S> {
                 | RouteId::CalendarEvent
                 | RouteId::CalendarEdit => {
                     self.calendar_route(id, &params, req.query, req.body).await
+                }
+                RouteId::Contacts
+                | RouteId::CreateContact
+                | RouteId::SuggestContacts
+                | RouteId::LookupContacts
+                | RouteId::ImportContacts
+                | RouteId::ExportContacts
+                | RouteId::Contact
+                | RouteId::UpdateContact
+                | RouteId::DeleteContact => {
+                    self.contacts_route(id, &params, req.query, req.body).await
                 }
             },
             Err(Miss::MethodNotAllowed) => Ok(Response::error(
