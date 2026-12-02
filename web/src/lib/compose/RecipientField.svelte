@@ -78,6 +78,15 @@
 		}
 	}
 
+	/**
+	 * Bound on the input itself: delegated handlers run only at the root,
+	 * after the compose window's Escape has closed it.
+	 */
+	function listenKeys(node: HTMLInputElement) {
+		node.addEventListener('keydown', onkeydown);
+		return () => node.removeEventListener('keydown', onkeydown);
+	}
+
 	function onpaste(event: ClipboardEvent) {
 		const pasted = event.clipboardData?.getData('text/plain') ?? '';
 		if (!/[,;\n]/.test(pasted)) return;
@@ -120,7 +129,7 @@
 				aria-expanded={suggester.open}
 				aria-controls={suggester.listId}
 				aria-activedescendant={suggester.activeId}
-				{onkeydown}
+				{@attach listenKeys}
 				{onpaste}
 				oninput={() => suggester.input(text)}
 				onblur={commit}
