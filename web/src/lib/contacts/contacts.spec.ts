@@ -1,8 +1,11 @@
-import type { ContactDto } from '@tagmail/api-types';
+import type { AddressBookDto, ContactDto } from '@tagmail/api-types';
 import { describe, expect, it } from 'vitest';
 import {
 	OTHER_LETTER,
 	birthdayOf,
+	bookKey,
+	bookName,
+	defaultBook,
 	birthdayText,
 	formOf,
 	groupContacts,
@@ -14,11 +17,10 @@ import {
 	newContactOf,
 	parseBirthday,
 	patchOf,
-	patched,
 	quotedAddress,
 	recipientOf,
-	undoOf,
 	problemOf,
+	sameContact,
 	splitName
 } from './contacts';
 
@@ -26,6 +28,8 @@ let next = 1;
 function contact(name: string, extra: Partial<ContactDto> = {}): ContactDto {
 	return {
 		id: next++,
+		accountId: 1,
+		addressbookHref: '/dav/contacts/',
 		uid: `uid-${next}`,
 		name,
 		displayName: null,
@@ -41,6 +45,8 @@ function contact(name: string, extra: Partial<ContactDto> = {}): ContactDto {
 		addresses: [],
 		createdAt: 0,
 		updatedAt: 0,
+		syncState: 'synced',
+		opId: null,
 		...extra
 	};
 }
@@ -182,20 +188,6 @@ describe('the contact form', () => {
 		});
 	});
 
-	it('applies a change as the server does and can undo just that change', () => {
-		const change = { org: '', displayName: 'Ana S.', phones: [{ value: '+1' }] };
-		const after = patched(ana, change);
-		expect(after).toMatchObject({
-			org: null,
-			displayName: 'Ana S.',
-			name: 'Ana S.',
-			phones: [{ value: '+1', label: null }]
-		});
-		const undo = undoOf(ana, change);
-		expect(undo).toEqual({ org: 'Sousa & Filhos', displayName: '', phones: [] });
-		expect(patched(after, undo)).toEqual(ana);
-	});
-
 	it('names the field that blocks saving', () => {
 		const form = formOf(null);
 		expect(problemOf(form)?.field).toBe('given');
@@ -228,5 +220,45 @@ describe('recipients from suggestions', () => {
 		expect(quotedAddress(recipientOf('x@y.ch', 'X@y.ch'))).toBe('X@y.ch');
 		expect(quotedAddress(recipientOf('Lee, Mary', 'm@y.ch'))).toBe('"Lee, Mary" <m@y.ch>');
 		expect(quotedAddress(recipientOf(null, 'm@y.ch'))).toBe('m@y.ch');
+	});
+});
+
+describe('address books', () => {
+	const book = (href: string, extra: Partial<AddressBookDto> = {}): AddressBookDto => ({
+		id: 1,
+		accountId: 1,
+		href,
+		displayName: null,
+		visible: true,
+		sort: null,
+		writable: true,
+		isDefault: false,
+		...extra
+	});
+
+	it('keys a book and its contacts alike', () => {
+		const c = contact('Ana', { accountId: 2, addressbookHref: '/dav/work/' });
+		expect(bookKey(c)).toBe(bookKey(book('/dav/work/', { accountId: 2 })));
+		expect(bookKey(c)).not.toBe(bookKey(book('/dav/work/')));
+	});
+
+	it('picks the default writable book, else the first writable one', () => {
+		const ro = book('/dav/ro/', { writable: false, isDefault: true });
+		expect(defaultBook([ro, book('/dav/a/'), book('/dav/b/', { isDefault: true })])?.href).toBe(
+			'/dav/b/'
+		);
+		expect(defaultBook([ro, book('/dav/a/')])?.href).toBe('/dav/a/');
+		expect(defaultBook([ro])).toBeNull();
+	});
+
+	it('names a book by its display name, else by its path', () => {
+		expect(bookName(book('/dav/x/', { displayName: ' Family ' }))).toBe('Family');
+		expect(bookName(book('/dav/addressbooks/me/My%20Work/'))).toBe('My Work');
+	});
+
+	it('matches a new contact with the copy it landed as', () => {
+		const pending = contact('Ana', { id: -3, uid: 'u-ana' });
+		expect(sameContact(pending, contact('Ana', { id: 9, uid: 'u-ana' }))).toBe(true);
+		expect(sameContact(pending, { ...pending, addressbookHref: '/dav/other/' })).toBe(false);
 	});
 });

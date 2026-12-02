@@ -2,10 +2,12 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import ContactList from '#lib/contacts/ContactList.svelte';
+	import ContactsSetup from '#lib/contacts/ContactsSetup.svelte';
 	import TransferMenu from '#lib/contacts/TransferMenu.svelte';
 	import { shortcuts } from '#lib/shortcuts/index.ts';
-	import { contacts } from '#lib/stores/index.ts';
-	import { isDesktop } from '#lib/transport/index.ts';
+	import { accounts, contacts } from '#lib/stores/index.ts';
+	import { api, isDesktop } from '#lib/transport/index.ts';
+	import type { CarddavSettingsDto } from '@tagmail/api-types';
 	import { errorText } from '#lib/ui/errors.ts';
 	import Icon from '#lib/ui/Icon.svelte';
 	import { onMount } from 'svelte';
@@ -24,6 +26,35 @@
 	const favoritesOnly = $derived(page.url.searchParams.get('show') === 'favorites');
 	const listQuery = $derived(favoritesOnly ? '?show=favorites' : '');
 	const empty = $derived(contacts.loaded && contacts.contacts.length === 0);
+	const allHidden = $derived(!empty && contacts.shown.length === 0);
+	/** Nothing to list or add until an address book is connected. */
+	const setup = $derived.by(() => {
+		if (!contacts.loaded) return null;
+		if (!contacts.configured) return 'unconfigured' as const;
+		if (contacts.books.length === 0) return 'no-books' as const;
+		return null;
+	});
+	const canAdd = $derived(contacts.loaded && contacts.writableBooks.length > 0);
+
+	/** Accounts whose address book server is failing, for a banner above the list. */
+	let failing = $state<{ accountId: number; settings: CarddavSettingsDto }[]>([]);
+	let checkedFor = '';
+	$effect(() => {
+		const ids = accounts.accounts.map((a) => a.id);
+		const key = ids.join(',');
+		if (!contacts.configured || key === checkedFor) return;
+		checkedFor = key;
+		void Promise.all(
+			ids.map((id) =>
+				api.carddavSettings(id).then(
+					(settings) => ({ accountId: id, settings }),
+					() => null
+				)
+			)
+		).then((all) => {
+			failing = all.filter((f) => f !== null && f.settings.status === 'error') as typeof failing;
+		});
+	});
 
 	onMount(() => {
 		// The desktop's event stream carries no contacts: it refetches on every visit.
@@ -79,11 +110,11 @@
 			<header>
 				<div class="title">
 					<h1>{favoritesOnly ? 'Favorites' : 'Contacts'}</h1>
-					{#if contacts.loaded}<span class="count">{contacts.contacts.length}</span>{/if}
+					{#if contacts.loaded && !setup}<span class="count">{contacts.shown.length}</span>{/if}
 					<span class="spacer"></span>
-					<TransferMenu bind:this={transfer} />
+					{#if contacts.configured}<TransferMenu bind:this={transfer} />{/if}
 				</div>
-				{#if !empty}
+				{#if !empty && !setup}
 					<label class="search">
 						<Icon name="search" size={18} />
 						<input
@@ -99,25 +130,48 @@
 					</label>
 				{/if}
 			</header>
-			{#if contacts.loaded && empty}
+			{#each failing as f (f.accountId)}
+				<p class="failing" role="alert">
+					<Icon name="alert" size={16} />
+					<span>
+						Contacts couldn't sync with {f.settings.confirmedHost ??
+							'your address book server'}{accounts.multi
+							? ` (${accounts.name(f.accountId)})`
+							: ''}{f.settings.lastError ? `: ${f.settings.lastError}` : ''}. Changes are kept and
+						sent when it works again.
+						<a href="/settings/accounts/{f.accountId}#carddav-title">Check settings</a>
+					</span>
+				</p>
+			{/each}
+			{#if setup}
+				<ContactsSetup reason={setup} />
+			{:else if contacts.loaded && empty}
 				<div class="empty">
 					<span class="mark" aria-hidden="true"><Icon name="contacts" size={40} /></span>
 					<h2>Your address book is empty</h2>
 					<p>Add the people you write to, or bring them over from another app as a vCard file.</p>
-					<div class="cta">
-						<a class="btn primary" href="/contacts/new">
-							<Icon name="personAdd" size={18} />New contact
-						</a>
-						<button class="btn" onclick={() => transfer?.chooseImport()}>
-							<Icon name="upload" size={18} />Import vCard…
-						</button>
-					</div>
+					{#if canAdd}
+						<div class="cta">
+							<a class="btn primary" href="/contacts/new">
+								<Icon name="personAdd" size={18} />New contact
+							</a>
+							<button class="btn" onclick={() => transfer?.chooseImport()}>
+								<Icon name="upload" size={18} />Import vCard…
+							</button>
+						</div>
+					{/if}
+				</div>
+			{:else if contacts.loaded && allHidden}
+				<div class="empty">
+					<span class="mark" aria-hidden="true"><Icon name="contacts" size={40} /></span>
+					<h2>Every address book is hidden</h2>
+					<p>Turn an address book on in the sidebar to see its contacts here.</p>
 				</div>
 			{:else if contacts.loaded}
 				<ContactList
 					bind:this={listView}
 					bind:query
-					contacts={contacts.contacts}
+					contacts={contacts.shown}
 					{current}
 					{favoritesOnly}
 				/>
@@ -133,7 +187,7 @@
 					{#each [0, 1, 2, 3, 4, 5] as i (i)}<li></li>{/each}
 				</ul>
 			{/if}
-			{#if !detail}
+			{#if !detail && canAdd}
 				<a class="fab" href="/contacts/new" aria-label="New contact">
 					<Icon name="personAdd" size={22} />
 				</a>
@@ -272,6 +326,26 @@
 		justify-content: center;
 		gap: 10px;
 		margin-top: 8px;
+	}
+
+	.failing {
+		display: flex;
+		align-items: flex-start;
+		gap: 8px;
+		margin: 4px 16px 8px 20px;
+		padding: 8px 12px;
+		border-radius: 10px;
+		background: var(--danger-soft);
+		color: var(--danger);
+		font-size: 13px;
+	}
+
+	.failing span {
+		color: var(--ink-2);
+	}
+
+	.failing a {
+		color: var(--accent);
 	}
 
 	.skeleton {

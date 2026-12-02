@@ -72,6 +72,15 @@
 				<span class="name">{c.name}</span>
 				{#if sub && sub !== c.name}<span class="sub">{sub}</span>{/if}
 			</span>
+			{#if c.syncState === 'pending'}<span class="state" title="Saving…">
+					<span class="spin" aria-hidden="true"></span><span class="sr-only">Saving</span>
+				</span>{:else if c.syncState !== 'synced'}<span class="state problem">
+					<Icon
+						name="alert"
+						size={15}
+						label={c.syncState === 'conflict' ? 'Changed elsewhere too' : 'Not saved'}
+					/>
+				</span>{/if}
 			{#if c.favorite}<span class="fav">
 					<Icon name="star" size={15} filled label="Favorite" />
 				</span>{/if}
@@ -191,6 +200,38 @@
 	.fav {
 		flex: none;
 		color: var(--star);
+	}
+
+	.state {
+		display: grid;
+		flex: none;
+		place-items: center;
+		color: var(--muted);
+	}
+
+	.state.problem {
+		color: var(--danger);
+	}
+
+	.spin {
+		width: 12px;
+		height: 12px;
+		border: 2px solid currentColor;
+		border-right-color: transparent;
+		border-radius: 50%;
+		animation: spin 0.8s linear infinite;
+	}
+
+	@keyframes spin {
+		to {
+			transform: rotate(360deg);
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.spin {
+			animation: none;
+		}
 	}
 
 	.none:empty {

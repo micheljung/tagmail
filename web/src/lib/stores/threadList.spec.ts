@@ -58,7 +58,8 @@ function ack(request: NewOpDto, status: OpDto['status']): OpDto {
 		mailboxId: null,
 		createdAt: 1,
 		domain: 'mail',
-		calendar: null
+		calendar: null,
+		contact: null
 	};
 }
 

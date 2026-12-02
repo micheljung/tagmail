@@ -23,7 +23,7 @@ export const folderSettings = new FolderSettingsStore(api, (text) =>
 export const nav = new NavStore(api, () => folderSettings.showHidden);
 export const accounts = new AccountsStore(api);
 export const calendars = new CalendarsStore(api);
-export const contacts = new ContactsStore(api);
+export const contacts = new ContactsStore(api, { onOp: (op) => ops.track(op) });
 export const lists: ThreadLists = new ThreadLists(
 	(view, options): ThreadList =>
 		new ThreadList(view, api, hub, nav, {

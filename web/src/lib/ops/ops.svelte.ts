@@ -1,5 +1,6 @@
-import type { ChangesDto, ThreadRowDto } from '@tagmail/api-types';
+import type { ChangesDto, ContactOpInfoDto, ThreadRowDto } from '@tagmail/api-types';
 import { describeCalendarOp } from '../calendar/opState';
+import { describeContactOp } from '../contacts/opState';
 import type { CalOpInfoDto, NewOpDto, OpDto, OpStatusDto, ViewId } from '../transport';
 import {
 	describeDone,
@@ -84,6 +85,8 @@ export interface TrackedOp {
 	applied: boolean;
 	/** Set for calendar ops. */
 	calendar: CalOpInfoDto | null;
+	/** Set for contact ops. */
+	contact: ContactOpInfoDto | null;
 	createdAt: number;
 	removed: { list: OpList; entries: Removed[] }[];
 }
@@ -122,6 +125,8 @@ export class OpsStore {
 	readonly #ops = new Map<string, TrackedOp>();
 	readonly #settled = new Set<(op: TrackedOp) => void>();
 	readonly #calendarDone = new Set<(op: TrackedOp) => void>();
+	/** Ops the feed reported done or discarded, newest last (bounded). */
+	readonly #finished = new Set<string>();
 
 	constructor(host: OpsHost) {
 		this.#host = host;
@@ -155,8 +160,10 @@ export class OpsStore {
 	track(dto: OpDto): void {
 		const known = this.#ops.get(dto.opId);
 		if (known) return this.#update(known, dto);
+		// The feed may report an op settled before the request that queued it is answered.
+		if (this.#finished.has(dto.opId)) return;
 		if (dto.status === 'done') {
-			for (const fn of this.#calendarDone) fn(this.#tracked(dto));
+			if (dto.calendar) for (const fn of this.#calendarDone) fn(this.#tracked(dto));
 		} else this.#adopt(dto);
 	}
 
@@ -210,7 +217,15 @@ export class OpsStore {
 		return false;
 	}
 
+	/** The tracked contact op `opId`, when it is still unsettled. */
+	contactOp(opId: string | null): TrackedOp | undefined {
+		void this.version;
+		const op = opId ? this.#ops.get(opId) : undefined;
+		return op?.contact ? { ...op } : undefined;
+	}
+
 	describe(op: TrackedOp): string {
+		if (op.contact) return describeContactOp(op.intent.kind, op.contact);
 		if (op.calendar) return describeCalendarOp(op.intent.kind, op.calendar);
 		return describeIntent(op.intent, this.#host.names());
 	}
@@ -230,6 +245,7 @@ export class OpsStore {
 			serverKnown: false,
 			applied: false,
 			calendar: null,
+			contact: null,
 			createdAt: Date.now(),
 			removed: []
 		};
@@ -268,7 +284,7 @@ export class OpsStore {
 		if (!op || op.status !== 'failed') return;
 		op.status = 'sending';
 		op.error = null;
-		if (!op.calendar) this.#activate(op);
+		if (!op.calendar && !op.contact) this.#activate(op);
 		this.#host.notify.dismissKey(`op:${op.opId}`);
 		this.version++;
 		if (!op.serverKnown) return this.#send(op, 0);
@@ -314,9 +330,13 @@ export class OpsStore {
 	/** Change feed: `op` entities carry the executor's verdict. */
 	changes(page: ChangesDto): void {
 		for (const change of page.changes) {
-			if (change.entity !== 'op' && change.entity !== 'cal_op') continue;
+			if (change.entity !== 'op' && change.entity !== 'cal_op' && change.entity !== 'contact_op')
+				continue;
 			const payload = (change.payload ?? {}) as OpChange;
 			const op = payload.opId ? this.#ops.get(payload.opId) : undefined;
+			if (payload.opId && (change.op.kind === 'delete' || payload.status === 'done')) {
+				this.#remember(payload.opId);
+			}
 			if (change.op.kind === 'delete') {
 				if (op) this.#forget(op);
 				continue;
@@ -329,7 +349,7 @@ export class OpsStore {
 				}
 				continue;
 			}
-			if (op.calendar) {
+			if (op.calendar || op.contact) {
 				this.#update(op, payload as OpDto);
 				continue;
 			}
@@ -339,6 +359,11 @@ export class OpsStore {
 				this.#fail(op, payload.error ?? 'The mail server refused the change');
 			}
 		}
+	}
+
+	#remember(opId: string): void {
+		this.#finished.add(opId);
+		if (this.#finished.size > 200) this.#finished.delete(this.#finished.values().next().value!);
 	}
 
 	/** An op another tab or device started: listed, its effect is in the server's rows. */
@@ -357,15 +382,17 @@ export class OpsStore {
 			serverKnown: true,
 			applied: false,
 			calendar: dto.calendar,
+			contact: dto.contact ?? null,
 			createdAt: dto.createdAt * 1000,
 			removed: []
 		};
 	}
 
-	/** A calendar op's verdict is shown in the panel and its card, not as a toast. */
+	/** A calendar or contact op's verdict is shown in the panel and its card, not as a toast. */
 	#update(op: TrackedOp, dto: OpDto): void {
 		op.serverKnown = true;
 		op.calendar = dto.calendar ?? op.calendar;
+		op.contact = dto.contact ?? op.contact;
 		if (dto.status === 'done') return this.#done(op);
 		op.status = dto.status;
 		op.error = dto.status === 'failed' ? dto.error : null;
@@ -401,7 +428,7 @@ export class OpsStore {
 	#ack(op: TrackedOp, ack: OpDto): void {
 		if (!this.#ops.has(op.opId)) return;
 		op.serverKnown = true;
-		if (op.calendar) return this.#update(op, ack);
+		if (op.calendar || op.contact) return this.#update(op, ack);
 		if (ack.status === 'done') return this.#done(op);
 		if (ack.status === 'failed') {
 			return this.#fail(op, ack.error ?? 'The mail server refused the change');
