@@ -384,6 +384,23 @@ fn n_line(card: &Card, rest: &[&str]) -> String {
     format!("N:{}", parts.join(";"))
 }
 
+/// `ORG` of `card.org`. When it still ends with the organizational units
+/// `rest` (2nd to last component of the `ORG` being replaced) as reading
+/// joined them, they keep their own components and spelling.
+fn org_lines(card: &Card, rest: &[&str]) -> Vec<String> {
+    let Some(org) = &card.org else {
+        return Vec::new();
+    };
+    let units: Vec<String> = rest.iter().filter_map(|p| clean(&unescape(p))).collect();
+    if !units.is_empty() {
+        let suffix = format!(", {}", units.join(", "));
+        if let Some(head) = org.strip_suffix(&suffix).filter(|h| !h.trim().is_empty()) {
+            return vec![format!("ORG:{};{}", escape(head), rest.join(";"))];
+        }
+    }
+    vec![format!("ORG:{}", escape(org))]
+}
+
 fn email_line(e: &Typed) -> String {
     format!(
         "EMAIL;TYPE=INTERNET{}:{}",
@@ -421,7 +438,7 @@ fn single_lines(card: &Card, name: &str, n_rest: &[&str]) -> Vec<String> {
             escape(card.formatted_name.as_deref().unwrap_or(""))
         )],
         "N" => vec![n_line(card, n_rest)],
-        "ORG" => text("ORG", &card.org),
+        "ORG" => org_lines(card, n_rest),
         "TITLE" => text("TITLE", &card.title),
         "BDAY" => card.birthday.iter().map(|b| format!("BDAY:{b}")).collect(),
         "NOTE" => text("NOTE", &card.note),
@@ -619,10 +636,17 @@ pub fn patch(raw: &str, card: &Card) -> String {
             }
             new_lines
         } else {
+            // The components a rewrite keeps: N's after family and given
+            // name, ORG's units.
+            let kept = match name {
+                "N" => 2,
+                "ORG" => 1,
+                _ => usize::MAX,
+            };
             let n_rest: Vec<&str> = match at.last() {
-                Some(i) if name == "N" => {
+                Some(i) if kept != usize::MAX => {
                     let value = parse_line(&body[*i]).map_or("", |p| p.value);
-                    split_unescaped(value, ';').into_iter().skip(2).collect()
+                    split_unescaped(value, ';').into_iter().skip(kept).collect()
                 }
                 _ => Vec::new(),
             };
@@ -1004,5 +1028,22 @@ mod tests {
             let parsed = parse(&serialize(std::slice::from_ref(&card)));
             prop_assert_eq!(parsed, vec![card]);
         }
+    }
+
+    #[test]
+    fn patch_keeps_org_units_an_edit_keeps() {
+        let raw =
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:A\r\nORG:ACME;Sales\\, West;EMEA\r\nEND:VCARD\r\n";
+        let mut card = parse(raw).remove(0);
+        assert_eq!(card.org.as_deref(), Some("ACME, Sales, West, EMEA"));
+        card.org = Some("ACME Corp, Sales, West, EMEA".into());
+        let edited = patch(raw, &card);
+        assert!(
+            edited.contains("ORG:ACME Corp;Sales\\, West;EMEA\r\n"),
+            "{edited}"
+        );
+        card.org = Some("Other".into());
+        let replaced = patch(raw, &card);
+        assert!(replaced.contains("ORG:Other\r\n"), "{replaced}");
     }
 }
