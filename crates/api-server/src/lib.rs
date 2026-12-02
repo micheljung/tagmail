@@ -170,6 +170,8 @@ impl Server {
                 let started = engine.start_all().await?;
                 #[cfg(feature = "calendar")]
                 engine.start_calendar()?;
+                #[cfg(feature = "contacts")]
+                engine.start_contacts()?;
                 tracing::info!(accounts = started, "sync engine started");
                 (
                     Some(engine.clone() as Arc<dyn AccountRegistry>),

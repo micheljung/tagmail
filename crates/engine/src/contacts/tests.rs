@@ -1,0 +1,688 @@
+//! The contacts runner against the in-memory CardDAV server: sync paths
+//! (etag poll as on Horde, CTag, sync-collection), the op executor and
+//! discovery through the engine.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tagmail_core::AccountId;
+use tagmail_core::ops::OpState;
+use tagmail_core::vcard;
+use tagmail_dav::{DavError, ResourceRef, SyncPage};
+use tagmail_store::carddav::{self, CarddavConfig, CarddavStatus, ContactOp, ContactOpKind};
+use tagmail_store::contacts::{self, ContactRow};
+use tagmail_store::rusqlite::params;
+use tagmail_store::{CacheDb, ConfigDb, MasterKey, Vault};
+use tempfile::TempDir;
+use zeroize::Zeroizing;
+
+use super::fake::{BOOK, FakeCardDav, FakeConnector, HOME, HOST, found, url, vcard};
+use super::sync::{self, BrokenReports, Removing};
+use super::{CardAccount, CardLogin, executor};
+use crate::fake::FakeAccounts;
+use crate::supervisor::{Engine, EngineConfig, Stores};
+use crate::testutil::{TestCache, open};
+
+const ACCOUNT: AccountId = AccountId(1);
+const ME: &str = "me@example.com";
+const IMAP_PASSWORD: &str = "imap-secret";
+const POLL_STEP: Duration = Duration::from_millis(20);
+const POLL_TRIES: usize = 250;
+const GROUP: &str = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:g1\r\nKIND:group\r\nFN:Friends\r\n\
+     MEMBER:urn:uuid:a\r\nEND:VCARD\r\n";
+
+fn account() -> CardAccount {
+    CardAccount {
+        id: ACCOUNT,
+        imap_host: "imap.example.com".into(),
+        email: ME.into(),
+        config: CarddavConfig {
+            home_url: Some(url(HOME).to_string()),
+            confirmed_host: Some(HOST.into()),
+            ..CarddavConfig::default()
+        },
+        confirmed_host: Some(HOST.into()),
+        login: CardLogin {
+            username: ME.into(),
+            password: Zeroizing::new("pw".into()),
+            allow_insecure: false,
+        },
+    }
+}
+
+struct Cache {
+    db: CacheDb,
+    _dir: TempDir,
+}
+
+fn cache() -> Cache {
+    let dir = TempDir::new().unwrap();
+    Cache {
+        db: CacheDb::open(&dir.path().join("cache.db")).unwrap(),
+        _dir: dir,
+    }
+}
+
+async fn sync(cache: &CacheDb, dav: &FakeCardDav, broken: &mut BrokenReports) -> usize {
+    let report = sync::sync_account(cache, &Removing::default(), dav, &account(), 100, broken)
+        .await
+        .unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    report.written
+}
+
+async fn rows(cache: &CacheDb) -> Vec<ContactRow> {
+    cache.read(contacts::contacts).await.unwrap()
+}
+
+async fn names(cache: &CacheDb) -> Vec<String> {
+    rows(cache).await.iter().map(|r| r.data.name()).collect()
+}
+
+#[tokio::test]
+async fn horde_style_etag_poll_fetches_only_changes_and_drops_deletions() {
+    let c = cache();
+    let dav = FakeCardDav::default();
+    dav.book(None, None);
+    dav.put(
+        "ada.vcf",
+        "\"1\"",
+        &vcard("ada", "Lovelace", "ada@example.com"),
+    );
+    dav.put(
+        "grace.vcf",
+        "\"2\"",
+        &vcard("grace", "Hopper", "grace@example.com"),
+    );
+    dav.put("group.vcf", "\"3\"", GROUP);
+    let mut broken = BrokenReports::new();
+    assert_eq!(sync(&c.db, &dav, &mut broken).await, 3);
+    assert_eq!(names(&c.db).await, ["Hopper", "Lovelace"]);
+    let ada = &rows(&c.db).await[1];
+    assert_eq!(ada.uid, "ada");
+    assert_eq!(ada.href, format!("{BOOK}ada.vcf"));
+    assert_eq!(ada.etag.as_deref(), Some("\"1\""));
+    assert_eq!(ada.data.emails[0].value, "ada@example.com");
+    assert_eq!(
+        dav.calls(),
+        ["list_addressbooks", "list_etags", "multiget:3"]
+    );
+
+    dav.clear_calls();
+    assert_eq!(sync(&c.db, &dav, &mut broken).await, 0);
+    assert_eq!(
+        dav.calls(),
+        ["list_addressbooks", "list_etags"],
+        "unchanged etags, the group included, fetch nothing"
+    );
+
+    dav.clear_calls();
+    dav.remove("grace.vcf");
+    dav.put("ada.vcf", "\"9\"", &vcard("ada", "King", "ada@example.com"));
+    assert_eq!(sync(&c.db, &dav, &mut broken).await, 2);
+    assert_eq!(names(&c.db).await, ["King"]);
+    assert_eq!(
+        dav.calls(),
+        ["list_addressbooks", "list_etags", "multiget:1"]
+    );
+}
+
+#[tokio::test]
+async fn an_unchanged_ctag_skips_the_listing() {
+    let c = cache();
+    let dav = FakeCardDav::default();
+    dav.book(Some("c1"), None);
+    dav.put("ada.vcf", "\"1\"", &vcard("ada", "Ada", "ada@example.com"));
+    let mut broken = BrokenReports::new();
+    sync(&c.db, &dav, &mut broken).await;
+    dav.clear_calls();
+    sync(&c.db, &dav, &mut broken).await;
+    assert_eq!(dav.calls(), ["list_addressbooks"]);
+    dav.book(Some("c2"), None);
+    dav.clear_calls();
+    sync(&c.db, &dav, &mut broken).await;
+    assert_eq!(dav.calls(), ["list_addressbooks", "list_etags"]);
+}
+
+fn page(token: &str, changed: &[&str], removed: &[&str], truncated: bool) -> SyncPage {
+    SyncPage {
+        sync_token: Some(token.into()),
+        changed: changed
+            .iter()
+            .map(|n| ResourceRef {
+                href: url(&format!("{BOOK}{n}")),
+                etag: Some(format!("\"{n}\"")),
+            })
+            .collect(),
+        removed: removed.iter().map(|n| url(&format!("{BOOK}{n}"))).collect(),
+        truncated,
+    }
+}
+
+#[tokio::test]
+async fn sync_collection_pages_and_resyncs_on_an_invalid_token() {
+    let c = cache();
+    let dav = FakeCardDav::default();
+    dav.book(None, Some("t1"));
+    for (i, name) in ["a", "b", "c"].iter().enumerate() {
+        dav.put(
+            &format!("{name}.vcf"),
+            &format!("\"{name}.vcf\""),
+            &vcard(name, &format!("Person {i}"), &format!("{name}@example.com")),
+        );
+    }
+    let mut broken = BrokenReports::new();
+    sync(&c.db, &dav, &mut broken).await;
+    assert_eq!(rows(&c.db).await.len(), 3);
+
+    // A truncated (507) page, then the rest.
+    dav.put(
+        "d.vcf",
+        "\"d.vcf\"",
+        &vcard("d", "Person 3", "d@example.com"),
+    );
+    dav.remove("a.vcf");
+    dav.page(Ok(page("t2", &["d.vcf"], &[], true)));
+    dav.page(Ok(page("t3", &[], &["a.vcf"], false)));
+    dav.clear_calls();
+    assert_eq!(sync(&c.db, &dav, &mut broken).await, 2);
+    assert_eq!(
+        dav.calls(),
+        [
+            "list_addressbooks",
+            "sync_collection:t1",
+            "multiget:1",
+            "sync_collection:t2"
+        ]
+    );
+    assert_eq!(names(&c.db).await, ["Person 1", "Person 2", "Person 3"]);
+    let book =
+        c.db.read(|c| contacts::addressbook(c, ACCOUNT, BOOK))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(book.sync_token.as_deref(), Some("t3"));
+
+    // An expired token falls back to the etag listing.
+    dav.page(Err(DavError::InvalidSyncToken));
+    dav.remove("b.vcf");
+    dav.clear_calls();
+    sync(&c.db, &dav, &mut broken).await;
+    assert_eq!(
+        dav.calls(),
+        ["list_addressbooks", "sync_collection:t3", "list_etags"]
+    );
+    assert_eq!(names(&c.db).await, ["Person 2", "Person 3"]);
+    assert!(broken.is_empty());
+
+    // A server that refuses the report is not asked again.
+    dav.page(Err(DavError::ReportUnsupported("sync-collection")));
+    dav.clear_calls();
+    sync(&c.db, &dav, &mut broken).await;
+    assert_eq!(broken.len(), 1);
+    dav.clear_calls();
+    sync(&c.db, &dav, &mut broken).await;
+    assert_eq!(dav.calls(), ["list_addressbooks", "list_etags"]);
+}
+
+#[tokio::test]
+async fn a_new_cache_rebuilds_the_same_contacts_from_the_server() {
+    let dav = FakeCardDav::default();
+    dav.book(None, None);
+    dav.put("ada.vcf", "\"1\"", &vcard("ada", "Ada", "ada@example.com"));
+    dav.put("bob.vcf", "\"2\"", &vcard("bob", "Bob", "bob@example.com"));
+    let (first, second) = (cache(), cache());
+    sync(&first.db, &dav, &mut BrokenReports::new()).await;
+    sync(&second.db, &dav, &mut BrokenReports::new()).await;
+    let strip = |rows: Vec<ContactRow>| -> Vec<_> {
+        rows.into_iter()
+            .map(|r| (r.href, r.etag, r.uid, r.data))
+            .collect()
+    };
+    assert_eq!(strip(rows(&first.db).await), strip(rows(&second.db).await));
+    let vcards = |c: &tagmail_store::rusqlite::Connection| {
+        contacts::contacts(c)?
+            .iter()
+            .map(|r| contacts::contact_vcard(c, r.id))
+            .collect::<tagmail_store::Result<Vec<_>>>()
+    };
+    assert_eq!(
+        first.db.read(vcards).await.unwrap(),
+        second.db.read(vcards).await.unwrap()
+    );
+}
+
+struct Fixture {
+    engine: Engine<FakeAccounts>,
+    dav: FakeCardDav,
+    connector: FakeConnector,
+    stores: Stores,
+    _cache: TestCache,
+    _dir: TempDir,
+}
+
+async fn fixture() -> Fixture {
+    let dir = TempDir::new().unwrap();
+    let config = Arc::new(ConfigDb::open(&dir.path().join("config.db")).unwrap());
+    let (vault, _) = Vault::create(&MasterKey::generate()).unwrap();
+    let sealed = vault.seal(ACCOUNT, IMAP_PASSWORD).unwrap();
+    config
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO account (id, name, imap_host, imap_port, imap_tls, smtp_host, \
+                 smtp_port, smtp_tls, username, secret_ct, secret_nonce, email) \
+                 VALUES (?1, 'a', 'imap.example.com', 993, 'tls', 'smtp', 465, 'tls', ?2, ?3, \
+                 ?4, ?2)",
+                params![ACCOUNT.0, ME, sealed.ciphertext, sealed.nonce],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let cache = open();
+    let stores = Stores {
+        config,
+        vault: Arc::new(vault),
+        cache: cache.ctx.cache.clone(),
+        blobs: cache.ctx.blobs.clone(),
+        feed: cache.feed.clone(),
+        uploads: dir.path().join("uploads"),
+        outbox: dir.path().join("outbox"),
+    };
+    let engine = Engine::new(
+        stores.clone(),
+        FakeAccounts::default(),
+        EngineConfig::default(),
+    );
+    let connector = FakeConnector::default();
+    let dav = connector.0.clone();
+    dav.book(None, None);
+    Fixture {
+        engine,
+        dav,
+        connector,
+        stores,
+        _cache: cache,
+        _dir: dir,
+    }
+}
+
+impl Fixture {
+    /// A discovered account whose address book is cached.
+    async fn configured(&self) {
+        let config = CarddavConfig {
+            home_url: Some(url(HOME).to_string()),
+            confirmed_host: Some(HOST.into()),
+            status: CarddavStatus::Ok,
+            ..CarddavConfig::default()
+        };
+        self.stores
+            .config
+            .write(move |tx| carddav::save_carddav(tx, ACCOUNT, &config))
+            .await
+            .unwrap();
+        sync(&self.stores.cache, &self.dav, &mut BrokenReports::new()).await;
+    }
+
+    async fn run_ops(&self) {
+        let ops = executor::due(&self.stores).await.unwrap();
+        executor::run_account(
+            &self.stores,
+            &Removing::default(),
+            &self.dav,
+            &account(),
+            ops,
+        )
+        .await;
+    }
+
+    async fn op(&self, op_id: &str) -> ContactOp {
+        let op_id = op_id.to_owned();
+        self.stores
+            .config
+            .read(move |c| carddav::load_op(c, &op_id))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn submit(&self, op: ContactOp) -> ContactOp {
+        self.engine.submit_contact_op(op).await.unwrap()
+    }
+
+    async fn cached(&self, uid: &str) -> Option<ContactRow> {
+        let uid = uid.to_owned();
+        self.stores
+            .cache
+            .read(move |c| contacts::contacts_by_uid(c, &uid))
+            .await
+            .unwrap()
+            .pop()
+    }
+}
+
+fn op(op_id: &str, uid: &str, kind: ContactOpKind) -> ContactOp {
+    ContactOp::new(
+        op_id.into(),
+        crate::executor::next_seq(),
+        ACCOUNT,
+        BOOK.into(),
+        uid.into(),
+        kind,
+        crate::executor::now_secs(),
+    )
+}
+
+#[tokio::test]
+async fn a_create_puts_if_none_match_and_is_idempotent() {
+    let f = fixture().await;
+    f.configured().await;
+    let card = vcard("new@x", "Newman", "new@example.com");
+    let create = ContactOp {
+        vcard: Some(card.clone()),
+        ..op("c1", "new@x", ContactOpKind::Create)
+    };
+    f.submit(create.clone()).await;
+    let again = f
+        .submit(ContactOp {
+            vcard: Some("other".into()),
+            ..create.clone()
+        })
+        .await;
+    assert_eq!(
+        again.vcard.as_deref(),
+        Some(card.as_str()),
+        "the first submission wins"
+    );
+    f.dav.clear_calls();
+    f.run_ops().await;
+    assert_eq!(f.dav.calls(), ["put:/ab/main/new@x.vcf if-none-match *"]);
+    let done = f.op("c1").await;
+    assert_eq!(done.state, OpState::Done, "{done:?}");
+    assert_eq!(done.href.as_deref(), Some("/ab/main/new@x.vcf"));
+    let cached = f.cached("new@x").await.unwrap();
+    assert_eq!(cached.etag, done.if_match);
+    assert_eq!(cached.data.name(), "Newman");
+
+    // A create whose PUT landed before a crash finds its own card.
+    let replay = ContactOp {
+        vcard: Some(card.clone()),
+        href: done.href.clone(),
+        ..op("c2", "new@x", ContactOpKind::Create)
+    };
+    f.submit(replay).await;
+    f.run_ops().await;
+    assert_eq!(f.op("c2").await.state, OpState::Done);
+    assert!(f.engine.next_contact_op_seq() > done.seq);
+}
+
+#[tokio::test]
+async fn a_412_update_merges_other_fields_and_keeps_unknown_properties() {
+    let f = fixture().await;
+    let base = vcard("ada", "Lovelace", "ada@example.com");
+    f.dav.put("ada.vcf", "\"1\"", &base);
+    f.configured().await;
+    let mut ours = vcard::parse(&base).remove(0);
+    ours.title = Some("Countess".into());
+    let update = ContactOp {
+        href: Some(format!("{BOOK}ada.vcf")),
+        vcard: Some(vcard::patch(&base, &ours)),
+        base_vcard: Some(base.clone()),
+        if_match: Some("\"1\"".into()),
+        ..op("u1", "ada", ContactOpKind::Update)
+    };
+    f.submit(update).await;
+    let theirs = base.replace("END:VCARD", "NOTE:met at the club\r\nEND:VCARD");
+    f.dav.rewrite_before_next_put("ada.vcf", &theirs);
+    f.dav.clear_calls();
+    f.run_ops().await;
+    let calls = f.dav.calls();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(calls[0], "put:/ab/main/ada.vcf if-match \"1\"");
+    assert_eq!(calls[1], "get:/ab/main/ada.vcf");
+    assert!(
+        calls[2].starts_with("put:/ab/main/ada.vcf if-match \"n"),
+        "{calls:?}"
+    );
+    assert_eq!(f.op("u1").await.state, OpState::Done);
+    let (_, stored) = f.dav.resource("ada.vcf").unwrap();
+    for kept in [
+        "TITLE:Countess\r\n",
+        "NOTE:met at the club\r\n",
+        "PHOTO;ENCODING=b;TYPE=JPEG:AAAA\r\n",
+        "item1.X-ABLabel:Club\r\n",
+    ] {
+        assert!(stored.contains(kept), "lost {kept:?}: {stored}");
+    }
+    let cached = f.cached("ada").await.unwrap();
+    assert_eq!(cached.data.title.as_deref(), Some("Countess"));
+    assert_eq!(cached.data.notes.as_deref(), Some("met at the club"));
+}
+
+#[tokio::test]
+async fn a_412_update_of_the_same_field_is_a_conflict_the_server_wins() {
+    let f = fixture().await;
+    let base = vcard("ada", "Lovelace", "ada@example.com");
+    f.dav.put("ada.vcf", "\"1\"", &base);
+    f.configured().await;
+    let mut ours = vcard::parse(&base).remove(0);
+    ours.title = Some("Countess".into());
+    f.submit(ContactOp {
+        href: Some(format!("{BOOK}ada.vcf")),
+        vcard: Some(vcard::patch(&base, &ours)),
+        base_vcard: Some(base.clone()),
+        if_match: Some("\"1\"".into()),
+        ..op("u1", "ada", ContactOpKind::Update)
+    })
+    .await;
+    let theirs = base.replace("END:VCARD", "TITLE:Mathematician\r\nEND:VCARD");
+    f.dav.rewrite_before_next_put("ada.vcf", &theirs);
+    f.run_ops().await;
+    let failed = f.op("u1").await;
+    assert_eq!(failed.state, OpState::Failed);
+    assert_eq!(failed.error.as_deref(), Some(executor::CONFLICT));
+    assert_eq!(failed.conflict_vcard.as_deref(), Some(theirs.as_str()));
+    assert_eq!(
+        f.cached("ada").await.unwrap().data.title.as_deref(),
+        Some("Mathematician"),
+        "the cache shows the server copy"
+    );
+    assert!(
+        f.dav
+            .resource("ada.vcf")
+            .unwrap()
+            .1
+            .contains("TITLE:Mathematician")
+    );
+
+    // Retried, the edit goes over the server copy.
+    f.stores
+        .config
+        .write(|tx| carddav::retry_op(tx, "u1"))
+        .await
+        .unwrap();
+    f.run_ops().await;
+    assert_eq!(f.op("u1").await.state, OpState::Done);
+    assert!(
+        f.dav
+            .resource("ada.vcf")
+            .unwrap()
+            .1
+            .contains("TITLE:Countess")
+    );
+}
+
+#[tokio::test]
+async fn deletes_use_if_match_and_survive_unmodelled_server_changes() {
+    let f = fixture().await;
+    let base = vcard("ada", "Lovelace", "ada@example.com");
+    f.dav.put("ada.vcf", "\"1\"", &base);
+    f.dav
+        .put("bob.vcf", "\"2\"", &vcard("bob", "Bob", "bob@example.com"));
+    f.configured().await;
+    // Another client added a photo of its own; nothing Tagmail shows changed.
+    f.dav.put("ada.vcf", "\"7\"", &base.replace("AAAA", "BBBB"));
+    f.submit(ContactOp {
+        href: Some(format!("{BOOK}ada.vcf")),
+        base_vcard: Some(base.clone()),
+        if_match: Some("\"1\"".into()),
+        ..op("d1", "ada", ContactOpKind::Delete)
+    })
+    .await;
+    f.submit(ContactOp {
+        href: Some(format!("{BOOK}gone.vcf")),
+        if_match: Some("\"3\"".into()),
+        ..op("d2", "gone", ContactOpKind::Delete)
+    })
+    .await;
+    f.dav.clear_calls();
+    f.run_ops().await;
+    assert_eq!(
+        f.dav.calls(),
+        [
+            "delete:/ab/main/ada.vcf \"1\"",
+            "get:/ab/main/ada.vcf",
+            "delete:/ab/main/ada.vcf \"7\"",
+            "delete:/ab/main/gone.vcf \"3\"",
+        ]
+    );
+    assert_eq!(f.op("d1").await.state, OpState::Done);
+    assert_eq!(
+        f.op("d2").await.state,
+        OpState::Done,
+        "already gone is done"
+    );
+    assert!(f.cached("ada").await.is_none());
+    assert!(f.cached("bob").await.is_some());
+}
+
+#[tokio::test]
+async fn network_errors_retry_later_and_running_ops_recover() {
+    let f = fixture().await;
+    f.configured().await;
+    f.submit(ContactOp {
+        vcard: Some(vcard("n", "N", "n@example.com")),
+        ..op("c1", "n", ContactOpKind::Create)
+    })
+    .await;
+    let later = ContactOp {
+        vcard: Some(vcard("n", "N2", "n@example.com")),
+        href: Some(format!("{BOOK}n.vcf")),
+        ..op("u1", "n", ContactOpKind::Update)
+    };
+    f.submit(later).await;
+    f.dav.fail_next(
+        "put",
+        DavError::Status {
+            status: 503,
+            url: url(BOOK),
+        },
+    );
+    f.run_ops().await;
+    let waiting = f.op("c1").await;
+    assert_eq!(waiting.state, OpState::Pending);
+    assert_eq!(waiting.attempts, 1);
+    assert!(waiting.next_at.unwrap() > crate::executor::now_secs());
+    assert!(waiting.error.unwrap().contains("503"));
+    let open = executor::open_ops(&f.stores, ACCOUNT).await;
+    assert_eq!(open.len(), 2, "the update waits its turn");
+    assert!(executor::due(&f.stores).await.unwrap().is_empty());
+
+    f.stores
+        .config
+        .write(|tx| {
+            tx.execute(
+                "UPDATE contact_op SET state = 'running', next_at = NULL WHERE op_id = 'c1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    executor::recover(&f.stores).await;
+    assert_eq!(f.op("c1").await.state, OpState::Pending);
+    f.run_ops().await;
+    assert_eq!(f.op("c1").await.state, OpState::Done);
+    f.run_ops().await;
+    assert_eq!(f.op("u1").await.state, OpState::Done);
+    assert!(f.dav.resource("n.vcf").unwrap().1.contains("FN:N2"));
+}
+
+#[tokio::test]
+async fn discovery_reuses_the_imap_login_and_caches_address_books() {
+    let f = fixture().await;
+    f.dav
+        .put("ada.vcf", "\"1\"", &vcard("ada", "Ada", "ada@example.com"));
+    f.dav.discovers(found(vec![tagmail_dav::AddressBookInfo {
+        href: url(BOOK),
+        display_name: Some("Contacts".into()),
+        ctag: None,
+        sync_token: None,
+        supports_sync_collection: false,
+    }]));
+    f.engine.start_contacts_on(Arc::new(f.connector.clone()));
+    let found = f.engine.discover_carddav(ACCOUNT, None).await.unwrap();
+    assert_eq!(found.status, CarddavStatus::Ok);
+    assert_eq!(found.host.as_deref(), Some(HOST));
+    assert_eq!(found.addressbooks.len(), 1);
+    assert_eq!(found.addressbooks[0].href, BOOK);
+    let config = f
+        .stores
+        .config
+        .read(|c| carddav::load_carddav(c, ACCOUNT))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(config.home_url, Some(url(HOME).to_string()));
+    assert_eq!(config.confirmed_host.as_deref(), Some(HOST));
+    for _ in 0..POLL_TRIES {
+        if f.cached("ada").await.is_some() {
+            break;
+        }
+        tokio::time::sleep(POLL_STEP).await;
+    }
+    assert!(
+        f.cached("ada").await.is_some(),
+        "the runner synced after discovery"
+    );
+    assert!(f.dav.logins().iter().all(|(user, _)| user == ME));
+    assert!(
+        f.dav.logins().iter().any(|(_, host)| host == HOST),
+        "{:?}",
+        f.dav.logins()
+    );
+    assert!(matches!(
+        f.engine
+            .discover_carddav(ACCOUNT, Some("evil.example".into()))
+            .await,
+        Err(super::ContactError::HostMismatch)
+    ));
+
+    // Ops submitted to the running engine reach the server.
+    f.engine
+        .submit_contact_op(ContactOp {
+            vcard: Some(vcard("bob", "Bob", "bob@example.com")),
+            ..op("c9", "bob", ContactOpKind::Create)
+        })
+        .await
+        .unwrap();
+    for _ in 0..POLL_TRIES {
+        if f.op("c9").await.state == OpState::Done {
+            break;
+        }
+        tokio::time::sleep(POLL_STEP).await;
+    }
+    assert_eq!(f.op("c9").await.state, OpState::Done);
+    assert!(f.dav.resource("bob.vcf").is_some());
+
+    // Removing the account purges its address books.
+    f.engine.remove_account(ACCOUNT).await.unwrap();
+    let books = f
+        .stores
+        .cache
+        .read(|c| contacts::addressbooks(c, None))
+        .await
+        .unwrap();
+    assert!(books.is_empty(), "{books:?}");
+    f.engine.shutdown().await;
+}

@@ -9,6 +9,8 @@ mod calendar_hook;
 mod compose;
 #[cfg(test)]
 mod compose_tests;
+#[cfg(feature = "contacts")]
+mod contacts;
 mod ctx;
 mod error;
 mod executor;
@@ -42,6 +44,8 @@ mod threading;
 
 #[cfg(feature = "calendar")]
 pub use calendar::alarms;
+#[cfg(feature = "contacts")]
+pub use contacts::{CarddavDiscovered, ContactError};
 pub use error::{Error, Result};
 pub use jobs::{JobFuture, MAX_QUEUED, Priority};
 pub use smtp::{LettreSender, SMTP_TIMEOUT, SmtpAuth, SmtpError, SmtpSender, SmtpServer};

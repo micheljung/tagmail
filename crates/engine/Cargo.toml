@@ -19,6 +19,15 @@ calendar = [
 ]
 # CalDAV integration tests against Radicale and Stalwart (test/compose.yml).
 caldav-tests = ["calendar", "tagmail-dav/caldav-tests"]
+# CardDAV contacts: discovery, sync and the contact write queue.
+contacts = [
+    "dep:rustls",
+    "dep:tagmail-dav",
+    "dep:url",
+    "dep:zeroize",
+]
+# CardDAV integration tests against Radicale and Stalwart (test/compose.yml).
+carddav-tests = ["contacts", "tagmail-dav/caldav-tests"]
 # Integration tests against the Dovecot test server (test/compose.yml).
 dovecot-tests = []
 # Send tests against Dovecot and Mailpit (test/compose.yml).
@@ -57,3 +66,7 @@ proptest.workspace = true
 time = { workspace = true, features = ["macros"] }
 zeroize.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[[test]]
+name = "contacts"
+required-features = ["carddav-tests"]
