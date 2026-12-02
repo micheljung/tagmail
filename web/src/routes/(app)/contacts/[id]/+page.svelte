@@ -15,6 +15,20 @@
 	/** A new contact gets its server id once it lands; the address follows. */
 	const realId = $derived(contacts.realId(id));
 	const contact = $derived(contacts.get(id) ?? contacts.get(realId));
+	/**
+	 * An id the list does not have yet (a contact that landed before the
+	 * change feed connected, or one made in another tab) is looked up once
+	 * by reloading the list before the page says it is gone.
+	 */
+	let checked = $state<number | null>(null);
+	$effect(() => {
+		if (!contacts.loaded || contact || checked === id) return;
+		const looking = id;
+		void contacts
+			.load()
+			.catch(() => undefined)
+			.finally(() => (checked = looking));
+	});
 	const editing = $derived(page.url.searchParams.has('edit'));
 
 	let form = $state<ContactForm | null>(null);
@@ -121,7 +135,7 @@
 		ondelete={remove}
 		onfavorite={toggleFavorite}
 	/>
-{:else if contacts.loaded}
+{:else if contacts.loaded && checked === id}
 	<div class="missing">
 		<p>This contact doesn't exist any more.</p>
 		<a class="btn" href="/contacts">All contacts</a>

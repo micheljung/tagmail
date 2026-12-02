@@ -156,6 +156,10 @@ test('a contact shows recent conversations and upcoming events with them', async
 		data: { displayName: 'The Boss', emails: [{ value: 'boss@example.com' }] },
 		headers: { 'X-Requested-With': 'tagmail' }
 	});
+	// The create is queued; wait until the server holds it under its id.
+	await expect
+		.poll(async () => (await stored(page)).contacts.find((c) => c.id === 5)?.name)
+		.toBe('The Boss');
 	await page.goto('/contacts/5');
 	const events = page.getByRole('region', { name: 'Upcoming events' });
 	await expect(events.getByRole('link')).toHaveText([/Workshop/]);
