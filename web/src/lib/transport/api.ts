@@ -542,10 +542,6 @@ export class Api {
 		return (await this.#json<ContactsDto>(`/api/contacts${query}`, { signal })).contacts;
 	}
 
-	contact(id: number, signal?: AbortSignal): Promise<ContactDto> {
-		return this.#json<ContactDto>(`/api/contacts/${id}`, { signal });
-	}
-
 	createContact(contact: NewContactDto): Promise<ContactDto> {
 		return this.#post<ContactDto>('/api/contacts', contact);
 	}
@@ -555,8 +551,9 @@ export class Api {
 		return this.#post<ContactDto>(`/api/contacts/${id}`, change, 'PATCH');
 	}
 
-	deleteContact(id: number): Promise<void> {
-		return this.#empty(`/api/contacts/${id}`, 'DELETE');
+	/** `keepalive` lets the delete finish while the page unloads. */
+	async deleteContact(id: number, keepalive = false): Promise<void> {
+		await this.#send(`/api/contacts/${id}`, { method: 'DELETE', keepalive });
 	}
 
 	/** Recipient suggestions: contacts first, then frequent recent correspondents. */

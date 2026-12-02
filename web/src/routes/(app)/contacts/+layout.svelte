@@ -5,6 +5,7 @@
 	import TransferMenu from '#lib/contacts/TransferMenu.svelte';
 	import { shortcuts } from '#lib/shortcuts/index.ts';
 	import { contacts } from '#lib/stores/index.ts';
+	import { isDesktop } from '#lib/transport/index.ts';
 	import { errorText } from '#lib/ui/errors.ts';
 	import Icon from '#lib/ui/Icon.svelte';
 	import { onMount } from 'svelte';
@@ -25,8 +26,9 @@
 	const empty = $derived(contacts.loaded && contacts.contacts.length === 0);
 
 	onMount(() => {
-		// Fresh on every visit: the desktop gets no contact changes through its event stream.
-		void contacts.load().catch(() => undefined);
+		// The desktop's event stream carries no contacts: it refetches on every visit.
+		const refresh = contacts.loaded && isDesktop() ? contacts.load() : contacts.ensure();
+		void refresh.catch(() => undefined);
 		return shortcuts.push((action) => {
 			switch (action) {
 				case 'search':
