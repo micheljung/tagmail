@@ -247,17 +247,6 @@ export async function contactsApi(
 		const limit = Number(url.searchParams.get('limit') ?? 8);
 		return ok(200, { suggestions: q ? suggest(q, limit) : [] });
 	}
-	if (path === '/api/contacts/lookup' && method === 'POST') {
-		const { emails } = await json<{ emails: string[] }>();
-		const out: Record<string, { contactId: number; displayName: string }> = {};
-		for (const email of emails) {
-			const c = sorted().find((c) =>
-				c.emails.some((e) => e.value.toLowerCase() === email.toLowerCase())
-			);
-			if (c) out[email] = { contactId: c.id, displayName: c.name };
-		}
-		return ok(200, out);
-	}
 	if (path === '/api/contacts/import' && method === 'POST') {
 		const { vcf } = await json<{ vcf?: string }>();
 		if (typeof vcf !== 'string' || !/BEGIN:VCARD/i.test(vcf))
@@ -289,7 +278,7 @@ export async function contactsApi(
 	if (path === '/api/contacts/export' && method === 'GET') {
 		res.writeHead(200, {
 			'content-type': 'text/vcard; charset=utf-8',
-			'content-disposition': 'attachment; filename="contacts.vcf"',
+			'content-disposition': 'attachment; filename="tagmail-contacts.vcf"',
 			'cache-control': 'no-store',
 			'x-content-type-options': 'nosniff'
 		});

@@ -139,8 +139,12 @@ test('a contact is created, edited, starred, deleted and brought back', async ({
 	await expect(page.getByRole('article', { name: 'Kenji Watanabe' })).toContainText(
 		'Watanabe Design'
 	);
-	const back = (await stored(page)).contacts.find((c) => c.name === 'Kenji Watanabe')!;
-	expect(back).toMatchObject({ favorite: true, birthday: '--02-29', org: 'Watanabe Design' });
+	await expect(page).toHaveURL(/\/contacts\/5$/);
+	// The delete waited for the undo time, so the contact never left the server.
+	expect((await stored(page)).contacts.find((c) => c.id === 5)).toMatchObject({
+		uid: 'mock-contact-5',
+		favorite: true
+	});
 });
 
 test('a contact shows recent conversations and upcoming events with them', async ({ page }) => {
@@ -215,7 +219,7 @@ test('vCards import into the address book and export from it', async ({ page }) 
 	const download = page.waitForEvent('download');
 	await page.getByRole('menuitem', { name: 'Export all as vCard' }).click();
 	const file = await download;
-	expect(file.suggestedFilename()).toBe('contacts.vcf');
+	expect(file.suggestedFilename()).toBe('tagmail-contacts.vcf');
 	const text = (await (await file.createReadStream()).toArray()).join('');
 	expect(text).toContain('FN:Ana Sousa');
 	expect(text.match(/BEGIN:VCARD/g)).toHaveLength(5);

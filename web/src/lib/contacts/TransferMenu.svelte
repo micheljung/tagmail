@@ -1,11 +1,14 @@
 <script lang="ts">
 	import { tick } from 'svelte';
-	import { contacts, toasts } from '../stores';
-	import { api } from '../transport';
+	import { contacts, hub, toasts } from '../stores';
+	import { api, isDesktop } from '../transport';
 	import { errorText } from '../ui/errors';
 	import Icon from '../ui/Icon.svelte';
 
-	const EXPORT_FILE = 'contacts.vcf';
+	const EXPORT_FILE = 'tagmail-contacts.vcf';
+	/** The server takes request bodies up to 4 MiB; the JSON-escaped file must fit. */
+	const MAX_BODY = 4 * 1024 * 1024;
+	const MAX_FILE = 3 * 1024 * 1024;
 
 	let open = $state(false);
 	let busy = $state(false);
@@ -46,10 +49,21 @@
 	}
 
 	async function importFile(file: File) {
+		const tooLarge = `“${file.name}” is too large to import (over 3 MB). Export fewer contacts per file and import them one by one.`;
+		if (file.size > MAX_FILE) {
+			toasts.show(tooLarge, { tone: 'error' });
+			return;
+		}
 		busy = true;
 		try {
-			const r = await api.importContacts(await file.text());
-			await contacts.load();
+			const vcf = await file.text();
+			if (new TextEncoder().encode(JSON.stringify({ vcf })).length > MAX_BODY) {
+				toasts.show(tooLarge, { tone: 'error' });
+				return;
+			}
+			const r = await api.importContacts(vcf);
+			// The change feed brings the imported contacts, except on the desktop.
+			if (isDesktop() || !hub.connected) await contacts.load();
 			const parts = [`${r.created} new`, `${r.updated} updated`];
 			if (r.skipped > 0) parts.push(`${r.skipped} skipped`);
 			toasts.show(`Imported contacts: ${parts.join(', ')}`);
@@ -97,11 +111,7 @@
 		bind:this={button}
 		onclick={() => (open ? hide() : void show())}
 	>
-		<svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="currentColor">
-			<circle cx="12" cy="5.5" r="1.7" />
-			<circle cx="12" cy="12" r="1.7" />
-			<circle cx="12" cy="18.5" r="1.7" />
-		</svg>
+		<Icon name="more" filled />
 	</button>
 	{#if open}
 		<div
