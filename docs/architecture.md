@@ -195,6 +195,12 @@ left out); those correspondents are not stored. Import and export use
 vCard (`.vcf`, written as 3.0). The desktop replica does not hold
 contacts: their routes go to the server.
 
+The web app loads the address book on first use and names known
+addresses in conversation lists, messages and invitations from it; it
+asks `/api/events` for `include=calendar,contacts` and applies contact
+changes as they arrive. The desktop's event stream carries no contacts,
+so the contacts page reloads the list each time it opens.
+
 ## Desktop
 
 The desktop app embeds the same SPA. It serves the app and `/api/*` from
