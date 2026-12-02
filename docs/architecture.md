@@ -30,7 +30,7 @@ disposable and rebuild from IMAP.
 | `crates/store` | SQLite databases and migrations, single writer and reader pool, full-text search, blob store, change log, credential encryption |
 | `crates/imap` | IMAP session (on `imap-next`): capabilities, IDLE, CONDSTORE/QRESYNC, chunked fetches |
 | `crates/engine` | Library: per-account supervisor, sync, threading, operation executor, labels, drafts, outbox and SMTP (lettre), MIME |
-| `crates/api-core` | API handlers and DTOs shared by server and desktop, HTML sanitizer, signed URLs, event sessions, contacts (search, suggestions, vCard import and export) |
+| `crates/api-core` | API handlers and DTOs shared by server and desktop, HTML sanitizer, signed URLs, event sessions, contacts (search, suggestions, vCard import and export, queued writes) |
 | `crates/api-server` | Binary `tagmail-server` (axum): auth, passkeys, sessions, pairing, uploads, image proxy, Web Push, SSE, replica routes, static web app |
 | `crates/replica` | The desktop's local copy: bootstrap, pull, offline writes, version check |
 | `desktop/src-tauri` | Tauri 2 shell: `app://` protocol, tray, notifications, `mailto:`, keychain |
@@ -44,9 +44,9 @@ The data directory holds two SQLite databases (WAL mode) and files:
 
 | Path | Kind | Contents |
 |------|------|----------|
-| `config.db` | durable | Owner, passkeys, sessions, devices, accounts (encrypted passwords), identities, label registry, queued operations, outbox queue, push subscriptions, contacts |
+| `config.db` | durable | Owner, passkeys, sessions, devices, accounts (encrypted passwords), identities, label registry, queued operations, outbox queue, push subscriptions, CalDAV and CardDAV settings, queued calendar and contact writes |
 | `uploads/`, `outbox/` | durable | Draft attachments, queued outgoing messages |
-| `cache.db` | disposable | Mailboxes, messages, their locations (mailbox, UID, flags, keywords), threads, labels, full-text index, change log |
+| `cache.db` | disposable | Mailboxes, messages, their locations (mailbox, UID, flags, keywords), threads, labels, full-text index, calendars and events, address books and contacts, change log |
 | `blobs/` | disposable | zstd-compressed raw messages (evicted by size, fetched again on demand) and plain text (at most 64 KB per message, feeds search) |
 
 Deleting `cache.db` and `blobs/` makes the server sync everything again.
@@ -184,26 +184,63 @@ than the trimmed log answers `410 Gone`, and the client reloads.
 
 Clients see calendar and contact entities in `/api/changes` and
 `/api/events` only when they ask with `include=calendar` and
-`include=contacts`. Contacts live in `config.db`; their changes are
-logged like the cache's, so a cache rebuild makes clients refetch them
-too.
+`include=contacts`.
 
-Contacts (`/api/contacts`) are the owner's address book. Recipient
-suggestions merge contacts with frequent correspondents from the From,
-To and Cc of the newest 5,000 cached messages outside Junk, Trash and
-drafts (the owner's own addresses left out); those correspondents are
-not stored. Import and export use vCard (`.vcf`, written as 3.0). An
-imported card updates the contact with the same UID, else the first
-contact sharing one of its emails, else becomes a new contact. An update
-keeps the contact's emails and adds the card's new ones; other fields
-the card has replace the stored ones, and `favorite` stays. The desktop
-replica does not hold contacts: their routes go to the server.
+## Contacts
 
-The web app loads the address book on first use and names known
-addresses in conversation lists, messages and invitations from it; it
-asks `/api/events` for `include=calendar,contacts` and applies contact
-changes as they arrive. The desktop's event stream carries no contacts,
-so the contacts page reloads the list each time it opens.
+Contacts live on the accounts' CardDAV servers; there is no address book
+of Tagmail's own. Each account has a `carddav` row in `config.db` (URL,
+discovered address book home, the host the owner confirmed, an optional
+login sealed like the account password, the default address book) and
+`addressbook_pref` rows (visibility, order). `cache.db` holds the
+`addressbook` rows and, per contact, its vCard (zstd) with the fields
+derived from it and a `contact_email` index; deleting `cache.db`
+rebuilds them from the servers.
+
+The engine's contacts runner polls every account with an address book
+home, five minutes apart or when woken: by `sync-collection` where the
+server has it, else skipping an unchanged CTag, else diffing the ETag
+listing against the cache (Horde has neither), and fetching changed cards
+by `addressbook-multiget`. A sync makes sure the account has a default
+address book.
+
+Writes never touch the cache directly. `POST`, `PATCH` and `DELETE
+/api/contacts` and imports queue `contact_op` rows in `config.db`
+(idempotent by a client op id), and the runner carries them out in
+order per contact: a create PUTs `<uid>.vcf` with `If-None-Match: *`, an
+update PUTs with `If-Match` the card it was made over, and a delete uses
+`If-Match` too. On a 412 an update is merged field by field over the
+server's copy; when both changed the same field the op fails as a
+conflict, and the owner retries (writes over the server copy) or
+discards it in the list of unsynced operations, beside mail and calendar
+ops. An edit rewrites only the properties Tagmail models, so `PHOTO`,
+groups and `X-` extensions survive; favorites are the
+`X-TAGMAIL-FAVORITE` property.
+
+Reads apply the queued writes to the cache: a new contact shows with the
+negative id `-seq` of its op until the server has it, an edit shows the
+card it writes, a delete hides the contact; each carries `pending`,
+`failed` or `conflict` and the op id. Every change of what a contact shows
+is logged as a `contact` change carrying the contact as it shows, so
+clients follow without refetching. Without a CardDAV server the list is
+empty and reports `configured: false`.
+
+Recipient suggestions merge contacts with frequent correspondents from
+the From, To and Cc of the newest 5,000 cached messages outside Junk,
+Trash and drafts (the owner's own addresses left out); those
+correspondents are not stored. Export writes the cards as the servers
+have them. An imported card updates the contact with the same UID, else
+the first contact sharing one of its emails, else becomes a new contact
+in the chosen or default address book. An update keeps the contact's
+emails and adds the card's new ones; other fields the card has replace
+the stored ones, and `favorite` stays. The desktop replica does not hold
+contacts: their routes go to the server.
+
+The web app loads the contacts on first use and names known addresses in
+conversation lists, messages and invitations from them; it asks
+`/api/events` for `include=calendar,contacts` and applies contact changes
+as they arrive. The desktop's event stream carries no contacts, so the
+contacts page reloads the list each time it opens.
 
 ## Desktop
 
