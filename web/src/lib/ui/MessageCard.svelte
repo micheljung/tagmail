@@ -2,6 +2,8 @@
 	import { addressList, displayName, fileSize, fullDate, listDate } from '../format';
 	import { api, downloadUrl, type MessageDto, type ThreadMessageDto } from '../transport';
 	import InvitationCard from '../calendar/InvitationCard.svelte';
+	import { contacts } from '../stores';
+	import AddContact from './AddContact.svelte';
 	import { errorText } from './errors';
 	import Icon from './Icon.svelte';
 	import MessageFrame from './MessageFrame.svelte';
@@ -21,7 +23,7 @@
 	let showImages = $state(false);
 	let allowing = $state(false);
 
-	const sender = $derived(displayName(message.from));
+	const sender = $derived(displayName(contacts.named(message.from)));
 	const attachments = $derived(detail ? detail.parts.filter((p) => !p.inline) : []);
 	const blockedImages = $derived(
 		!!detail && detail.remoteImages > 0 && !detail.imagesAllowed && !showImages
@@ -90,14 +92,15 @@
 	</button>
 	{#if open}
 		<div class="content" id="message-{message.id}">
+			{#if message.from}<div class="contact"><AddContact address={message.from} /></div>{/if}
 			<dl class="recipients">
 				{#if message.to.length}<div>
 						<dt>to</dt>
-						<dd>{addressList(message.to)}</dd>
+						<dd>{addressList(message.to.map((a) => contacts.named(a)))}</dd>
 					</div>{/if}
 				{#if message.cc.length}<div>
 						<dt>cc</dt>
-						<dd>{addressList(message.cc)}</dd>
+						<dd>{addressList(message.cc.map((a) => contacts.named(a)))}</dd>
 					</div>{/if}
 			</dl>
 			{#if error}<p class="error" role="alert">{error}</p>{/if}
@@ -237,6 +240,14 @@
 
 	.content {
 		padding: 0 8px 20px 60px;
+	}
+
+	.contact {
+		margin: -6px 0 10px;
+	}
+
+	.contact:empty {
+		display: none;
 	}
 
 	.recipients {

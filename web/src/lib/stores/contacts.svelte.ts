@@ -1,4 +1,10 @@
-import type { ChangesDto, ContactDto, ContactPatchDto, NewContactDto } from '@tagmail/api-types';
+import type {
+	AddressDto,
+	ChangesDto,
+	ContactDto,
+	ContactPatchDto,
+	NewContactDto
+} from '@tagmail/api-types';
 import { compareContacts } from '../contacts/contacts';
 import type { Api } from '../transport';
 
@@ -74,6 +80,12 @@ export class ContactsStore {
 		return this.#byEmail.get(email.toLowerCase());
 	}
 
+	/** `a` with its contact's name, when the address belongs to a contact. */
+	named<T extends AddressDto | null>(a: T): T {
+		const c = a ? this.byEmail(a.email) : undefined;
+		return c && a ? { ...a, name: c.name } : a;
+	}
+
 	async create(contact: NewContactDto): Promise<ContactDto> {
 		const created = await this.#api.createContact(contact);
 		this.#put(created);
@@ -86,10 +98,11 @@ export class ContactsStore {
 		if (before) this.#put({ ...before, ...change });
 		try {
 			const saved = await this.#api.updateContact(id, change);
-			this.#put(saved);
+			// Deleted meanwhile: a late answer must not bring it back.
+			if (this.get(id)) this.#put(saved);
 			return saved;
 		} catch (e) {
-			if (before) this.#put(before);
+			if (before && this.get(id)) this.#put(before);
 			throw e;
 		}
 	}
