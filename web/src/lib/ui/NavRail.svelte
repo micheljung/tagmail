@@ -3,6 +3,7 @@
 	import { onDestroy } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { calendarColor, swatchValue } from '../calendar/views';
+	import { bookName } from '../contacts/contacts';
 	import {
 		accounts,
 		buildTree,
@@ -22,7 +23,7 @@
 		toasts
 	} from '../stores';
 	import { LabelJobs } from '../stores/labelJobs.svelte';
-	import type { CalendarDto, LabelDto } from '@tagmail/api-types';
+	import type { AddressBookDto, CalendarDto, LabelDto } from '@tagmail/api-types';
 	import { desktop } from '../desktop/desktop.svelte';
 	import { ApiError, api, isDesktop, type MailboxDto } from '../transport';
 	import { accountParam, withAccount } from '../views';
@@ -114,7 +115,13 @@
 	const onCalendar = $derived(page.url.pathname.startsWith('/calendar'));
 	const onContacts = $derived(/^\/contacts(\/|$)/.test(page.url.pathname));
 	const favoritesShown = $derived(onContacts && page.url.searchParams.get('show') === 'favorites');
-	const favoriteCount = $derived(contacts.contacts.filter((c) => c.favorite).length);
+	const favoriteCount = $derived(contacts.shown.filter((c) => c.favorite).length);
+
+	function showBook(b: AddressBookDto, visible: boolean) {
+		contacts
+			.patchBook({ accountId: b.accountId, href: b.href, visible })
+			.catch((e: unknown) => toasts.show(errorText(e)));
+	}
 
 	function patchCalendar(c: CalendarDto, change: { color?: string; visible?: boolean }) {
 		calendars
@@ -289,16 +296,18 @@
 		</a>
 	</div>
 	{#if onContacts}
-		<a class="compose" href="/contacts/new" onclick={onnavigate}>
-			<Icon name="personAdd" />
-			<span>New contact</span>
-		</a>
+		{#if !contacts.loaded || contacts.writableBooks.length > 0}
+			<a class="compose" href="/contacts/new" onclick={onnavigate}>
+				<Icon name="personAdd" />
+				<span>New contact</span>
+			</a>
+		{/if}
 		<ul class="primary">
 			<li>
 				<a href="/contacts" aria-current={favoritesShown ? undefined : 'page'} onclick={onnavigate}>
 					<Icon name="contacts" />
 					<span>All contacts</span>
-					{#if contacts.loaded}<span class="tally">{contacts.contacts.length}</span>{/if}
+					{#if contacts.loaded}<span class="tally">{contacts.shown.length}</span>{/if}
 				</a>
 			</li>
 			<li>
@@ -313,6 +322,29 @@
 				</a>
 			</li>
 		</ul>
+		{#if contacts.books.length > 0}
+			<h2 class="heading">Address books</h2>
+			{#each accounts.accounts.filter((a) => contacts.booksOf(a.id).length > 0) as account (account.id)}
+				{#if accounts.multi}<h3 class="account">{account.name}</h3>{/if}
+				<ul class="calendars books" aria-label={accounts.multi ? account.name : 'Address books'}>
+					{#each contacts.booksOf(account.id) as b (b.href)}
+						<li>
+							<label title={b.writable ? undefined : 'Read only'}>
+								<input
+									type="checkbox"
+									checked={b.visible}
+									onchange={(e) => showBook(b, e.currentTarget.checked)}
+								/>
+								<span>{bookName(b)}</span>
+							</label>
+							<span class="tally" aria-label="{contacts.count(b)} contacts">
+								{contacts.count(b)}
+							</span>
+						</li>
+					{/each}
+				</ul>
+			{/each}
+		{/if}
 	{:else if onCalendar}
 		<h2 class="heading">Calendars</h2>
 		{#each accounts.accounts.filter((a) => calendars.of(a.id).length > 0) as account (account.id)}
@@ -811,6 +843,11 @@
 		overflow: hidden;
 		white-space: nowrap;
 		text-overflow: ellipsis;
+	}
+
+	.books li {
+		--c: var(--accent);
+		padding-right: 14px;
 	}
 
 	.calendars input[type='checkbox'] {

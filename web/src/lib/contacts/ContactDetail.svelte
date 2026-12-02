@@ -1,11 +1,12 @@
 <script lang="ts">
 	import type { ContactDto } from '@tagmail/api-types';
 	import { composer } from '../compose/composer.svelte';
-	import { toasts } from '../stores';
+	import { contacts, toasts } from '../stores';
 	import Icon from '../ui/Icon.svelte';
 	import ContactActivity from './ContactActivity.svelte';
 	import ContactAvatar from './ContactAvatar.svelte';
-	import { birthdayText, mailQuery, recipientOf } from './contacts';
+	import ContactSync from './ContactSync.svelte';
+	import { birthdayText, bookName, mailQuery, recipientOf } from './contacts';
 
 	let {
 		contact,
@@ -23,6 +24,10 @@
 	const emails = $derived(contact.emails.map((e) => e.value));
 	const role = $derived([contact.title, contact.org].filter(Boolean).join(' · '));
 	const name = $derived(contact.name);
+	const book = $derived(contacts.book(contact));
+	const readOnly = $derived(book ? !book.writable : false);
+	const readOnlyText =
+		"This address book is read-only on your server, so its contacts can't be changed here.";
 
 	function write(email: string) {
 		composer.open({ to: [recipientOf(contact.name, email)] });
@@ -52,13 +57,31 @@
 			class:on={contact.favorite}
 			aria-pressed={contact.favorite}
 			aria-label="Favorite"
-			title={contact.favorite ? 'Remove from favorites' : 'Add to favorites'}
+			title={readOnly
+				? readOnlyText
+				: contact.favorite
+					? 'Remove from favorites'
+					: 'Add to favorites'}
+			disabled={readOnly}
 			onclick={onfavorite}
 		>
 			<Icon name="star" filled={contact.favorite} />
 		</button>
-		<button class="btn" onclick={onedit}><Icon name="pencil" size={16} />Edit</button>
-		<button class="icon-btn" aria-label="Delete contact" title="Delete" onclick={ondelete}>
+		<button
+			class="btn"
+			onclick={onedit}
+			disabled={readOnly}
+			title={readOnly ? readOnlyText : undefined}
+		>
+			<Icon name="pencil" size={16} />Edit
+		</button>
+		<button
+			class="icon-btn"
+			aria-label="Delete contact"
+			title={readOnly ? readOnlyText : 'Delete'}
+			disabled={readOnly}
+			onclick={ondelete}
+		>
 			<Icon name="trash" />
 		</button>
 	</div>
@@ -68,8 +91,16 @@
 		<div>
 			<h1 id="{id}-name" tabindex="-1">{name}</h1>
 			{#if role}<p class="role">{role}</p>{/if}
+			{#if book && (contacts.books.length > 1 || readOnly)}
+				<p class="book" data-book={book.href}>
+					<Icon name="contacts" size={14} />{bookName(book)}{readOnly ? ' · Read only' : ''}
+				</p>
+			{/if}
 		</div>
 	</header>
+
+	<ContactSync {contact} />
+	{#if readOnly}<p class="readonly">{readOnlyText}</p>{/if}
 
 	{#if emails.length > 0 || contact.phones.length > 0}
 		<div class="quick" role="group" aria-label="Quick actions">
@@ -163,7 +194,7 @@
 			{#if emails.length === 0 && contact.phones.length === 0 && contact.addresses.length === 0 && !contact.birthday && !contact.notes}
 				<li class="nothing">
 					<span>No details yet.</span>
-					<button class="link" onclick={onedit}>Add some</button>
+					{#if !readOnly}<button class="link" onclick={onedit}>Add some</button>{/if}
 				</li>
 			{/if}
 		</ul>
@@ -242,6 +273,31 @@
 	.role {
 		margin: 4px 0 0;
 		color: var(--muted);
+	}
+
+	.book {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		margin: 8px 0 0;
+		padding: 2px 10px;
+		border-radius: 999px;
+		background: var(--surface-2);
+		color: var(--ink-2);
+		font-size: 12.5px;
+		font-weight: 560;
+	}
+
+	.readonly {
+		margin: 0 0 16px;
+		color: var(--muted);
+		font-size: 13px;
+	}
+
+	.icon-btn:disabled,
+	.btn:disabled {
+		opacity: 0.45;
+		cursor: default;
 	}
 
 	.quick {

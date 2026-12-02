@@ -84,19 +84,32 @@ describe('Api', () => {
 			if (path.startsWith('/api/contacts/suggest'))
 				return new Response(JSON.stringify({ suggestions: [] }));
 			if (path === '/api/contacts/export') return new Response('BEGIN:VCARD');
-			if (init?.method === 'DELETE') return new Response(null, { status: 204 });
-			return new Response(JSON.stringify({ contacts: [] }));
+			if (path === '/api/addressbooks' && !init?.method)
+				return new Response(JSON.stringify({ addressbooks: [] }));
+			return new Response(JSON.stringify({ contacts: [], configured: false }));
 		});
-		await client.contacts('a&b');
+		expect(await client.contacts('a&b')).toEqual({ contacts: [], configured: false });
 		await client.suggestContacts('an a', 8);
 		await client.updateContact(3, { org: '' });
-		await client.deleteContact(3);
+		await client.deleteContact(3, 'op 1');
+		await client.importContacts('BEGIN:VCARD', { accountId: 2, addressbookHref: '/dav/a/' });
+		expect(await client.addressBooks()).toEqual([]);
+		await client.updateAddressBook({ accountId: 2, href: '/dav/a/', visible: false });
+		await client.confirmCarddavHost(2, 'dav.example');
 		expect(await (await client.exportContacts()).text()).toBe('BEGIN:VCARD');
 		expect(seen).toEqual([
 			['/api/contacts?q=a%26b', undefined, undefined],
 			['/api/contacts/suggest?q=an+a&limit=8', undefined, undefined],
 			['/api/contacts/3', 'PATCH', '{"org":""}'],
-			['/api/contacts/3', 'DELETE', undefined],
+			['/api/contacts/3?opId=op+1', 'DELETE', undefined],
+			[
+				'/api/contacts/import',
+				'POST',
+				'{"vcf":"BEGIN:VCARD","accountId":2,"addressbookHref":"/dav/a/"}'
+			],
+			['/api/addressbooks', undefined, undefined],
+			['/api/addressbooks', 'PATCH', '{"accountId":2,"href":"/dav/a/","visible":false}'],
+			['/api/accounts/2/carddav/confirm-host', 'POST', '{"host":"dav.example"}'],
 			['/api/contacts/export', undefined, undefined]
 		]);
 	});

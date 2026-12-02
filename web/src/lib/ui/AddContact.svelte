@@ -24,7 +24,12 @@
 			const existing = contacts.byEmail(address.email);
 			const saved = existing ?? (await contacts.create(newContactFrom(address)));
 			toasts.show(`Added ${saved.name} to contacts`, {
-				actions: [{ label: 'Edit', run: () => void goto(`/contacts/${saved.id}?edit=1`) }]
+				actions: [
+					{
+						label: 'Edit',
+						run: () => void goto(`/contacts/${contacts.realId(saved.id)}?edit=1`)
+					}
+				]
 			});
 		} catch (e) {
 			toasts.show(`Couldn't add ${who} to contacts: ${errorText(e)}`, { tone: 'error' });
@@ -38,8 +43,11 @@
 	<a class="pill" href="/contacts/{known.id}" title="Open {known.name} in contacts">
 		<Icon name="contacts" size={15} />View contact
 	</a>
-{:else if contacts.loaded && !mine}
-	<button class="pill" onclick={add} disabled={busy} title="Add {who} to contacts">
+{:else if busy}
+	<!-- Shown at once: the server queues the contact and answers right after. -->
+	<span class="pill" role="status"><Icon name="check" size={15} />Adding…</span>
+{:else if contacts.loaded && contacts.writableBooks.length > 0 && !mine}
+	<button class="pill" onclick={add} title="Add {who} to contacts">
 		<Icon name="personAdd" size={15} />Add to contacts
 	</button>
 {/if}

@@ -12,7 +12,9 @@
 	import { tick } from 'svelte';
 
 	const id = $derived(Number(page.params.id));
-	const contact = $derived(contacts.get(id));
+	/** A new contact gets its server id once it lands; the address follows. */
+	const realId = $derived(contacts.realId(id));
+	const contact = $derived(contacts.get(id) ?? contacts.get(realId));
 	const editing = $derived(page.url.searchParams.has('edit'));
 
 	let form = $state<ContactForm | null>(null);
@@ -22,7 +24,16 @@
 	let formFor = $state<string | null>(null);
 
 	$effect(() => {
-		const key = `${id}:${editing}`;
+		if (realId === id) return;
+		void goto(`/contacts/${realId}${page.url.search}`, {
+			replace: true,
+			reset: false
+		});
+	});
+
+	$effect(() => {
+		// By uid: the same contact landing under its server id keeps what is being typed.
+		const key = `${contact?.uid ?? id}:${editing}`;
 		if (!editing) {
 			formFor = null;
 			return;
@@ -50,8 +61,9 @@
 	async function save() {
 		if (!contact || !form || !base) return;
 		const change = patchOf(form, base);
-		if (Object.keys(change).length > 0) await contacts.update(contact.id, change);
-		toasts.show(`Saved ${contacts.get(contact.id)?.name ?? contact.name}`);
+		const saved =
+			Object.keys(change).length > 0 ? await contacts.update(contact.id, change) : contact;
+		toasts.show(`Saved ${saved.name}`);
 		setEditing(false);
 	}
 
@@ -78,7 +90,7 @@
 					run: () => {
 						undo();
 						toasts.show(`Restored ${gone.name}`, { key: `contact-deleted-${gone.id}` });
-						void goto(`/contacts/${gone.id}`);
+						void goto(`/contacts/${contacts.realId(gone.id)}`);
 					}
 				}
 			]
@@ -90,8 +102,8 @@
 	<title>{contact?.name ?? 'Contact'} · {APP_NAME}</title>
 </svelte:head>
 
-{#if contact && editing && form}
-	{#key contact.id}
+{#if contact && editing && form && contacts.writable(contact)}
+	{#key contact.uid}
 		<div class="scroll">
 			<ContactEditor
 				bind:form

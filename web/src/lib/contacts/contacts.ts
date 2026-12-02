@@ -1,4 +1,5 @@
 import type {
+	AddressBookDto,
 	AddressDto,
 	ContactDto,
 	ContactFieldDto,
@@ -111,29 +112,34 @@ export function contactName(
 	);
 }
 
-/** `c` with `change` applied the way the server applies it: `''` clears, `name` follows. */
-export function patched(c: ContactDto, change: ContactPatchDto): ContactDto {
-	const out: ContactDto = { ...c };
-	for (const key of [...TEXT_FIELDS, 'birthday'] as const) {
-		const value = change[key];
-		if (value !== undefined) out[key] = value.trim() || null;
-	}
-	for (const key of ['emails', 'phones', 'addresses'] as const) {
-		const list = change[key];
-		if (list) out[key] = list.map((f) => ({ value: f.value, label: f.label ?? null }));
-	}
-	if (change.favorite !== undefined) out.favorite = change.favorite;
-	out.name = contactName(out);
-	return out;
+type BookRef = { accountId: number } & ({ href: string } | { addressbookHref: string });
+
+/** An address book's key, from the book or from one of its contacts. */
+export function bookKey(b: BookRef): string {
+	return `${b.accountId}\n${'href' in b ? b.href : b.addressbookHref}`;
 }
 
-/** The fields of `c` that `change` touches, to put back when it fails. */
-export function undoOf(c: ContactDto, change: ContactPatchDto): ContactPatchDto {
-	const out: Record<string, unknown> = {};
-	for (const key of Object.keys(change) as (keyof ContactPatchDto)[]) {
-		out[key] = c[key] ?? '';
-	}
-	return out;
+/** The same vCard in the same address book: a new contact and the copy it landed as. */
+export function sameContact(
+	a: Pick<ContactDto, 'accountId' | 'addressbookHref' | 'uid'>,
+	b: Pick<ContactDto, 'accountId' | 'addressbookHref' | 'uid'>
+): boolean {
+	return a.accountId === b.accountId && a.addressbookHref === b.addressbookHref && a.uid === b.uid;
+}
+
+/** Where the server puts a new contact without a choice: the first default writable book, else the first writable one. */
+export function defaultBook(books: readonly AddressBookDto[]): AddressBookDto | null {
+	const writable = books.filter((b) => b.writable);
+	return writable.find((b) => b.isDefault) ?? writable[0] ?? null;
+}
+
+/** An address book's name for people: its display name, else the last part of its path. */
+export function bookName(b: Pick<AddressBookDto, 'displayName' | 'href'>): string {
+	return (
+		b.displayName?.trim() ||
+		decodeURIComponent(b.href.replace(/\/+$/, '').split('/').pop() ?? '') ||
+		b.href
+	);
 }
 
 export interface FieldRow {

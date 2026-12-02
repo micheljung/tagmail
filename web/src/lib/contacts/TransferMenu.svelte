@@ -4,6 +4,7 @@
 	import { api, isDesktop } from '../transport';
 	import { errorText } from '../ui/errors';
 	import Icon from '../ui/Icon.svelte';
+	import { bookName } from './contacts';
 
 	const EXPORT_FILE = 'tagmail-contacts.vcf';
 	/** The server takes request bodies up to 4 MiB; the JSON-escaped file must fit. */
@@ -61,12 +62,18 @@
 				toasts.show(tooLarge, { tone: 'error' });
 				return;
 			}
-			const r = await api.importContacts(vcf);
+			const book = contacts.defaultBook;
+			const r = await api.importContacts(
+				vcf,
+				book ? { accountId: book.accountId, addressbookHref: book.href } : {}
+			);
 			// The change feed brings the imported contacts, except on the desktop.
 			if (isDesktop() || !hub.connected) await contacts.load();
 			const parts = [`${r.created} new`, `${r.updated} updated`];
 			if (r.skipped > 0) parts.push(`${r.skipped} skipped`);
-			toasts.show(`Imported contacts: ${parts.join(', ')}`);
+			const saving =
+				r.queued > 0 ? ` — saving ${r.queued} to ${book ? bookName(book) : 'your server'}` : '';
+			toasts.show(`Imported contacts: ${parts.join(', ')}${saving}`);
 		} catch (e) {
 			toasts.show(`Couldn't import “${file.name}”: ${errorText(e)}`, { tone: 'error' });
 		} finally {
@@ -125,6 +132,7 @@
 		>
 			<button
 				role="menuitem"
+				disabled={contacts.writableBooks.length === 0}
 				onclick={() => {
 					hide();
 					chooseImport();

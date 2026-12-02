@@ -4,6 +4,9 @@ import type {
 	AccountPatchDto,
 	AccountsDto,
 	AccountTestDto,
+	AddressBookDto,
+	AddressBookPatchDto,
+	AddressBooksDto,
 	ApiErrorDto,
 	ApiTransport,
 	CalApplyDto,
@@ -18,13 +21,17 @@ import type {
 	CalendarsDto,
 	CalImportDto,
 	CalRsvpDto,
+	CarddavDiscoveryDto,
+	CarddavSettingsDto,
+	CarddavSettingsInputDto,
 	ConfirmHostDto,
-	ContactDto,
+	ContactImportDto,
 	ContactImportResultDto,
 	ContactPatchDto,
 	ContactsDto,
 	ContactSuggestionDto,
 	ContactSuggestionsDto,
+	ContactWriteDto,
 	CurrentAuthDto,
 	DesktopPairDto,
 	DesktopSettingsDto,
@@ -536,24 +543,63 @@ export class Api {
 		return this.#post<CalendarDto>('/api/calendars', change, 'PATCH');
 	}
 
-	/** Sorted by name; `q` filters by name, email, organization or phone. */
-	async contacts(q = '', signal?: AbortSignal): Promise<ContactDto[]> {
+	/**
+	 * Sorted by name; `q` filters by name, email, organization or phone.
+	 * Every address book's contacts, hidden ones included.
+	 */
+	contacts(q = '', signal?: AbortSignal): Promise<ContactsDto> {
 		const query = q ? `?${new URLSearchParams({ q })}` : '';
-		return (await this.#json<ContactsDto>(`/api/contacts${query}`, { signal })).contacts;
+		return this.#json<ContactsDto>(`/api/contacts${query}`, { signal });
 	}
 
-	createContact(contact: NewContactDto): Promise<ContactDto> {
-		return this.#post<ContactDto>('/api/contacts', contact);
+	/** Queues the create; the contact shows `pending` with a negative id until it lands. */
+	createContact(contact: NewContactDto): Promise<ContactWriteDto> {
+		return this.#post<ContactWriteDto>('/api/contacts', contact);
 	}
 
 	/** Absent fields stay, `''` clears a text field, a list replaces the stored one. */
-	updateContact(id: number, change: ContactPatchDto): Promise<ContactDto> {
-		return this.#post<ContactDto>(`/api/contacts/${id}`, change, 'PATCH');
+	updateContact(id: number, change: ContactPatchDto): Promise<ContactWriteDto> {
+		return this.#post<ContactWriteDto>(`/api/contacts/${id}`, change, 'PATCH');
 	}
 
 	/** `keepalive` lets the delete finish while the page unloads. */
-	async deleteContact(id: number, keepalive = false): Promise<void> {
-		await this.#send(`/api/contacts/${id}`, { method: 'DELETE', keepalive });
+	deleteContact(id: number, opId: string, keepalive = false): Promise<ContactWriteDto> {
+		const query = new URLSearchParams({ opId });
+		return this.#post<ContactWriteDto>(
+			`/api/contacts/${id}?${query}`,
+			undefined,
+			'DELETE',
+			keepalive
+		);
+	}
+
+	async addressBooks(): Promise<AddressBookDto[]> {
+		return (await this.#json<AddressBooksDto>('/api/addressbooks')).addressbooks;
+	}
+
+	updateAddressBook(change: AddressBookPatchDto): Promise<AddressBookDto> {
+		return this.#post<AddressBookDto>('/api/addressbooks', change, 'PATCH');
+	}
+
+	carddavSettings(accountId: number): Promise<CarddavSettingsDto> {
+		return this.#json<CarddavSettingsDto>(`/api/accounts/${accountId}/carddav`);
+	}
+
+	saveCarddavSettings(
+		accountId: number,
+		input: CarddavSettingsInputDto
+	): Promise<CarddavSettingsDto> {
+		return this.#post<CarddavSettingsDto>(`/api/accounts/${accountId}/carddav`, input, 'PUT');
+	}
+
+	discoverCarddav(accountId: number): Promise<CarddavDiscoveryDto> {
+		return this.#post<CarddavDiscoveryDto>(`/api/accounts/${accountId}/carddav/discover`);
+	}
+
+	confirmCarddavHost(accountId: number, host: string): Promise<CarddavDiscoveryDto> {
+		return this.#post<CarddavDiscoveryDto>(`/api/accounts/${accountId}/carddav/confirm-host`, {
+			host
+		} satisfies ConfirmHostDto);
 	}
 
 	/** Recipient suggestions: contacts first, then frequent recent correspondents. */
@@ -567,8 +613,15 @@ export class Api {
 			.suggestions;
 	}
 
-	importContacts(vcf: string): Promise<ContactImportResultDto> {
-		return this.#post<ContactImportResultDto>('/api/contacts/import', { vcf });
+	/** Queues a create or update per card; `target` picks the address book of new contacts. */
+	importContacts(
+		vcf: string,
+		target: Pick<ContactImportDto, 'accountId' | 'addressbookHref'> = {}
+	): Promise<ContactImportResultDto> {
+		return this.#post<ContactImportResultDto>('/api/contacts/import', {
+			vcf,
+			...target
+		} satisfies ContactImportDto);
 	}
 
 	/** Every contact as a vCard 3.0 file. */

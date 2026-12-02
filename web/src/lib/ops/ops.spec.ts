@@ -87,7 +87,8 @@ function dto(request: NewOpDto, status: OpDto['status'], error: string | null = 
 		mailboxId: request.mailboxId ?? null,
 		createdAt: 1,
 		domain: 'mail',
-		calendar: null
+		calendar: null,
+		contact: null
 	};
 }
 
@@ -404,6 +405,50 @@ describe('OpsStore', () => {
 			store.changes(event(rsvp('done')));
 			expect(done).toHaveBeenCalledOnce();
 			expect(store.unsynced).toEqual([]);
+		});
+	});
+
+	describe('contact ops', () => {
+		const edit = (status: OpDto['status'], conflict = false): OpDto => ({
+			...dto({ opId: 'contact-1', kind: 'contact.update', threadIds: [] }, status),
+			domain: 'contact',
+			contact: { addressbookHref: '/dav/personal/', uid: 'ana', name: 'Ana Sousa', conflict }
+		});
+		const event = (payload: OpDto | { opId: string }, kind: 'upsert' | 'delete' = 'upsert') => ({
+			changes: [{ seq: 3, entity: 'contact_op' as const, id: 7, op: { kind }, payload }],
+			next: 'e:3',
+			more: false
+		});
+
+		it('adopts contact ops from the feed and names them by contact', () => {
+			const { store, toasts } = setup();
+			store.changes(event(edit('pending')));
+			expect(store.contactOp('contact-1')).toMatchObject({ status: 'pending' });
+			expect(store.describe(store.unsynced[0])).toBe('Save changes to Ana Sousa');
+			store.changes(event(edit('failed', true)));
+			expect(store.unsynced).toMatchObject([{ status: 'failed', contact: { conflict: true } }]);
+			// The contact explains a failure; no toast.
+			expect(toasts).toEqual([]);
+			store.changes(event({ opId: 'contact-1' }, 'delete'));
+			expect(store.unsynced).toEqual([]);
+		});
+
+		it('ignores the late answer of an op the feed already settled', () => {
+			const { store } = setup();
+			store.changes(event(edit('done')));
+			store.track(edit('pending'));
+			expect(store.unsynced).toEqual([]);
+			expect(store.contactOp('contact-1')).toBeUndefined();
+		});
+
+		it('keeps its own threads alone on retry', async () => {
+			const { store, mocks, inbox } = setup();
+			store.track(edit('failed'));
+			mocks.retryOp.mockResolvedValueOnce(edit('pending'));
+			await store.retry(store.unsynced[0]);
+			expect(mocks.retryOp).toHaveBeenCalledWith('contact-1');
+			expect(store.unsynced[0]).toMatchObject({ status: 'pending' });
+			expect(inbox.ids).toEqual([1, 2, 3, 4]);
 		});
 	});
 

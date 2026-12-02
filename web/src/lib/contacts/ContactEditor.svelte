@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { tick } from 'svelte';
+	import { tick, type Snippet } from 'svelte';
 	import { ApiError } from '../transport';
 	import { errorText } from '../ui/errors';
 	import Icon from '../ui/Icon.svelte';
@@ -12,7 +12,8 @@
 		title,
 		seed,
 		onsave,
-		oncancel
+		oncancel,
+		target
 	}: {
 		form: ContactForm;
 		title: string;
@@ -21,6 +22,8 @@
 		/** Resolves when saved; a rejection is shown on the form. */
 		onsave: () => Promise<void>;
 		oncancel: () => void;
+		/** Where the contact is saved, shown under the title. */
+		target?: Snippet;
 	} = $props();
 
 	const id = $props.id();
@@ -102,6 +105,7 @@
 		<ContactAvatar name={preview || '?'} seed={form.emails[0]?.value || seed} size={56} />
 		<h1 id="{id}-title">{title}</h1>
 	</header>
+	{@render target?.()}
 
 	{#if error}
 		<p class="error" role="alert" tabindex="-1">{error.message}</p>

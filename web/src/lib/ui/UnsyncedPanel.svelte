@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { calendarNote } from '../calendar/opState';
 	import { outbox } from '../compose/composer.svelte';
+	import { contactNote } from '../contacts/opState';
 	import { ops } from '../stores';
 	import Icon from './Icon.svelte';
 
@@ -50,11 +51,15 @@
 	{:else}
 		<ul class="list" aria-label="Unsynced changes">
 			{#each items as op (op.opId)}
-				{@const note = op.calendar ? calendarNote(op.status, op.calendar) : null}
+				{@const note = op.calendar
+					? calendarNote(op.status, op.calendar)
+					: op.contact
+						? contactNote(op.status, op.intent.kind, op.contact)
+						: null}
 				<li class={op.status} data-op={op.opId}>
 					<span class="glyph" aria-hidden="true">
-						{#if op.calendar}<Icon
-								name="calendar"
+						{#if op.calendar}<Icon name="calendar" size={18} />{:else if op.contact}<Icon
+								name="contacts"
 								size={18}
 							/>{:else if op.status === 'failed'}<Icon name="alert" size={18} />{:else}<span
 								class="spin"
@@ -75,7 +80,9 @@
 						</button>
 					{/if}
 					{#if !op.calendar?.retryOnly}
-						<button class="btn ghost" onclick={() => void ops.discard(op)}>Discard</button>
+						<button class="btn ghost" onclick={() => void ops.discard(op)}>
+							{note && 'discardLabel' in note ? note.discardLabel : 'Discard'}
+						</button>
 					{/if}
 				</li>
 			{/each}

@@ -8,7 +8,7 @@
 	<title>Contacts · {APP_NAME}</title>
 </svelte:head>
 
-{#if contacts.contacts.length > 0}
+{#if contacts.shown.length > 0}
 	<div class="placeholder">
 		<Icon name="contacts" size={36} />
 		<span>Select a contact</span>
