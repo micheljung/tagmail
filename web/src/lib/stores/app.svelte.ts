@@ -8,6 +8,7 @@ import { errorText } from '../ui/errors';
 import { accountParam, viewScope } from '../views';
 import { AccountsStore } from './accounts.svelte';
 import { CalendarsStore } from './calendars.svelte';
+import { ContactsStore } from './contacts.svelte';
 import { EventHub } from './events.svelte';
 import { FolderJobs } from './folderJobs.svelte';
 import { FolderSettingsStore } from './folderSettings.svelte';
@@ -22,6 +23,7 @@ export const folderSettings = new FolderSettingsStore(api, (text) =>
 export const nav = new NavStore(api, () => folderSettings.showHidden);
 export const accounts = new AccountsStore(api);
 export const calendars = new CalendarsStore(api);
+export const contacts = new ContactsStore(api);
 export const lists: ThreadLists = new ThreadLists(
 	(view, options): ThreadList =>
 		new ThreadList(view, api, hub, nav, {
@@ -56,6 +58,7 @@ export const ops: OpsStore = new OpsStore({
 hub.subscribe({
 	changes(page) {
 		ops.changes(page);
+		contacts.changes(page);
 		const dismissed = page.changes
 			.filter((c) => c.entity === 'reminder' && c.op.kind === 'delete')
 			.map((c) => (c.payload as ReminderDto | null)?.alarmKey)
@@ -79,7 +82,12 @@ hub.subscribe({
 		if (navChanged || accountChanges.length > 0) void nav.load();
 	},
 	async reset() {
-		await Promise.all([nav.load(), accounts.load(), ops.load().catch(() => undefined)]);
+		await Promise.all([
+			nav.load(),
+			accounts.load(),
+			ops.load().catch(() => undefined),
+			contacts.loaded ? contacts.load().catch(() => undefined) : undefined
+		]);
 		return undefined;
 	}
 });
@@ -93,4 +101,5 @@ export function currentAccount(url: Parameters<typeof accountParam>[0]): number 
 export function resetAppState(): void {
 	hub.stop();
 	lists.clear();
+	contacts.clear();
 }
