@@ -687,10 +687,10 @@ mod tests {
             contact_vcard(&conn, row.id).unwrap().as_deref(),
             Some(&b"BEGIN:VCARD\r\nEND:VCARD\r\n"[..])
         );
-        assert_eq!(contacts_by_uid(&conn, "u1").unwrap(), [row.clone()]);
+        assert_eq!(contacts_by_uid(&conn, "u1").unwrap(), std::slice::from_ref(&row));
         assert_eq!(
             contacts_by_email(&conn, " ada@EXAMPLE.com").unwrap(),
-            [row.clone()]
+            std::slice::from_ref(&row)
         );
         assert!(
             contacts_by_email(&conn, "nobody@example.com")
