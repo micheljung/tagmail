@@ -6,7 +6,6 @@ import type {
 	NewContactDto
 } from '@tagmail/api-types';
 import { isValidEmail } from '../compose/addresses';
-import { labelHue } from '../format';
 
 /** The letter heading of names that start with no letter. */
 export const OTHER_LETTER = '#';
@@ -84,11 +83,6 @@ export function initials(name: string): string {
 	if (words.length === 0) return '?';
 	const first = (w: string) => Array.from(w)[0].toUpperCase();
 	return words.length === 1 ? first(words[0]) : first(words[0]) + first(words[words.length - 1]);
-}
-
-/** The same hue as the sender avatar of their mail, so a person keeps one colour. */
-export function contactHue(c: Pick<ContactDto, 'uid' | 'emails'>): number {
-	return labelHue(c.emails[0]?.value ?? c.uid);
 }
 
 /** `from:a OR to:a OR from:b …`: mail from or to any of the addresses. */
@@ -274,4 +268,10 @@ export function patchOf(form: ContactForm, c: ContactDto): ContactPatchDto {
 /** A contact's fields as `POST /api/contacts` takes them, to undo a delete. */
 export function newContactCopy(c: ContactDto): NewContactDto {
 	return newContactOf(formOf(c));
+}
+
+/** `"Name" <address>`, safe to add to a recipient field whatever the name holds. */
+export function quotedAddress(a: AddressDto): string {
+	const name = a.name?.replace(/["<>]/g, '').trim();
+	return name ? `"${name}" <${a.email}>` : a.email;
 }

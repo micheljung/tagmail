@@ -566,9 +566,8 @@ export class Api {
 		signal?: AbortSignal
 	): Promise<ContactSuggestionDto[]> {
 		const query = new URLSearchParams({ q, limit: String(limit) });
-		return (
-			await this.#json<ContactSuggestionsDto>(`/api/contacts/suggest?${query}`, { signal })
-		).suggestions;
+		return (await this.#json<ContactSuggestionsDto>(`/api/contacts/suggest?${query}`, { signal }))
+			.suggestions;
 	}
 
 	importContacts(vcf: string): Promise<ContactImportResultDto> {
