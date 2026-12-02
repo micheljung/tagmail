@@ -1,7 +1,8 @@
 //! A small vCard (RFC 6350 / RFC 2426) reader and a vCard 3.0 writer for
-//! contact import and export: `FN`, `N`, `EMAIL`, `TEL`, `ADR`, `ORG`,
-//! `TITLE`, `NOTE`, `BDAY` and `UID`, with line folding and text escaping.
-//! Everything else (photos, groups, `QUOTED-PRINTABLE`) is ignored.
+//! contacts: `FN`, `N`, `EMAIL`, `TEL`, `ADR`, `ORG`, `TITLE`, `NOTE`,
+//! `BDAY`, `UID` and the favorite mark [`FAVORITE`], with line folding and
+//! text escaping. Everything else (photos, groups, `QUOTED-PRINTABLE`) is
+//! not modelled; [`patch`] edits a server's card without losing it.
 
 /// One typed value, e.g. an email with the label `work`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -28,7 +29,18 @@ pub struct Card {
     pub phones: Vec<Typed>,
     /// Free text; structured `ADR` components are joined with `, `.
     pub addresses: Vec<Typed>,
+    /// `X-TAGMAIL-FAVORITE:1`; vCard has no standard favorite.
+    pub favorite: bool,
 }
+
+/// The property that marks a favorite contact; other clients keep it as
+/// an unknown extension.
+pub const FAVORITE: &str = "X-TAGMAIL-FAVORITE";
+
+/// The properties [`Card`] models; [`patch`] rewrites only these.
+const MANAGED: [&str; 11] = [
+    "UID", "FN", "N", "EMAIL", "TEL", "ADR", "ORG", "TITLE", "NOTE", "BDAY", FAVORITE,
+];
 
 /// Longest serialized line in octets, CRLF excluded (RFC 6350 §3.2).
 const FOLD_AT: usize = 75;
@@ -266,6 +278,10 @@ fn apply(card: &mut Card, line: &Line<'_>) {
         "TITLE" => card.title = text(),
         "NOTE" => card.note = text(),
         "BDAY" => card.birthday = normalize_birthday(line.value),
+        FAVORITE => {
+            card.favorite =
+                matches!(line.value.trim(), "1") || line.value.trim().eq_ignore_ascii_case("true")
+        }
         "EMAIL" => card.emails.extend(typed(text())),
         "TEL" => card.phones.extend(typed(clean(&unescape(
             line.value.trim_start_matches("tel:"),
@@ -358,58 +374,292 @@ fn type_param(label: Option<&str>) -> String {
     }
 }
 
-/// `card` as vCard 3.0 with CRLF line ends. `FN` and `N` are required in
-/// 3.0, so they are written even when empty.
-pub fn serialize_card(card: &Card, out: &mut String) {
-    let mut line = |s: String| push_folded(out, &s);
-    line("BEGIN:VCARD".to_owned());
-    line("VERSION:3.0".to_owned());
-    if let Some(uid) = &card.uid {
-        line(format!("UID:{}", escape(uid)));
-    }
-    line(format!(
-        "FN:{}",
-        escape(card.formatted_name.as_deref().unwrap_or(""))
-    ));
-    line(format!(
-        "N:{};{};;;",
+fn n_line(card: &Card, rest: &[&str]) -> String {
+    let mut parts = vec![
         escape(card.family.as_deref().unwrap_or("")),
-        escape(card.given.as_deref().unwrap_or(""))
-    ));
-    if let Some(org) = &card.org {
-        line(format!("ORG:{}", escape(org)));
+        escape(card.given.as_deref().unwrap_or("")),
+    ];
+    parts.extend(rest.iter().map(|p| (*p).to_owned()));
+    parts.resize(5, String::new());
+    format!("N:{}", parts.join(";"))
+}
+
+fn email_line(e: &Typed) -> String {
+    format!(
+        "EMAIL;TYPE=INTERNET{}:{}",
+        type_param(e.label.as_deref()),
+        escape(&e.value)
+    )
+}
+
+fn tel_line(t: &Typed) -> String {
+    format!("TEL{}:{}", type_param(t.label.as_deref()), escape(&t.value))
+}
+
+fn adr_line(a: &Typed) -> String {
+    format!(
+        "ADR{}:;;{};;;;",
+        type_param(a.label.as_deref()),
+        escape(&a.value)
+    )
+}
+
+/// The content lines of one modelled singleton property, empty when the
+/// card has no value for it. `FN` and `N` are required in 3.0, so they
+/// are written even when empty.
+fn single_lines(card: &Card, name: &str, n_rest: &[&str]) -> Vec<String> {
+    let text = |prop: &str, value: &Option<String>| {
+        value
+            .iter()
+            .map(|v| format!("{prop}:{}", escape(v)))
+            .collect()
+    };
+    match name {
+        "UID" => text("UID", &card.uid),
+        "FN" => vec![format!(
+            "FN:{}",
+            escape(card.formatted_name.as_deref().unwrap_or(""))
+        )],
+        "N" => vec![n_line(card, n_rest)],
+        "ORG" => text("ORG", &card.org),
+        "TITLE" => text("TITLE", &card.title),
+        "BDAY" => card.birthday.iter().map(|b| format!("BDAY:{b}")).collect(),
+        "NOTE" => text("NOTE", &card.note),
+        FAVORITE => {
+            if card.favorite {
+                vec![format!("{FAVORITE}:1")]
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
     }
-    if let Some(title) = &card.title {
-        line(format!("TITLE:{}", escape(title)));
+}
+
+/// `card` as vCard 3.0 with CRLF line ends.
+pub fn serialize_card(card: &Card, out: &mut String) {
+    let mut lines = vec!["BEGIN:VCARD".to_owned(), "VERSION:3.0".to_owned()];
+    for name in ["UID", "FN", "N", "ORG", "TITLE"] {
+        lines.extend(single_lines(card, name, &[]));
     }
-    for e in &card.emails {
-        line(format!(
-            "EMAIL;TYPE=INTERNET{}:{}",
-            type_param(e.label.as_deref()),
-            escape(&e.value)
-        ));
+    lines.extend(card.emails.iter().map(email_line));
+    lines.extend(card.phones.iter().map(tel_line));
+    lines.extend(card.addresses.iter().map(adr_line));
+    for name in ["BDAY", "NOTE", FAVORITE] {
+        lines.extend(single_lines(card, name, &[]));
     }
-    for t in &card.phones {
-        line(format!(
-            "TEL{}:{}",
-            type_param(t.label.as_deref()),
-            escape(&t.value)
-        ));
+    lines.push("END:VCARD".to_owned());
+    for line in lines {
+        push_folded(out, &line);
     }
-    for a in &card.addresses {
-        line(format!(
-            "ADR{}:;;{};;;;",
-            type_param(a.label.as_deref()),
-            escape(&a.value)
-        ));
+}
+
+/// The group of a content line (`item1` of `item1.EMAIL:…`), upper case.
+fn group_of(line: &str) -> Option<String> {
+    let head = &line[..value_start(line)?];
+    let name = split_unquoted(head, ';').into_iter().next()?;
+    name.rsplit_once('.')
+        .map(|(group, _)| group.trim().to_ascii_uppercase())
+}
+
+/// What one content line contributes to a card.
+fn line_card(line: &Line<'_>) -> Card {
+    let mut card = Card::default();
+    apply(&mut card, line);
+    card
+}
+
+/// The values of a list property in `card`.
+fn list<'a>(card: &'a Card, name: &str) -> &'a [Typed] {
+    match name {
+        "EMAIL" => &card.emails,
+        "TEL" => &card.phones,
+        "ADR" => &card.addresses,
+        _ => &[],
     }
-    if let Some(bday) = &card.birthday {
-        line(format!("BDAY:{bday}"));
+}
+
+/// Whether `a` and `b` agree on the singleton property `name`.
+fn same_single(a: &Card, b: &Card, name: &str) -> bool {
+    match name {
+        "UID" => a.uid == b.uid,
+        "FN" => a.formatted_name == b.formatted_name,
+        "N" => a.given == b.given && a.family == b.family,
+        "ORG" => a.org == b.org,
+        "TITLE" => a.title == b.title,
+        "NOTE" => a.note == b.note,
+        "BDAY" => a.birthday == b.birthday,
+        FAVORITE => a.favorite == b.favorite,
+        _ => true,
     }
-    if let Some(note) = &card.note {
-        line(format!("NOTE:{}", escape(note)));
+}
+
+/// `raw` (the first vCard in it) edited to hold `card`'s modelled
+/// properties. Lines of properties that did not change are kept as they
+/// are, as is everything [`Card`] does not model: `PHOTO`, `X-` extensions,
+/// group labels, `VERSION`, `PRODID`. A changed property is rewritten where
+/// it stood; of an email, phone or address list, values still present keep
+/// their original line, and a removed grouped value takes its group's
+/// other lines (an `X-ABLabel`) with it. The UID is never changed. Without
+/// a card in `raw`, the result is [`serialize_card`]'s.
+pub fn patch(raw: &str, card: &Card) -> String {
+    let lines = unfold(raw);
+    let begin = lines.iter().position(|l| {
+        parse_line(l)
+            .is_some_and(|p| p.name == "BEGIN" && p.value.trim().eq_ignore_ascii_case("VCARD"))
+    });
+    let mut end = None;
+    if let Some(begin) = begin {
+        let mut depth = 0usize;
+        for (i, l) in lines.iter().enumerate().skip(begin + 1) {
+            let Some(p) = parse_line(l) else { continue };
+            if p.value.trim().eq_ignore_ascii_case("VCARD") {
+                match p.name.as_str() {
+                    "BEGIN" => depth += 1,
+                    "END" if depth == 0 => {
+                        end = Some(i);
+                        break;
+                    }
+                    "END" => depth -= 1,
+                    _ => {}
+                }
+            }
+        }
     }
-    line("END:VCARD".to_owned());
+    let (Some(begin), Some(end)) = (begin, end) else {
+        let mut out = String::new();
+        serialize_card(card, &mut out);
+        return out;
+    };
+    let body = &lines[begin + 1..end];
+    let old = parse(&lines[begin..=end].join("\r\n"))
+        .pop()
+        .unwrap_or_default();
+    let card = Card {
+        uid: old.uid.clone().or_else(|| card.uid.clone()),
+        ..card.clone()
+    };
+
+    // Each body line: its upper-case name (nested cards count as unmanaged),
+    // its group and what it holds.
+    let mut depth = 0usize;
+    let parsed: Vec<Option<(String, Option<String>, Card)>> = body
+        .iter()
+        .map(|l| {
+            let p = parse_line(l)?;
+            let nested = depth > 0;
+            if p.value.trim().eq_ignore_ascii_case("VCARD") {
+                match p.name.as_str() {
+                    "BEGIN" => depth += 1,
+                    "END" => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            if nested || depth > 0 || !MANAGED.contains(&p.name.as_str()) {
+                return None;
+            }
+            Some((p.name.clone(), group_of(l), line_card(&p)))
+        })
+        .collect();
+
+    // What replaces each body line: `None` keeps it.
+    let mut replace: Vec<Option<Vec<String>>> = vec![None; body.len()];
+    let mut appended: Vec<String> = Vec::new();
+    let mut dropped_groups: Vec<String> = Vec::new();
+    let mut kept_groups: Vec<String> = Vec::new();
+    for name in MANAGED {
+        let at: Vec<usize> = (0..body.len())
+            .filter(|i| parsed[*i].as_ref().is_some_and(|(n, ..)| n == name))
+            .collect();
+        let is_list = matches!(name, "EMAIL" | "TEL" | "ADR");
+        let unchanged = if is_list {
+            list(&old, name) == list(&card, name)
+        } else {
+            same_single(&old, &card, name)
+        };
+        if unchanged {
+            for i in &at {
+                kept_groups.extend(parsed[*i].as_ref().and_then(|(_, g, _)| g.clone()));
+            }
+            continue;
+        }
+        let new_lines: Vec<String> = if is_list {
+            // Values still present keep their line, in the new order.
+            let mut free: Vec<usize> = at.clone();
+            let mut new_lines = Vec::new();
+            for value in list(&card, name) {
+                let found = free.iter().position(|i| {
+                    parsed[*i]
+                        .as_ref()
+                        .is_some_and(|(_, _, c)| list(c, name).first() == Some(value))
+                });
+                new_lines.push(match found {
+                    Some(pos) => {
+                        let i = free.remove(pos);
+                        kept_groups.extend(parsed[i].as_ref().and_then(|(_, g, _)| g.clone()));
+                        body[i].clone()
+                    }
+                    None => match name {
+                        "EMAIL" => email_line(value),
+                        "TEL" => tel_line(value),
+                        _ => adr_line(value),
+                    },
+                });
+            }
+            for i in free {
+                let Some((_, group, held)) = &parsed[i] else {
+                    continue;
+                };
+                if list(held, name).is_empty() {
+                    // A line without a value (an empty `EMAIL:`) stays.
+                    new_lines.push(body[i].clone());
+                } else {
+                    dropped_groups.extend(group.clone());
+                }
+            }
+            new_lines
+        } else {
+            let n_rest: Vec<&str> = match at.last() {
+                Some(i) if name == "N" => {
+                    let value = parse_line(&body[*i]).map_or("", |p| p.value);
+                    split_unescaped(value, ';').into_iter().skip(2).collect()
+                }
+                _ => Vec::new(),
+            };
+            for i in &at {
+                dropped_groups.extend(parsed[*i].as_ref().and_then(|(_, g, _)| g.clone()));
+            }
+            single_lines(&card, name, &n_rest)
+        };
+        match at.first() {
+            Some(first) => {
+                replace[*first] = Some(new_lines);
+                for i in &at[1..] {
+                    replace[*i] = Some(Vec::new());
+                }
+            }
+            None => appended.extend(new_lines),
+        }
+    }
+    dropped_groups.retain(|g| !kept_groups.contains(g));
+
+    let mut out = String::new();
+    for l in &lines[begin..=begin] {
+        push_folded(&mut out, l);
+    }
+    for (i, l) in body.iter().enumerate() {
+        match &replace[i] {
+            Some(new) => new.iter().for_each(|n| push_folded(&mut out, n)),
+            None if parsed[i].is_none()
+                && group_of(l).is_some_and(|g| dropped_groups.contains(&g)) => {}
+            None => push_folded(&mut out, l),
+        }
+    }
+    for l in &appended {
+        push_folded(&mut out, l);
+    }
+    push_folded(&mut out, &lines[end]);
+    out
 }
 
 /// All `cards` as one vCard 3.0 file.
@@ -449,7 +699,146 @@ mod tests {
             ],
             phones: vec![typed("+44 20 7946 0000", Some("cell"))],
             addresses: vec![typed("12 St James's Square, London", Some("my place"))],
+            favorite: true,
         }
+    }
+
+    /// An Apple-style card with what Tagmail does not model.
+    const APPLE: &str = "BEGIN:VCARD\r\n\
+        VERSION:3.0\r\n\
+        PRODID:-//Apple Inc.//iPhone OS 18.0//EN\r\n\
+        N:Lovelace;Ada;Augusta;Countess;\r\n\
+        FN:Ada Lovelace\r\n\
+        ORG:Analytical Engines;Research\r\n\
+        item1.EMAIL;type=INTERNET;type=pref:ada@example.com\r\n\
+        item1.X-ABLabel:_$!<Other>!$_\r\n\
+        item2.EMAIL;type=INTERNET:old@example.com\r\n\
+        item2.X-ABLabel:Club\r\n\
+        TEL;type=CELL;type=VOICE;type=pref:+44 20 7946 0000\r\n\
+        item3.ADR;type=HOME:;;12 St James's Square;London;;SW1Y 4JH;UK\r\n\
+        item3.X-ABADR:gb\r\n\
+        PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDA\r\n \
+         UUDQwLCwwZEhMPFB0aHx4dGhwcICQuJyAiLCMcHCg3KSwwMTQ0NB8nOT04MjwuMzQy\r\n\
+        X-SOCIALPROFILE;type=twitter:https://twitter.com/ada\r\n\
+        UID:7E0F1C2B-3A4D-4E5F-8A9B-0C1D2E3F4A5B\r\n\
+        END:VCARD\r\n";
+
+    /// The unfolded content lines of `text`.
+    fn content_lines(text: &str) -> Vec<String> {
+        unfold(text).into_iter().filter(|l| !l.is_empty()).collect()
+    }
+
+    #[test]
+    fn patch_keeps_photo_labels_and_groups_of_unchanged_values() {
+        let card = parse(APPLE).remove(0);
+        let edited = Card {
+            title: Some("Mathematician".to_owned()),
+            favorite: true,
+            emails: vec![
+                card.emails[0].clone(),
+                typed("lovelace@example.org", Some("work")),
+            ],
+            ..card.clone()
+        };
+        let text = patch(APPLE, &edited);
+        assert_eq!(parse(&text), vec![edited]);
+        let lines = content_lines(&text);
+        for kept in [
+            "PRODID:-//Apple Inc.//iPhone OS 18.0//EN",
+            "N:Lovelace;Ada;Augusta;Countess;",
+            "item1.EMAIL;type=INTERNET;type=pref:ada@example.com",
+            "item1.X-ABLabel:_$!<Other>!$_",
+            "TEL;type=CELL;type=VOICE;type=pref:+44 20 7946 0000",
+            "item3.ADR;type=HOME:;;12 St James's Square;London;;SW1Y 4JH;UK",
+            "item3.X-ABADR:gb",
+            "PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDAUUDQwLCwwZEhMPFB0aHx4dGhwcICQuJyAiLCMcHCg3KSwwMTQ0NB8nOT04MjwuMzQy",
+            "X-SOCIALPROFILE;type=twitter:https://twitter.com/ada",
+            "UID:7E0F1C2B-3A4D-4E5F-8A9B-0C1D2E3F4A5B",
+            "ORG:Analytical Engines;Research",
+        ] {
+            assert!(lines.iter().any(|l| l == kept), "lost {kept:?} in\n{text}");
+        }
+        // The removed email takes its label with it.
+        assert!(!text.contains("old@example.com"), "{text}");
+        assert!(!text.contains("item2."), "{text}");
+        assert!(lines.contains(&"EMAIL;TYPE=INTERNET;TYPE=work:lovelace@example.org".to_owned()));
+        assert!(lines.contains(&"TITLE:Mathematician".to_owned()));
+        assert!(lines.contains(&format!("{FAVORITE}:1")));
+        assert_eq!(lines.first().map(String::as_str), Some("BEGIN:VCARD"));
+        assert_eq!(lines.last().map(String::as_str), Some("END:VCARD"));
+        for line in text.split("\r\n") {
+            assert!(line.len() <= FOLD_AT, "{line}");
+        }
+    }
+
+    #[test]
+    fn patch_without_changes_keeps_every_line() {
+        let card = parse(APPLE).remove(0);
+        assert_eq!(content_lines(&patch(APPLE, &card)), content_lines(APPLE));
+    }
+
+    #[test]
+    fn patch_rewrites_a_changed_name_keeping_its_other_components() {
+        let card = parse(APPLE).remove(0);
+        let edited = Card {
+            family: Some("King".to_owned()),
+            formatted_name: Some("Ada King".to_owned()),
+            uid: Some("not-the-uid".to_owned()),
+            ..card
+        };
+        let text = patch(APPLE, &edited);
+        let lines = content_lines(&text);
+        assert!(
+            lines.contains(&"N:King;Ada;Augusta;Countess;".to_owned()),
+            "{text}"
+        );
+        assert!(lines.contains(&"FN:Ada King".to_owned()));
+        assert!(
+            lines.contains(&"UID:7E0F1C2B-3A4D-4E5F-8A9B-0C1D2E3F4A5B".to_owned()),
+            "the UID never changes"
+        );
+        let pos = |p: &str| lines.iter().position(|l| l.starts_with(p)).unwrap();
+        assert!(pos("N:") < pos("FN:"), "rewritten where it stood");
+    }
+
+    #[test]
+    fn patch_removes_a_cleared_favorite_and_values() {
+        let text = "BEGIN:VCARD\nVERSION:4.0\nFN:Grace\nX-TAGMAIL-FAVORITE:1\n\
+                    NOTE:old\nX-CUSTOM;X-PARAM=a:kept\nEND:VCARD\n";
+        let card = parse(text).remove(0);
+        assert!(card.favorite);
+        let edited = Card {
+            favorite: false,
+            note: None,
+            ..card
+        };
+        let out = patch(text, &edited);
+        assert!(!out.contains(FAVORITE), "{out}");
+        assert!(!out.contains("NOTE"), "{out}");
+        assert!(out.contains("VERSION:4.0\r\n"));
+        assert!(out.contains("X-CUSTOM;X-PARAM=a:kept\r\n"));
+        assert_eq!(parse(&out), vec![edited]);
+    }
+
+    #[test]
+    fn patch_of_text_without_a_card_serializes() {
+        let card = full();
+        assert_eq!(
+            patch("garbage", &card),
+            serialize(std::slice::from_ref(&card))
+        );
+    }
+
+    #[test]
+    fn favorite_round_trips_and_reads_true() {
+        let text = serialize(&[Card {
+            favorite: true,
+            ..Card::default()
+        }]);
+        assert!(text.contains("X-TAGMAIL-FAVORITE:1\r\n"));
+        assert!(parse(&text)[0].favorite);
+        assert!(parse("BEGIN:VCARD\nX-TAGMAIL-FAVORITE:TRUE\nEND:VCARD\n")[0].favorite);
+        assert!(!parse("BEGIN:VCARD\nX-TAGMAIL-FAVORITE:0\nEND:VCARD\n")[0].favorite);
     }
 
     #[test]
