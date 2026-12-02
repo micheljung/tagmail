@@ -1,4 +1,10 @@
 <script lang="ts">
+	import type { ContactSuggestionDto } from '@tagmail/api-types';
+	import { quotedAddress } from '../contacts/contacts';
+	import SuggestList from '../contacts/SuggestList.svelte';
+	import { Suggester } from '../contacts/suggester.svelte';
+	import { contacts } from '../stores';
+	import { api } from '../transport';
 	import Icon from '../ui/Icon.svelte';
 	import { formatRecipient, type Recipient } from './addresses';
 
@@ -18,18 +24,51 @@
 
 	let text = $state('');
 	let input: HTMLInputElement;
+	const suggester = new Suggester(
+		(q, limit, signal) => api.suggestContacts(q, limit, signal),
+		() => recipients.map((r) => r.email)
+	);
 
 	export function focus(): void {
 		input.focus();
 	}
 
 	function commit() {
+		suggester.close();
 		if (!text.trim()) return;
 		onadd(text);
 		text = '';
 	}
 
+	function pick(s: ContactSuggestionDto) {
+		suggester.close();
+		onadd(quotedAddress({ name: s.name, email: s.email }));
+		text = '';
+		input.focus();
+	}
+
 	function onkeydown(event: KeyboardEvent) {
+		if (suggester.open && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+			event.preventDefault();
+			suggester.move(event.key === 'ArrowDown' ? 1 : -1);
+			return;
+		}
+		if (suggester.open && event.key === 'Escape') {
+			// The list closes; the compose window or dialog stays.
+			event.preventDefault();
+			event.stopPropagation();
+			suggester.close();
+			return;
+		}
+		if (event.key === 'Enter' || event.key === 'Tab') {
+			const s = suggester.pick(text);
+			if (s) {
+				if (event.key === 'Enter') event.preventDefault();
+				pick(s);
+				return;
+			}
+			if (event.key === 'Tab') return;
+		}
 		if (event.key === 'Enter' || event.key === ',' || event.key === ';') {
 			if (!text.trim()) return;
 			event.preventDefault();
@@ -43,6 +82,7 @@
 		const pasted = event.clipboardData?.getData('text/plain') ?? '';
 		if (!/[,;\n]/.test(pasted)) return;
 		event.preventDefault();
+		suggester.close();
 		onadd(text + pasted);
 		text = '';
 	}
@@ -52,8 +92,14 @@
 	<span class="label">{label}</span>
 	<ul class="chips">
 		{#each recipients as r, i (r.email + i)}
-			<li class="chip" class:bad={!r.valid} title={r.valid ? r.email : 'Not a valid address'}>
-				<span class="name">{r.name || r.email}</span>
+			{@const known = contacts.byEmail(r.email)}
+			<li
+				class="chip"
+				class:bad={!r.valid}
+				class:known
+				title={r.valid ? r.email : 'Not a valid address'}
+			>
+				<span class="name">{r.name || known?.name || r.email}</span>
 				{#if !r.valid}<span class="sr-only">(not a valid address)</span>{/if}
 				<button type="button" aria-label="Remove {formatRecipient(r)}" onclick={() => onremove(i)}>
 					<Icon name="close" size={13} />
@@ -68,18 +114,26 @@
 				inputmode="email"
 				autocomplete="off"
 				spellcheck="false"
+				role="combobox"
 				aria-label="{label} recipients"
+				aria-autocomplete="list"
+				aria-expanded={suggester.open}
+				aria-controls={suggester.listId}
+				aria-activedescendant={suggester.activeId}
 				{onkeydown}
 				{onpaste}
+				oninput={() => suggester.input(text)}
 				onblur={commit}
 			/>
 		</li>
 	</ul>
 	{@render children?.()}
+	<SuggestList {suggester} label="{label} suggestions" onpick={pick} />
 </div>
 
 <style>
 	.field {
+		position: relative;
 		display: flex;
 		align-items: flex-start;
 		gap: 8px;
