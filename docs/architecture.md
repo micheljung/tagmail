@@ -209,11 +209,15 @@ Writes never touch the cache directly. `POST`, `PATCH` and `DELETE
 (idempotent by a client op id), and the runner carries them out in
 order per contact: a create PUTs `<uid>.vcf` with `If-None-Match: *`, an
 update PUTs with `If-Match` the card it was made over, and a delete uses
-`If-Match` too. On a 412 an update is merged field by field over the
-server's copy; when both changed the same field the op fails as a
-conflict, and the owner retries (writes over the server copy) or
-discards it in the list of unsynced operations, beside mail and calendar
-ops. An edit rewrites only the properties Tagmail models, so `PHOTO`,
+`If-Match` too. On a 412, or without an ETag to match, an update is
+merged field by field over the server's copy; when both changed the same
+field the op fails as a conflict, and the owner retries it (merged over
+the copy that won, the edit taking the fields both changed) or discards
+it in the list of unsynced operations, beside mail and calendar ops. A
+create whose UID another card holds can only be discarded. Logins go
+only to the host discovery confirmed for that login; while the owner
+has to confirm a host, ops wait and the account's contacts stay
+cached. An edit rewrites only the properties Tagmail models, so `PHOTO`,
 groups and `X-` extensions survive; favorites are the
 `X-TAGMAIL-FAVORITE` property.
 

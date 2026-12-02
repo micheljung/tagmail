@@ -47,6 +47,8 @@ pub(crate) enum SyncError {
     Engine(#[from] crate::Error),
     #[error("the account is being removed")]
     Removed,
+    #[error("the CardDAV host is not confirmed; discover the address book again")]
+    Unconfirmed,
 }
 
 type SyncResult<T> = Result<T, SyncError>;
@@ -169,6 +171,7 @@ pub(crate) enum Outcome {
 /// One address book's sync.
 pub(crate) struct BookSync<'a> {
     pub cache: &'a CacheDb,
+    pub config: &'a ConfigDb,
     pub removing: &'a Removing,
     pub dav: &'a dyn CardDav,
     pub info: &'a AddressBookInfo,
@@ -236,6 +239,7 @@ impl BookSync<'_> {
             }
             written += puts.len() + skipped.len() + gone.len();
             let now = self.now;
+            let uids: Vec<String> = puts.iter().map(|c| c.uid.clone()).collect();
             let unsettled = self.unsettled.to_vec();
             write(self.cache, self.removing, self.row.account, move |tx| {
                 for card in &puts {
@@ -248,6 +252,7 @@ impl BookSync<'_> {
                 Ok(())
             })
             .await?;
+            self.relog(uids).await?;
         }
         Ok(written)
     }
@@ -323,6 +328,39 @@ impl BookSync<'_> {
         };
         self.done(token).await?;
         Ok(written)
+    }
+
+    /// Logs the contacts `uids` again when the account's unsettled ops
+    /// changed since the sync read them: the payloads just logged were
+    /// built from the old ones.
+    async fn relog(&self, uids: Vec<String>) -> SyncResult<()> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        let account = self.row.account;
+        let fresh: Vec<ContactOp> = self
+            .config
+            .read(|c| carddav::unsettled_ops(c, None))
+            .await?
+            .into_iter()
+            .filter(|o| o.account == account)
+            .collect();
+        if sqlite_contacts::op_states(&fresh) == sqlite_contacts::op_states(self.unsettled) {
+            return Ok(());
+        }
+        let book = &self.row.href;
+        let keys = uids
+            .into_iter()
+            .filter(|uid| {
+                fresh
+                    .iter()
+                    .chain(self.unsettled)
+                    .any(|o| o.uid == *uid && o.addressbook_href == *book)
+            })
+            .map(|uid| (account, book.clone(), uid))
+            .collect();
+        sqlite_contacts::log_contacts(self.config, self.cache, keys).await?;
+        Ok(())
     }
 
     async fn done(&self, token: Option<String>) -> SyncResult<()> {
@@ -462,6 +500,7 @@ pub(crate) async fn sync_account(
         let mut report_broken = broken.contains(&(id, key.clone()));
         let sync = BookSync {
             cache,
+            config,
             removing,
             dav,
             info,
@@ -509,12 +548,17 @@ pub(crate) struct Runner {
 }
 
 impl Runner {
+    /// A connection that sends the login only to the confirmed host;
+    /// without one (discovery not finished, or the owner must confirm a
+    /// host) nothing is sent.
     pub(crate) fn connect(&self, account: &CardAccount) -> SyncResult<Box<dyn CardDav>> {
+        if account.config.status == CarddavStatus::NeedsConfirmation {
+            return Err(SyncError::Unconfirmed);
+        }
         let host = account
             .confirmed_host
             .clone()
-            .or_else(|| account.home().and_then(|u| u.host_str().map(str::to_owned)))
-            .ok_or(DavError::NoAddressBookHome)?;
+            .ok_or(SyncError::Unconfirmed)?;
         Ok(self.connector.connect(&account.login, &host)?)
     }
 
@@ -566,6 +610,12 @@ impl Runner {
             };
             let dav = match self.connect(&account) {
                 Ok(dav) => dav,
+                Err(e @ SyncError::Unconfirmed) => {
+                    // Not a failed attempt: they wait for the owner.
+                    let until = now_secs() + POLL_INTERVAL.as_secs() as i64;
+                    executor::postpone(&self.stores, of_account, &e.to_string(), until).await;
+                    continue;
+                }
                 Err(e) => {
                     executor::defer(&self.stores, of_account, &e.to_string()).await;
                     continue;
@@ -592,7 +642,15 @@ impl Runner {
                 return;
             }
         };
-        let keep = accounts.clone();
+        // An account waiting for the owner to confirm its host keeps its
+        // cache: its queued writes still show over its contacts.
+        let keep = match self.stores.config.read(carddav::cached_accounts).await {
+            Ok(keep) => keep,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot list CardDAV accounts");
+                return;
+            }
+        };
         if let Err(e) = self
             .stores
             .cache

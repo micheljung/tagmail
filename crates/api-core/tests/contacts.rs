@@ -677,6 +677,36 @@ async fn a_conflict_shows_the_server_copy() {
 
 #[cfg(feature = "contacts")]
 #[tokio::test]
+async fn contacts_are_logged_again_when_ops_changed_under_a_sync() {
+    let f = configured().await;
+    let id = server_card(&f.store, &format!("{BOOK}srv-1.vcf"), GRACE).await;
+    call(
+        &f.api,
+        Method::Patch,
+        &format!("/api/contacts/{id}"),
+        json!({"opId": "edit", "title": "Mine"}),
+    )
+    .await;
+    // A sync that read no ops logs the server copy as synced...
+    let start = f.store.head().await.unwrap().to_string();
+    server_card(&f.store, &format!("{BOOK}srv-1.vcf"), GRACE).await;
+    // ...and logs it again with the ops it missed.
+    tagmail_api_core::sqlite_contacts::log_contacts(
+        f.store.config(),
+        f.store.cache(),
+        vec![(ACCOUNT, BOOK.to_owned(), "srv-1".to_owned())],
+    )
+    .await
+    .unwrap();
+    let log = changes_since(&f.api, &start).await;
+    let last = log.last().unwrap();
+    assert_eq!(last["entity"], "contact");
+    assert_eq!(last["payload"]["syncState"], "pending");
+    assert_eq!(last["payload"]["title"], "Mine");
+}
+
+#[cfg(feature = "contacts")]
+#[tokio::test]
 async fn invalid_writes_are_refused() {
     let f = configured().await;
     for (body, field) in [
@@ -834,7 +864,16 @@ async fn address_books_and_carddav_settings() {
     let settings = "/api/accounts/1/carddav";
     let saved = get(&f.api, settings).await;
     assert_eq!(saved["status"], "ok");
+    assert_eq!(saved["confirmedHost"], "dav.example.com");
     let put = |body: Value| call(&f.api, Method::Put, settings, body);
+    let resp = put(json!({"username": "other", "password": "pw"})).await;
+    let relogged = json_of(&resp);
+    assert_eq!(
+        relogged["confirmedHost"],
+        Value::Null,
+        "a host is confirmed for one login"
+    );
+    assert_eq!(relogged["status"], "unconfigured");
     let resp = put(json!({"url": "http://dav.example.com/"})).await;
     assert_eq!(json_of(&resp)["field"], "url");
     let resp = put(json!({"url": "https://dav.example.com/", "username": "me"})).await;

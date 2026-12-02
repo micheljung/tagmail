@@ -418,41 +418,84 @@ fn op_changes(
         }
     }
     for key in keys {
-        let (account, book, uid) = &key;
-        let rows = rows_of(cache, *account, book, uid)?;
-        let ops: Vec<ContactOp> = unsettled
-            .iter()
-            .filter(|o| key_of(o) == key)
-            .cloned()
-            .collect();
-        let cached = !rows.is_empty();
-        let view = view(rows, &ops);
-        let shown: HashSet<i64> = view.shown.iter().map(|s| s.contact.id).collect();
-        let gone_new: Vec<i64> = touched
-            .iter()
-            .map(|(op, _)| op)
-            .filter(|op| key_of(op) == key && (op.kind == ContactOpKind::Create || !cached))
-            .map(|op| -op.seq)
-            .filter(|id| !shown.contains(id))
-            .collect();
-        for shown in view.shown {
-            out.push(NewChange {
-                entity: Entity::Contact,
-                entity_id: shown.contact.id,
-                op: ChangeOp::Upsert,
-                payload: json(&shown.contact),
-            });
-        }
-        for id in view.hidden.into_iter().chain(gone_new) {
-            out.push(NewChange {
-                entity: Entity::Contact,
-                entity_id: id,
-                op: ChangeOp::Delete,
-                payload: None,
-            });
-        }
+        let gone: Vec<&ContactOp> = touched.iter().map(|(op, _)| op).collect();
+        out.extend(contact_changes(cache, &key, unsettled, &gone)?);
     }
     Ok(out)
+}
+
+/// The `contact` changes of the contact `key` under `unsettled` (its
+/// unsettled ops among others): an upsert of what shows, a delete of what
+/// a queued delete hides, and a delete of the negative id of each of the
+/// `touched` ops' new contact that no longer shows.
+fn contact_changes(
+    cache: &Connection,
+    key: &Key,
+    unsettled: &[ContactOp],
+    touched: &[&ContactOp],
+) -> tagmail_store::Result<Vec<NewChange>> {
+    let (account, book, uid) = key;
+    let rows = rows_of(cache, *account, book, uid)?;
+    let ops: Vec<ContactOp> = unsettled
+        .iter()
+        .filter(|o| key_of(o) == *key)
+        .cloned()
+        .collect();
+    let cached = !rows.is_empty();
+    let view = view(rows, &ops);
+    let shown: HashSet<i64> = view.shown.iter().map(|s| s.contact.id).collect();
+    let gone_new: Vec<i64> = touched
+        .iter()
+        .filter(|op| key_of(op) == *key && (op.kind == ContactOpKind::Create || !cached))
+        .map(|op| -op.seq)
+        .filter(|id| !shown.contains(id))
+        .collect();
+    let mut out = Vec::new();
+    for shown in view.shown {
+        out.push(NewChange {
+            entity: Entity::Contact,
+            entity_id: shown.contact.id,
+            op: ChangeOp::Upsert,
+            payload: json(&shown.contact),
+        });
+    }
+    for id in view.hidden.into_iter().chain(gone_new) {
+        out.push(NewChange {
+            entity: Entity::Contact,
+            entity_id: id,
+            op: ChangeOp::Delete,
+            payload: None,
+        });
+    }
+    Ok(out)
+}
+
+/// Logs the `contact` changes of the contacts `keys` (account, address
+/// book href, UID) as they show now; returns the new head. A writer that
+/// built payloads from ops it read earlier calls this when they changed.
+pub async fn log_contacts(
+    config: &ConfigDb,
+    cache: &CacheDb,
+    keys: Vec<(AccountId, String, String)>,
+) -> tagmail_store::Result<ChangeCursor> {
+    let epoch = cache.epoch();
+    let unsettled = config.read(|c| carddav::unsettled_ops(c, None)).await?;
+    cache
+        .write(move |tx| {
+            let mut list = Vec::new();
+            for key in &keys {
+                list.extend(contact_changes(tx, key, &unsettled, &[])?);
+            }
+            changes::append_all(tx, &list)?;
+            changes::head(tx, epoch)
+        })
+        .await
+}
+
+/// What the ops in `ops` are now, to tell whether a payload built from them
+/// is still right.
+pub fn op_states(ops: &[ContactOp]) -> Vec<(String, OpState)> {
+    ops.iter().map(|o| (o.op_id.clone(), o.state)).collect()
 }
 
 /// Logs what changed for clients after `touched` ops were queued, ran,
@@ -562,7 +605,10 @@ pub(crate) fn settings(
     Ok(Some(carddav::load_carddav(conn, id)?.unwrap_or_default()))
 }
 
-/// Applies `update` (password already sealed into `secret`) and saves.
+/// Applies `update` (password already sealed into `secret`) and saves. A
+/// changed URL drops what discovery found; a changed login drops the
+/// confirmed host, so the runner sends nothing until discovery confirms it
+/// for the new login.
 pub(crate) fn save_settings(
     conn: &Connection,
     id: AccountId,
@@ -576,6 +622,15 @@ pub(crate) fn save_settings(
     let mut config = carddav::load_carddav(conn, id)?.unwrap_or_default();
     if config.url != update.url {
         config = CarddavConfig::default();
+    }
+    // A confirmed host was confirmed for the login then in use: another
+    // login (a new username or password, or none of its own) must be
+    // confirmed again by discovery.
+    let new_login = config.username != update.username || secret.is_some();
+    if new_login && config.confirmed_host.is_some() {
+        config.confirmed_host = None;
+        config.pending_host = None;
+        config.status = CarddavStatus::Unconfigured;
     }
     config.secret = match (&update.username, secret) {
         (None, _) => None,
