@@ -3,6 +3,8 @@ import type { Api } from '../transport';
 
 export class CalendarsStore {
 	calendars = $state<CalendarDto[]>([]);
+	/** The list was fetched at least once (it may well be empty). */
+	loaded = $state(false);
 
 	readonly #api: Api;
 
@@ -16,6 +18,7 @@ export class CalendarsStore {
 
 	async load(): Promise<void> {
 		this.calendars = await this.#api.calendars();
+		this.loaded = true;
 	}
 
 	/** Shows a colour or visibility change at once; the server's answer then replaces it. */

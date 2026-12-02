@@ -7,7 +7,7 @@ export const UPCOMING_DAYS = 90;
 /** The server answers at most 62 days per request. */
 const MAX_SPAN = 60 * DAY;
 /** Events whose guests are read, at most; each costs a request. */
-const MAX_CHECKED = 40;
+const MAX_CHECKED = 30;
 const PARALLEL = 4;
 
 /** `[from, to)` cut into pieces the events route accepts. */
@@ -63,14 +63,28 @@ export async function upcomingWith(
 	const firstOf = new Map<string, EventInstanceDto>();
 	for (const e of instances) if (!firstOf.has(seriesKey(e))) firstOf.set(seriesKey(e), e);
 	const match = new Set<string>();
+	/**
+	 * Series are read nearest first; once `limit` matching instances start
+	 * before the next unread series, later series cannot change the answer.
+	 */
+	const settled = (at: number) => {
+		const before = firstOf.get(series[at])!.start;
+		let found = 0;
+		for (const e of instances) {
+			if (e.start >= before) break;
+			if (match.has(seriesKey(e)) && ++found >= limit) return true;
+		}
+		return false;
+	};
 	let next = 0;
 	const worker = async () => {
-		while (next < series.length) {
+		while (next < series.length && !signal.aborted && !settled(next)) {
 			const key = series[next++];
 			const detail = await source.detail(firstOf.get(key)!, signal).catch(() => null);
 			if (detail && involves(detail, wanted)) match.add(key);
 		}
 	};
 	await Promise.all(Array.from({ length: PARALLEL }, worker));
+	if (signal.aborted) throw new DOMException('aborted', 'AbortError');
 	return instances.filter((e) => match.has(seriesKey(e))).slice(0, limit);
 }

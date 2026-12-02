@@ -62,7 +62,7 @@
 
 	async function loadEvents(wanted: string[], signal: AbortSignal) {
 		try {
-			if (calendars.calendars.length === 0) await calendars.load();
+			if (!calendars.loaded) await calendars.load();
 			if (calendars.calendars.length === 0) return;
 			const found = await upcomingWith(
 				wanted,
@@ -114,7 +114,7 @@
 		{/if}
 	</section>
 
-	{#if events === null && !eventsFailed && calendars.calendars.length > 0}
+	{#if events === null && !eventsFailed && (!calendars.loaded || calendars.calendars.length > 0)}
 		<section class="card" aria-labelledby="events-title">
 			<h2 id="events-title">Upcoming events</h2>
 			<p class="muted" role="status">Looking for events…</p>
