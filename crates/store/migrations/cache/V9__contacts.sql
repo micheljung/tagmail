@@ -64,3 +64,8 @@ CREATE TABLE contact_skip (
     etag           TEXT,
     PRIMARY KEY (addressbook_id, href)
 ) WITHOUT ROWID;
+
+-- `contact` changes logged before V9 named rows of the local address book
+-- in config.db (V15), which is gone; replaying them would show contacts
+-- that no longer exist.
+DELETE FROM change_log WHERE entity = 'contact';

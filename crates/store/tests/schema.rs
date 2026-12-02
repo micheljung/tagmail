@@ -172,6 +172,46 @@ async fn upgraded_cache_marks_old_messages_without_calendar() {
 }
 
 #[tokio::test]
+async fn upgraded_cache_forgets_local_address_book_changes() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("cache.db");
+    let conn = Connection::open(&path).unwrap();
+    for sql in [
+        include_str!("../migrations/cache/V1__init.sql"),
+        include_str!("../migrations/cache/V2__pending_text_index.sql"),
+        include_str!("../migrations/cache/V3__op_overlay.sql"),
+        include_str!("../migrations/cache/V4__hide_has_cal.sql"),
+        include_str!("../migrations/cache/V5__has_calendar.sql"),
+        include_str!("../migrations/cache/V6__calendar.sql"),
+        include_str!("../migrations/cache/V7__cal_inbox_backoff.sql"),
+        include_str!("../migrations/cache/V8__alarm_payload.sql"),
+    ] {
+        conn.execute_batch(sql).unwrap();
+    }
+    conn.pragma_update(None, "user_version", 8).unwrap();
+    conn.execute_batch(
+        "INSERT INTO change_log (entity, entity_id, op, payload) VALUES \
+         ('contact', 1, 'upsert', '{}'), ('thread', 2, 'upsert', NULL);",
+    )
+    .unwrap();
+    drop(conn);
+
+    let db = CacheDb::open(&path).unwrap();
+    assert_eq!(user_version(&db).await, CACHE_SCHEMA);
+    let left: Vec<String> = db
+        .read(|c| {
+            let mut stmt = c.prepare("SELECT entity FROM change_log ORDER BY seq")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<tagmail_store::rusqlite::Result<_>>()?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(left, ["thread"]);
+    integrity(&db).await;
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn upgraded_config_marks_seen_ops_as_mail() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("config.db");
