@@ -159,7 +159,7 @@ pub(crate) fn patch(
         Err(resp) => return Ok(ContactPatched::Invalid(resp)),
     };
     Ok(match contacts::update(conn, id, &data(contact))? {
-        Some(row) => ContactPatched::Updated(contact_dto(row)),
+        Some(row) => ContactPatched::Updated(Box::new(contact_dto(row))),
         None => ContactPatched::NotFound,
     })
 }

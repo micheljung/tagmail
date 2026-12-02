@@ -57,7 +57,7 @@ pub struct ContactInput {
 /// What [`Store::patch_contact`] did.
 #[derive(Debug)]
 pub enum ContactPatched {
-    Updated(ContactDto),
+    Updated(Box<ContactDto>),
     NotFound,
     /// The patched contact fails validation; the error response.
     Invalid(Response),
