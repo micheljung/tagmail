@@ -93,7 +93,8 @@ Settings → Accounts and choose **Reconnect Google**.
 
 An account added with Google sign-in cannot get a password later, and an
 existing password account cannot be converted: add the account again.
-Calendars (CalDAV) are not set up for Google accounts.
+Calendars (CalDAV) and contacts (CardDAV) are not set up for Google
+accounts; see [Contacts (CardDAV)](#contacts-carddav).
 
 ### Using Fastmail
 
@@ -116,6 +117,44 @@ Most providers need an app password when two-factor authentication is on.
 Before relying on labels, run the [probe](#running-the-probe) against a
 test account of the provider: it shows whether custom keywords are kept,
 and how many.
+
+## Contacts (CardDAV)
+
+Contacts live on the account's CardDAV server; Tagmail keeps a cache of
+them and sends every change there. Without a CardDAV server an account has
+no contacts, and recipient suggestions come from recent mail only.
+
+Settings → Accounts → the account → Contacts discovers the server from
+the mail address and the IMAP host (`/.well-known/carddav`), or from a URL
+you enter. It logs in with the CardDAV login if you set one, else the
+CalDAV one, else the IMAP login. When the server is under another domain
+than the IMAP host, Tagmail asks before it sends your login there. New
+contacts go to the account's default address book, the first one found
+unless you pick another.
+
+| Server | Status |
+|--------|--------|
+| Radicale | Tested: integration tests run against it |
+| Stalwart | Tested: integration tests run against it |
+| Hetzner webmail (Horde) | Expected to work; discovery and sync tested against recorded responses |
+| Fastmail, iCloud, other CardDAV servers | Expected to work; not tested |
+| Google | Not supported |
+
+### Hetzner webmail (Horde)
+
+Hetzner's webmail (`webmail.your-server.de`) is Horde, whose address book
+is served by SabreDAV under `https://webmail.your-server.de/rpc/`, with the
+same login as the mailbox (the full mail address and its password).
+Discovery finds it from the mail address; if it does not, enter
+`https://webmail.your-server.de/rpc/` as the URL. Horde offers neither
+`sync-collection` nor a CTag on address books, so every sync lists the
+ETags of the address book and fetches only the cards that changed.
+
+### Google
+
+Google's CardDAV needs OAuth2 bearer tokens, which Tagmail's DAV client
+does not send yet, and accounts added with Google sign-in have no
+password to use. Contacts of a Gmail account are not available.
 
 ## Probe results
 
@@ -272,7 +311,9 @@ drift in the server images. `TAGMAIL_IMAP_SERVER` names the server and
 | Cache rebuild (`tests/rebuild.rs`) | all | all |
 
 The 100k-message seed test (`dovecot_seed.rs`) and the Mailpit send tests
-run against Dovecot only, in `e2e.yml`.
+run against Dovecot only, in `e2e.yml`. The `caldav` jobs run the DAV
+client suites and the engine's calendar and contacts suites
+(`tests/contacts.rs`) against Radicale and Stalwart.
 
 Where the tests expect something else on Stalwart:
 

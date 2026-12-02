@@ -35,9 +35,10 @@ Feature-complete toward 1.0 and in testing. Known gaps:
   replies go out from the address the mail was sent to
 - Compose, reply, reply all, forward and attachments; drafts saved to
   IMAP Drafts; a durable outbox
-- Contacts: an address book with favorites, vCard import and export,
-  recipient and guest suggestions from contacts and recent mail, and
-  "Add to contacts" in conversations
+- Contacts from your CardDAV address books (Hetzner webmail, Stalwart,
+  Radicale, …), with changes queued and synced back, favorites, vCard
+  import and export, recipient and guest suggestions from contacts and
+  recent mail, and "Add to contacts" in conversations
 - HTML mail rendered sanitized and sandboxed; remote images blocked until
   you allow them, then loaded through the server
 - Owner login with password or passkeys; account passwords and Google
