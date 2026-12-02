@@ -25,7 +25,7 @@
 
 {#if suggester.open}
 	<ul class="suggest" id={suggester.listId} role="listbox" aria-label={label} bind:this={list}>
-		{#each suggester.items as s, i (s.email)}
+		{#each suggester.items as s, i (`${i}:${s.email}`)}
 			<!-- The combobox input keeps focus and handles the keys (WAI-ARIA combobox pattern). -->
 			<!-- svelte-ignore a11y_click_events_have_key_events -->
 			<li

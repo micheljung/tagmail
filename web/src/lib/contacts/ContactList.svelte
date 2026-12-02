@@ -23,6 +23,13 @@
 	);
 	const grouped = $derived(groupContacts(shown));
 
+	/** The one link Tab reaches: the open contact if listed, else the first. */
+	const tabStop = $derived(
+		shown.some((c) => c.id === current)
+			? current
+			: (grouped.favorites[0] ?? grouped.groups[0]?.contacts[0])?.id
+	);
+
 	/** The contacts in the order they are listed, for j/k. */
 	export function order(): ContactDto[] {
 		return [...grouped.favorites, ...grouped.groups.flatMap((g) => g.contacts)];
@@ -49,14 +56,16 @@
 		c.emails[0]?.value ?? c.phones[0]?.value ?? [c.title, c.org].filter(Boolean).join(', ');
 </script>
 
-{#snippet entry(c: ContactDto, first: boolean)}
+{#snippet entry(c: ContactDto)}
 	{@const sub = subtitle(c)}
 	<li>
 		<a
 			href="/contacts/{c.id}{favoritesOnly ? '?show=favorites' : ''}"
 			data-contact={c.id}
+			data-sveltekit-keepfocus
+			data-sveltekit-noscroll
 			aria-current={c.id === current ? 'page' : undefined}
-			tabindex={c.id === current || (current === null && first) ? 0 : -1}
+			tabindex={c.id === tabStop ? 0 : -1}
 		>
 			<ContactAvatar name={c.name} seed={c.emails[0]?.value ?? c.uid} size={36} />
 			<span class="text">
@@ -81,16 +90,16 @@
 		<section aria-labelledby="letter-favorites">
 			<h2 id="letter-favorites"><Icon name="star" size={13} filled />Favorites</h2>
 			<ul>
-				{#each grouped.favorites as c, i (c.id)}{@render entry(c, i === 0)}{/each}
+				{#each grouped.favorites as c (c.id)}{@render entry(c)}{/each}
 			</ul>
 		</section>
 	{/if}
-	{#each grouped.groups as g, gi (g.letter)}
+	{#each grouped.groups as g (g.letter)}
 		<section aria-labelledby="letter-{g.letter}">
 			<h2 id="letter-{g.letter}">{g.letter}</h2>
 			<ul>
-				{#each g.contacts as c, i (c.id)}
-					{@render entry(c, grouped.favorites.length === 0 && gi === 0 && i === 0)}
+				{#each g.contacts as c (c.id)}
+					{@render entry(c)}
 				{/each}
 			</ul>
 		</section>
