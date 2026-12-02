@@ -15,6 +15,8 @@
 	} = $props();
 
 	let list = $state<HTMLUListElement>();
+	/** The option a pointer went down on; released elsewhere, nothing is picked. */
+	let pressed = -1;
 
 	// Keeps the highlighted option in view while arrowing through a long list.
 	$effect(() => {
@@ -23,38 +25,67 @@
 	});
 </script>
 
-{#if suggester.open}
-	<ul class="suggest" id={suggester.listId} role="listbox" aria-label={label} bind:this={list}>
-		{#each suggester.items as s, i (`${i}:${s.email}`)}
-			<!-- The combobox input keeps focus and handles the keys (WAI-ARIA combobox pattern). -->
-			<!-- svelte-ignore a11y_click_events_have_key_events -->
-			<li
-				id={suggester.optionId(i)}
-				role="option"
-				aria-selected={i === suggester.active}
-				class:active={i === suggester.active}
-				onpointerdown={(e) => e.preventDefault()}
-				onpointermove={() => (suggester.active = i)}
-				onclick={() => onpick(s)}
-			>
-				<ContactAvatar name={s.name || s.email} seed={s.email} size={32} />
-				<span class="text">
-					<span class="name">{s.name || s.email}</span>
-					{#if s.name}<span class="email">{s.email}</span>{/if}
+<!-- Always present, so the input's aria-controls names an element; hidden while closed. -->
+<ul
+	class="suggest"
+	id={suggester.listId}
+	role="listbox"
+	aria-label={label}
+	hidden={!suggester.open}
+	bind:this={list}
+>
+	{#each suggester.items as s, i (s.email)}
+		<!-- The combobox input keeps focus and handles the keys (WAI-ARIA combobox pattern). -->
+		<li
+			id={suggester.optionId(i)}
+			role="option"
+			aria-selected={i === suggester.active}
+			class:active={i === suggester.active}
+			onpointerdown={(e) => {
+				// Keeps focus in the input: a tap must not blur-commit the typed text.
+				e.preventDefault();
+				suggester.press();
+				pressed = i;
+			}}
+			onpointercancel={() => {
+				pressed = -1;
+				suggester.release();
+			}}
+			onpointermove={() => (suggester.active = i)}
+			onpointerup={() => {
+				// Picked on release: touch WebKit sends no click after a prevented press.
+				if (pressed !== i) return;
+				pressed = -1;
+				suggester.release();
+				onpick(s);
+			}}
+		>
+			<ContactAvatar name={s.name || s.email} seed={s.email} size={32} />
+			<span class="text">
+				<span class="name">{s.name || s.email}</span>
+				{#if s.name}<span class="email">{s.email}</span>{/if}
+			</span>
+			{#if s.source === 'contact'}
+				<span class="kind" title="In your contacts">
+					<Icon name="contacts" size={16} label="Contact" />
 				</span>
-				{#if s.source === 'contact'}
-					<span class="kind" title="In your contacts">
-						<Icon name="contacts" size={16} label="Contact" />
-					</span>
-				{:else}
-					<span class="kind recent">Recent</span>
-				{/if}
-			</li>
-		{/each}
-	</ul>
-{/if}
+			{:else}
+				<span class="kind recent">Recent</span>
+			{/if}
+		</li>
+	{/each}
+</ul>
+<span class="sr-only" role="status" aria-live="polite">
+	{suggester.open
+		? `${suggester.items.length} ${suggester.items.length === 1 ? 'suggestion' : 'suggestions'}`
+		: ''}
+</span>
 
 <style>
+	.suggest[hidden] {
+		display: none;
+	}
+
 	.suggest {
 		position: absolute;
 		top: calc(100% - 2px);

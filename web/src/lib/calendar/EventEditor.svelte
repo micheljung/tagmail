@@ -407,7 +407,9 @@
 								aria-activedescendant={guests.activeId}
 								placeholder="Name or email"
 								oninput={() => guests.input(guest)}
-								onblur={() => guests.close()}
+								onblur={() => {
+									if (!guests.pressing) guests.close();
+								}}
 								onkeydown={guestKey}
 							/>
 							<button type="button" class="btn" onclick={addGuest} disabled={!guest.trim()}>

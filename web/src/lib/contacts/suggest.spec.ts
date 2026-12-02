@@ -41,6 +41,7 @@ describe('suggestion helpers', () => {
 
 	it('leaves out addresses already added', () => {
 		expect(withoutTaken([ANA, ANDY], ['Andy@Mail.example'])).toEqual([ANA]);
+		expect(withoutTaken([ANA, { ...ANA, source: 'recent' }], [])).toEqual([ANA]);
 	});
 });
 
