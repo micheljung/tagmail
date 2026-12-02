@@ -8,6 +8,7 @@
 		buildTree,
 		calendars,
 		changedText,
+		contacts,
 		deleteConfirmText,
 		deletedText,
 		folderJobs,
@@ -111,6 +112,9 @@
 	}
 
 	const onCalendar = $derived(page.url.pathname.startsWith('/calendar'));
+	const onContacts = $derived(/^\/contacts(\/|$)/.test(page.url.pathname));
+	const favoritesShown = $derived(onContacts && page.url.searchParams.get('show') === 'favorites');
+	const favoriteCount = $derived(contacts.contacts.filter((c) => c.favorite).length);
 
 	function patchCalendar(c: CalendarDto, change: { color?: string; visible?: boolean }) {
 		calendars
@@ -255,9 +259,18 @@
 	}
 </script>
 
-<nav class="rail" class:open aria-label={onCalendar ? 'Calendars' : 'Mailboxes'}>
-	<div class="switch" role="group" aria-label="Mail or calendar">
-		<a href="/inbox" aria-current={onCalendar ? undefined : 'true'} onclick={onnavigate}>
+<nav
+	class="rail"
+	class:open
+	aria-label={onCalendar ? 'Calendars' : onContacts ? 'Address book' : 'Mailboxes'}
+>
+	<div class="switch" role="group" aria-label="Mail, calendar or contacts">
+		<a
+			href="/inbox"
+			aria-current={onCalendar || onContacts ? undefined : 'true'}
+			title="Mail (g then i)"
+			onclick={onnavigate}
+		>
 			<Icon name="inbox" size={18} />
 			<span>Mail</span>
 		</a>
@@ -265,8 +278,42 @@
 			<Icon name="calendar" size={18} />
 			<span>Calendar</span>
 		</a>
+		<a
+			href="/contacts"
+			aria-current={onContacts ? 'true' : undefined}
+			title="Contacts (g then c)"
+			onclick={onnavigate}
+		>
+			<Icon name="contacts" size={18} />
+			<span>Contacts</span>
+		</a>
 	</div>
-	{#if onCalendar}
+	{#if onContacts}
+		<a class="compose" href="/contacts/new" onclick={onnavigate}>
+			<Icon name="personAdd" />
+			<span>New contact</span>
+		</a>
+		<ul class="primary">
+			<li>
+				<a href="/contacts" aria-current={favoritesShown ? undefined : 'page'} onclick={onnavigate}>
+					<Icon name="contacts" />
+					<span>All contacts</span>
+					{#if contacts.loaded}<span class="tally">{contacts.contacts.length}</span>{/if}
+				</a>
+			</li>
+			<li>
+				<a
+					href="/contacts?show=favorites"
+					aria-current={favoritesShown ? 'page' : undefined}
+					onclick={onnavigate}
+				>
+					<Icon name="star" />
+					<span>Favorites</span>
+					{#if contacts.loaded}<span class="tally">{favoriteCount}</span>{/if}
+				</a>
+			</li>
+		</ul>
+	{:else if onCalendar}
 		<h2 class="heading">Calendars</h2>
 		{#each accounts.accounts.filter((a) => calendars.of(a.id).length > 0) as account (account.id)}
 			{#if accounts.multi}<h3 class="account">{account.name}</h3>{/if}
@@ -628,6 +675,18 @@
 		box-shadow: var(--shadow);
 	}
 
+	a.compose:hover {
+		background: var(--accent-soft);
+	}
+
+	.tally {
+		margin-left: auto;
+		color: var(--muted);
+		font-family: var(--font-mono);
+		font-size: 12px;
+		font-weight: 500;
+	}
+
 	.compose:active {
 		transform: translateY(1px);
 	}
@@ -691,7 +750,7 @@
 
 	.switch {
 		display: grid;
-		grid-template-columns: 1fr 1fr;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
 		gap: 2px;
 		margin: 0 0 14px 4px;
 		padding: 3px;
@@ -700,12 +759,13 @@
 	}
 
 	.switch a {
+		flex-direction: column;
 		justify-content: center;
-		gap: 8px;
-		height: 32px;
-		padding: 0 10px;
+		gap: 2px;
+		height: 46px;
+		padding: 0 4px;
 		border-radius: 9px;
-		font-size: 13.5px;
+		font-size: 12px;
 	}
 
 	.switch a[aria-current='true'] {
@@ -926,7 +986,7 @@
 		}
 
 		.switch a {
-			height: 40px;
+			height: 50px;
 		}
 
 		.tools :is(button, a) {
