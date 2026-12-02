@@ -6,6 +6,7 @@ pub mod alarms;
 pub mod blobs;
 pub mod calendar;
 pub mod changes;
+pub mod contacts;
 pub mod credentials;
 mod db;
 pub mod error;

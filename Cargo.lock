@@ -6185,6 +6185,8 @@ dependencies = [
  "hex",
  "proptest",
  "rusqlite",
+ "serde",
+ "serde_json",
  "sha2 0.11.1",
  "tagmail-core",
  "tempfile",

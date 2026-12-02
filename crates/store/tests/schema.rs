@@ -63,6 +63,8 @@ async fn config_migrations_apply_to_fresh_db_and_reopen() {
             "caldav",
             "caldav_trust",
             "calendar_pref",
+            "contact",
+            "contact_email",
             "device",
             "draft",
             "draft_purge",
@@ -368,6 +370,7 @@ fn cache_references(conn: &Connection) -> rusqlite::Result<Vec<String>> {
         "recurrence_id",
         "reply_op_id",
         "authserv_id",
+        "contact_id",
     ];
     let mut found = Vec::new();
     for table in table_names(conn)? {
@@ -386,7 +389,7 @@ fn cache_references(conn: &Connection) -> rusqlite::Result<Vec<String>> {
             .query_map([&table], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         for target in targets {
-            if !["account", "identity", "draft", "session"].contains(&target.as_str()) {
+            if !["account", "identity", "draft", "session", "contact"].contains(&target.as_str()) {
                 found.push(format!("{table} -> {target}"));
             }
         }
@@ -901,7 +904,7 @@ async fn folder_jobs_go_with_their_account() {
 
 #[test]
 fn schema_constants_count_the_migrations() {
-    assert_eq!((CONFIG_SCHEMA, CACHE_SCHEMA), (14, 8));
+    assert_eq!((CONFIG_SCHEMA, CACHE_SCHEMA), (15, 8));
 }
 
 #[tokio::test]
