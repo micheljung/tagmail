@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { ops } from '../stores';
+	import { contacts, ops } from '../stores';
+	import AddContact from '../ui/AddContact.svelte';
 	import { ApiError, api, type CalendarDto, type OpDto, type RsvpPartstatDto } from '../transport';
 	import { errorText } from '../ui/errors';
 	import Icon from '../ui/Icon.svelte';
@@ -208,7 +209,9 @@
 	);
 	const cancelled = (event: InvitationEventDto) =>
 		event.cancelled || invitation?.method === 'cancel';
-	const person = (p: Pick<InvitationAttendeeDto, 'name' | 'email'>) => p.name?.trim() || p.email;
+	/** The contact's name where the address book knows the address. */
+	const person = (p: Pick<InvitationAttendeeDto, 'name' | 'email'>) =>
+		contacts.byEmail(p.email)?.name || p.name?.trim() || p.email;
 </script>
 
 {#if error}
@@ -267,12 +270,13 @@
 						<dt>Organizer</dt>
 						<dd>
 							{person(event.organizer)}
-							{#if event.organizer.name}<span class="addr">
+							{#if person(event.organizer) !== event.organizer.email}<span class="addr">
 									&lt;{event.organizer.email}&gt;
 								</span>{/if}
 							{#if event.organizer.altEmail}<span class="addr">
 									also listed as {event.organizer.altEmail}
 								</span>{/if}
+							<span class="organizer-contact"><AddContact address={event.organizer} /></span>
 						</dd>
 					</div>
 				{/if}
@@ -424,6 +428,12 @@
 {/snippet}
 
 <style>
+	.organizer-contact {
+		display: inline-block;
+		margin-left: 6px;
+		vertical-align: middle;
+	}
+
 	.card {
 		margin: 0 0 14px;
 		border: 1px solid var(--line-strong);
