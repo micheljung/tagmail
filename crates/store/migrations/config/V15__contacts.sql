@@ -2,7 +2,7 @@
 -- emails, phones and addresses are JSON arrays of {"value", "label"}.
 -- contact_email holds each email lowercased for lookups by address.
 CREATE TABLE contact (
-    id           INTEGER PRIMARY KEY,
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
     uid          TEXT    NOT NULL UNIQUE,
     display_name TEXT,
     given        TEXT,

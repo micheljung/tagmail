@@ -6,8 +6,11 @@ use std::collections::{HashMap, HashSet};
 use tagmail_store::contacts::{self, ContactData, ContactField, ContactRow};
 use tagmail_store::rusqlite::Connection;
 
-use crate::contact_dto::{ContactDto, ContactFieldDto, ContactImportResultDto};
-use crate::contacts::{ContactInput, Correspondent, contact_name};
+use crate::contact_dto::{ContactDto, ContactFieldDto, ContactImportResultDto, ContactPatchDto};
+use crate::contacts::{
+    ContactInput, ContactPatched, Correspondent, MAX_FIELDS, contact_name, patched,
+    validate_contact,
+};
 use crate::dto::AddressDto;
 
 fn store_fields(fields: Vec<ContactFieldDto>) -> Vec<ContactField> {
@@ -94,8 +97,29 @@ fn import_target(
     Ok(None)
 }
 
-/// What a card has replaces the stored value; what it lacks stays, and so
-/// does `favorite`, which vCards do not carry.
+/// The stored emails, then the card's that are new (compared
+/// case-insensitively), at most [`MAX_FIELDS`]: an import never loses an
+/// address the contact had.
+fn merged_emails(card: Vec<ContactField>, stored: &[ContactField]) -> Vec<ContactField> {
+    let mut seen: HashSet<String> = stored
+        .iter()
+        .map(|e| contacts::fold_email(&e.value))
+        .collect();
+    let mut emails = stored.to_vec();
+    for email in card {
+        if emails.len() >= MAX_FIELDS {
+            break;
+        }
+        if seen.insert(contacts::fold_email(&email.value)) {
+            emails.push(email);
+        }
+    }
+    emails
+}
+
+/// What a card has replaces the stored value, except that emails are
+/// added to the stored ones; what it lacks stays, and so does `favorite`,
+/// which vCards do not carry.
 fn merged(card: ContactData, stored: &ContactData) -> ContactData {
     let text = |new: Option<String>, old: &Option<String>| new.or_else(|| old.clone());
     let list = |new: Vec<ContactField>, old: &Vec<ContactField>| {
@@ -110,10 +134,31 @@ fn merged(card: ContactData, stored: &ContactData) -> ContactData {
         notes: text(card.notes, &stored.notes),
         birthday: text(card.birthday, &stored.birthday),
         favorite: stored.favorite,
-        emails: list(card.emails, &stored.emails),
+        emails: merged_emails(card.emails, &stored.emails),
         phones: list(card.phones, &stored.phones),
         addresses: list(card.addresses, &stored.addresses),
     }
+}
+
+/// Applies `patch` to the stored contact and validates the result, in the
+/// caller's transaction so concurrent patches cannot lose each other's
+/// changes.
+pub(crate) fn patch(
+    conn: &Connection,
+    id: i64,
+    patch: ContactPatchDto,
+) -> tagmail_store::Result<ContactPatched> {
+    let Some(row) = contacts::get(conn, id)? else {
+        return Ok(ContactPatched::NotFound);
+    };
+    let contact = match validate_contact(patched(&contact_dto(row), patch)) {
+        Ok(contact) => contact,
+        Err(resp) => return Ok(ContactPatched::Invalid(resp)),
+    };
+    Ok(match contacts::update(conn, id, &data(contact))? {
+        Some(row) => ContactPatched::Updated(contact_dto(row)),
+        None => ContactPatched::NotFound,
+    })
 }
 
 /// Imports in one transaction; returns the counts and the contacts written.

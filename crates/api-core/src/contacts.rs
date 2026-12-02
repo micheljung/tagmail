@@ -54,6 +54,15 @@ pub struct ContactInput {
     pub addresses: Vec<ContactFieldDto>,
 }
 
+/// What [`Store::patch_contact`] did.
+#[derive(Debug)]
+pub enum ContactPatched {
+    Updated(ContactDto),
+    NotFound,
+    /// The patched contact fails validation; the error response.
+    Invalid(Response),
+}
+
 /// An address from recent mail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Correspondent {
@@ -545,16 +554,10 @@ impl<S: Store> Api<S> {
             Ok(patch) => patch,
             Err(resp) => return Ok(resp),
         };
-        let Some(current) = self.store.contact(id).await? else {
-            return Ok(no_contact());
-        };
-        let contact = match validate_contact(patched(&current, patch)) {
-            Ok(contact) => contact,
-            Err(resp) => return Ok(resp),
-        };
-        Ok(match self.store.update_contact(id, contact).await? {
-            Some(contact) => Response::json(200, &contact),
-            None => no_contact(),
+        Ok(match self.store.patch_contact(id, patch).await? {
+            ContactPatched::Updated(contact) => Response::json(200, &contact),
+            ContactPatched::NotFound => no_contact(),
+            ContactPatched::Invalid(resp) => resp,
         })
     }
 
