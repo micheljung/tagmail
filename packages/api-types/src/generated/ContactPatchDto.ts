@@ -3,6 +3,12 @@ import type { ContactFieldDto } from "./ContactFieldDto";
 
 /**
  * `PATCH /api/contacts/{id}`: absent fields stay, `""` clears a text
- * field, a list replaces the stored one.
+ * field, a list replaces the stored one. The edit applies to what the
+ * contact shows; properties Tagmail does not model stay on the server's
+ * vCard.
  */
-export type ContactPatchDto = { displayName?: string, given?: string, family?: string, org?: string, title?: string, notes?: string, birthday?: string, favorite?: boolean, emails?: Array<ContactFieldDto>, phones?: Array<ContactFieldDto>, addresses?: Array<ContactFieldDto>, };
+export type ContactPatchDto = { 
+/**
+ * Client-generated; sending it again answers the op it created.
+ */
+opId?: string, displayName?: string, given?: string, family?: string, org?: string, title?: string, notes?: string, birthday?: string, favorite?: boolean, emails?: Array<ContactFieldDto>, phones?: Array<ContactFieldDto>, addresses?: Array<ContactFieldDto>, };

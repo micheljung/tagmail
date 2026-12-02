@@ -1232,13 +1232,12 @@ impl<F: ConnectorFactory> WriteService for Engine<F> {
     fn ops(&self, status: Option<OpStatusDto>) -> BoxFuture<WriteResult<Vec<OpDto>>> {
         let engine = self.clone();
         Box::pin(async move {
-            #[cfg_attr(not(feature = "calendar"), expect(unused_mut))]
             let mut ops = engine.list_ops(status).await?;
             #[cfg(feature = "calendar")]
-            {
-                ops.extend(engine.cal_ops(status).await?);
-                ops.sort_by_key(|o| (o.seq, o.created_at));
-            }
+            ops.extend(engine.cal_ops(status).await?);
+            #[cfg(feature = "contacts")]
+            ops.extend(engine.contact_ops(status).await?);
+            ops.sort_by_key(|o| (o.seq, o.created_at));
             Ok(ops)
         })
     }
@@ -1248,6 +1247,10 @@ impl<F: ConnectorFactory> WriteService for Engine<F> {
         Box::pin(async move {
             #[cfg(feature = "calendar")]
             if let Some(dto) = engine.cal_op_dto(op_id.clone()).await? {
+                return Ok(dto);
+            }
+            #[cfg(feature = "contacts")]
+            if let Some(dto) = engine.contact_op_dto(op_id.clone()).await? {
                 return Ok(dto);
             }
             engine.op_dto(op_id).await
@@ -1261,6 +1264,10 @@ impl<F: ConnectorFactory> WriteService for Engine<F> {
             if let Some(dto) = engine.retry_cal_op(op_id.clone()).await? {
                 return Ok(dto);
             }
+            #[cfg(feature = "contacts")]
+            if let Some(dto) = engine.retry_contact_op(op_id.clone()).await? {
+                return Ok(dto);
+            }
             engine.retry_failed_op(op_id).await
         })
     }
@@ -1270,6 +1277,10 @@ impl<F: ConnectorFactory> WriteService for Engine<F> {
         Box::pin(async move {
             #[cfg(feature = "calendar")]
             if engine.discard_cal_op(op_id.clone()).await?.is_some() {
+                return Ok(());
+            }
+            #[cfg(feature = "contacts")]
+            if engine.discard_contact_op(op_id.clone()).await?.is_some() {
                 return Ok(());
             }
             engine.discard_op_id(op_id).await

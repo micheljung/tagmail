@@ -218,6 +218,16 @@ pub fn bindings() -> Result<BTreeMap<String, String>, ExportError> {
     file::<ContactSuggestionsDto>(&cfg, &mut files)?;
     file::<ContactsDto>(&cfg, &mut files)?;
     file::<NewContactDto>(&cfg, &mut files)?;
+    file::<ContactSyncStateDto>(&cfg, &mut files)?;
+    file::<ContactWriteDto>(&cfg, &mut files)?;
+    file::<ContactOpInfoDto>(&cfg, &mut files)?;
+    file::<AddressBookDto>(&cfg, &mut files)?;
+    file::<AddressBooksDto>(&cfg, &mut files)?;
+    file::<AddressBookPatchDto>(&cfg, &mut files)?;
+    file::<CarddavStatusDto>(&cfg, &mut files)?;
+    file::<CarddavSettingsDto>(&cfg, &mut files)?;
+    file::<CarddavSettingsInputDto>(&cfg, &mut files)?;
+    file::<CarddavDiscoveryDto>(&cfg, &mut files)?;
     files.insert(CSP_FILE.to_owned(), csp());
     let index: String = std::iter::once(INDEX_HEADER.to_owned())
         .chain(files.keys().map(|f| {

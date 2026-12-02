@@ -18,8 +18,8 @@ use crate::calendar_dto::{
     CalEventDto, CaldavSettingsDto, CalendarDto, CalendarTargetDto, EventInstanceDto,
     SchedulingDto, StoredEventDto,
 };
-use crate::contact_dto::{ContactDto, ContactImportResultDto, ContactPatchDto};
-use crate::contacts::{ContactInput, ContactPatched, Correspondent};
+use crate::contact_dto::{AddressBookDto, CarddavSettingsDto, ContactDto};
+use crate::contacts::{ContactSource, Correspondent};
 use crate::dto::{
     AccountDto, AccountStateDto, AccountTestDto, AddressDto, AuthMethod, ChangeDto, LabelDto,
     MailboxDto, TestStepDto, ThreadRowDto, TlsMode,
@@ -311,6 +311,27 @@ pub struct CalendarPatch {
     pub sort: Option<Option<i64>>,
 }
 
+/// A validated `PUT /api/accounts/{id}/carddav`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CarddavSettingsUpdate {
+    pub url: Option<String>,
+    pub username: Option<String>,
+    /// `None` keeps the stored password; ignored without `username`.
+    pub password: Option<Secret>,
+    pub allow_insecure: bool,
+    pub default_addressbook_href: Option<String>,
+}
+
+/// A validated `PATCH /api/addressbooks`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressBookPatch {
+    pub account: AccountId,
+    pub href: String,
+    pub visible: Option<bool>,
+    pub default: Option<bool>,
+    pub sort: Option<Option<i64>>,
+}
+
 /// A stored copy of an invitation's event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredCopy {
@@ -556,49 +577,82 @@ pub trait Store: Send + Sync + 'static {
         std::future::ready(Ok(InvitationContext::default()))
     }
 
-    /// Every contact, in no particular order.
+    /// Every contact as it shows (the cache with the queued writes
+    /// applied), in no particular order.
     fn contacts(&self) -> impl Future<Output = StoreResult<Vec<ContactDto>>> + Send {
         feature_disabled()
     }
 
+    /// Whether some account has a CardDAV address book home.
+    fn contacts_configured(&self) -> impl Future<Output = StoreResult<bool>> + Send {
+        feature_disabled()
+    }
+
+    /// `None` if it is not shown (unknown, or a queued delete hides it).
     fn contact(&self, id: i64) -> impl Future<Output = StoreResult<Option<ContactDto>>> + Send {
         let _ = id;
         feature_disabled()
     }
 
-    /// Saves a new contact under `contact.uid` or a new UID.
-    fn create_contact(
+    /// The contact `uid` in `account`'s address book `addressbook`, as it
+    /// shows.
+    fn contact_by_uid(
         &self,
-        contact: ContactInput,
-    ) -> impl Future<Output = StoreResult<ContactDto>> + Send {
-        let _ = contact;
+        account: AccountId,
+        addressbook: String,
+        uid: String,
+    ) -> impl Future<Output = StoreResult<Option<ContactDto>>> + Send {
+        let _ = (account, addressbook, uid);
         feature_disabled()
     }
 
-    /// Applies `patch` to the contact (not its UID) and validates the
-    /// result, reading and writing in one transaction.
-    fn patch_contact(
+    /// What an edit or delete of a cached contact is made over; `None`
+    /// when it is not shown or not on the server yet.
+    fn contact_source(
         &self,
         id: i64,
-        patch: ContactPatchDto,
-    ) -> impl Future<Output = StoreResult<ContactPatched>> + Send {
-        let _ = (id, patch);
-        feature_disabled()
-    }
-
-    /// `false` if it did not exist.
-    fn delete_contact(&self, id: i64) -> impl Future<Output = StoreResult<bool>> + Send {
+    ) -> impl Future<Output = StoreResult<Option<ContactSource>>> + Send {
         let _ = id;
         feature_disabled()
     }
 
-    /// Updates the contact with the same UID, else the first one sharing
-    /// an email, with the fields the card has; else creates one.
-    fn import_contacts(
+    /// The vCards of the contacts as they show, by name.
+    fn contact_vcards(&self) -> impl Future<Output = StoreResult<Vec<String>>> + Send {
+        feature_disabled()
+    }
+
+    /// Every account's address books with the owner's preferences.
+    fn addressbooks(&self) -> impl Future<Output = StoreResult<Vec<AddressBookDto>>> + Send {
+        feature_disabled()
+    }
+
+    /// `None` if the address book is not known.
+    fn update_addressbook(
         &self,
-        contacts: Vec<ContactInput>,
-    ) -> impl Future<Output = StoreResult<ContactImportResultDto>> + Send {
-        let _ = contacts;
+        patch: AddressBookPatch,
+    ) -> impl Future<Output = StoreResult<Option<AddressBookDto>>> + Send {
+        let _ = patch;
+        feature_disabled()
+    }
+
+    /// `None` if the account does not exist.
+    fn carddav_settings(
+        &self,
+        id: AccountId,
+    ) -> impl Future<Output = StoreResult<Option<CarddavSettingsDto>>> + Send {
+        let _ = id;
+        feature_disabled()
+    }
+
+    /// Replaces the settings, sealing a new password. A changed URL drops
+    /// what discovery found. `None` if the account does not exist or is
+    /// being deleted.
+    fn save_carddav_settings(
+        &self,
+        id: AccountId,
+        update: CarddavSettingsUpdate,
+    ) -> impl Future<Output = StoreResult<Option<CarddavSettingsDto>>> + Send {
+        let _ = (id, update);
         feature_disabled()
     }
 

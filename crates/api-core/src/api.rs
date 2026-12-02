@@ -29,6 +29,8 @@ pub const MIN_CLIENT: ApiVersion = ApiVersion { major: 1, minor: 0 };
 pub const FEATURES: &[&str] = &[
     #[cfg(feature = "calendar")]
     "calendar",
+    #[cfg(feature = "contacts")]
+    "contacts",
 ];
 
 /// Thread rows per `/api/threads` request (plan §3.11 pages of 100).
@@ -195,6 +197,7 @@ pub struct Api<S> {
     pub(crate) compose: Option<Arc<dyn crate::compose::Compose>>,
     pub(crate) writes: Option<Arc<dyn WriteService>>,
     pub(crate) calendar: Option<Arc<dyn crate::caldav::CalendarService>>,
+    pub(crate) contacts: Option<Arc<dyn crate::carddav::ContactService>>,
     /// URL signing keys and when they were read.
     pub(crate) keys: tokio::sync::Mutex<Option<(std::time::Instant, UrlKeys)>>,
     /// Render author `<style>` sheets and `class` attributes (B1).
@@ -212,6 +215,7 @@ impl<S: Store> Api<S> {
             compose: None,
             writes: None,
             calendar: None,
+            contacts: None,
             keys: tokio::sync::Mutex::new(None),
             author_css: false,
         }
@@ -335,6 +339,12 @@ impl<S: Store> Api<S> {
                 | RouteId::DeleteContact => {
                     self.contacts_route(id, &params, req.query, req.body).await
                 }
+                RouteId::CarddavSettings
+                | RouteId::UpdateCarddavSettings
+                | RouteId::DiscoverCarddav
+                | RouteId::ConfirmCarddavHost
+                | RouteId::AddressBooks
+                | RouteId::UpdateAddressBook => self.carddav_route(id, &params, req.body).await,
             },
             Err(Miss::MethodNotAllowed) => Ok(Response::error(
                 405,

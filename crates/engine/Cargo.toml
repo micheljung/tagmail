@@ -21,6 +21,8 @@ calendar = [
 caldav-tests = ["calendar", "tagmail-dav/caldav-tests"]
 # CardDAV contacts: discovery, sync and the contact write queue.
 contacts = [
+    "tagmail-api-core/contacts",
+    "tagmail-api-core/sqlite",
     "dep:rustls",
     "dep:tagmail-dav",
     "dep:url",

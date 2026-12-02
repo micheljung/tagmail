@@ -1,19 +1,25 @@
-//! The address book: validation of `/api/contacts` requests, list search
-//! and sorting, recipient suggestions, and vCard import and export.
+//! Contacts: validation of `/api/contacts` requests, list search and
+//! sorting, recipient suggestions, vCard import and export, and the
+//! writes, which are queued as contact ops for the engine to carry to the
+//! account's CardDAV server.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use tagmail_core::AccountId;
 use tagmail_core::vcard::{self, Card, Typed};
 
 use crate::api::{Api, Response, bad_request, invalid, query_param};
-use crate::compose::{parse_row_id, valid_address};
+use crate::carddav::{ContactService, ContactWrite, ContactWriteKind};
+use crate::compose::valid_address;
 use crate::contact_dto::{
-    ContactDto, ContactFieldDto, ContactImportDto, ContactPatchDto, ContactSourceDto,
-    ContactSuggestionDto, ContactSuggestionsDto, ContactsDto, NewContactDto,
+    AddressBookDto, ContactDto, ContactFieldDto, ContactImportDto, ContactImportResultDto,
+    ContactPatchDto, ContactSourceDto, ContactSuggestionDto, ContactSuggestionsDto,
+    ContactWriteDto, ContactsDto, NewContactDto,
 };
 use crate::routes::RouteId;
 use crate::store::{FeatureDisabled, Store, StoreError};
+use crate::writes::{Submitted, WriteError, valid_op_id, write_error};
 
 /// Emails, phones or addresses per contact.
 pub const MAX_FIELDS: usize = 50;
@@ -54,13 +60,16 @@ pub struct ContactInput {
     pub addresses: Vec<ContactFieldDto>,
 }
 
-/// What [`Store::patch_contact`] did.
-#[derive(Debug)]
-pub enum ContactPatched {
-    Updated(Box<ContactDto>),
-    NotFound,
-    /// The patched contact fails validation; the error response.
-    Invalid(Response),
+/// What an edit or delete of a cached contact is made over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContactSource {
+    /// The contact as it shows.
+    pub contact: ContactDto,
+    /// The vCard it shows: the newest queued write's, else the cached one.
+    pub vcard: String,
+    /// The cached copy's resource and ETag.
+    pub href: String,
+    pub etag: Option<String>,
 }
 
 /// An address from recent mail.
@@ -232,6 +241,9 @@ pub fn validate_contact(dto: NewContactDto) -> Result<ContactInput, Response> {
 pub fn patched(current: &ContactDto, patch: ContactPatchDto) -> NewContactDto {
     let keep = |new: Option<String>, old: &Option<String>| new.or_else(|| old.clone());
     NewContactDto {
+        op_id: None,
+        account_id: None,
+        addressbook_href: None,
         display_name: keep(patch.display_name, &current.display_name),
         given: keep(patch.given, &current.given),
         family: keep(patch.family, &current.family),
@@ -411,10 +423,12 @@ fn untyped(fields: Vec<Typed>) -> Vec<ContactFieldDto> {
         .collect()
 }
 
-pub fn contact_card(contact: &ContactDto) -> Card {
+/// The card holding `contact` under `uid`; `FN` is the name lists show.
+pub fn input_card(contact: &ContactInput, uid: &str) -> Card {
+    let name = contact.name();
     Card {
-        uid: Some(contact.uid.clone()),
-        formatted_name: Some(contact.name.clone()),
+        uid: Some(uid.to_owned()),
+        formatted_name: (!name.is_empty()).then_some(name),
         given: contact.given.clone(),
         family: contact.family.clone(),
         org: contact.org.clone(),
@@ -428,6 +442,116 @@ pub fn contact_card(contact: &ContactDto) -> Card {
     }
 }
 
+/// The fields of a shown contact as an input.
+fn shown_input(contact: &ContactDto) -> ContactInput {
+    ContactInput {
+        uid: Some(contact.uid.clone()),
+        display_name: contact.display_name.clone(),
+        given: contact.given.clone(),
+        family: contact.family.clone(),
+        org: contact.org.clone(),
+        title: contact.title.clone(),
+        notes: contact.notes.clone(),
+        birthday: contact.birthday.clone(),
+        favorite: contact.favorite,
+        emails: contact.emails.clone(),
+        phones: contact.phones.clone(),
+        addresses: contact.addresses.clone(),
+    }
+}
+
+/// The stored emails, then the card's that are new (compared
+/// case-insensitively), at most [`MAX_FIELDS`]: an import never loses an
+/// address the contact had.
+fn merged_emails(card: Vec<ContactFieldDto>, stored: &[ContactFieldDto]) -> Vec<ContactFieldDto> {
+    let mut seen: HashSet<String> = stored.iter().map(|e| e.value.to_lowercase()).collect();
+    let mut emails = stored.to_vec();
+    for email in card {
+        if emails.len() >= MAX_FIELDS {
+            break;
+        }
+        if seen.insert(email.value.to_lowercase()) {
+            emails.push(email);
+        }
+    }
+    emails
+}
+
+/// An imported card over a stored contact: what the card has replaces the
+/// stored value, except that emails are added to the stored ones; what it
+/// lacks stays, and so do `favorite` and the UID.
+fn merged(card: ContactInput, stored: &ContactInput) -> ContactInput {
+    let text = |new: Option<String>, old: &Option<String>| new.or_else(|| old.clone());
+    let list = |new: Vec<ContactFieldDto>, old: &Vec<ContactFieldDto>| {
+        if new.is_empty() { old.clone() } else { new }
+    };
+    ContactInput {
+        uid: stored.uid.clone(),
+        display_name: text(card.display_name, &stored.display_name),
+        given: text(card.given, &stored.given),
+        family: text(card.family, &stored.family),
+        org: text(card.org, &stored.org),
+        title: text(card.title, &stored.title),
+        notes: text(card.notes, &stored.notes),
+        birthday: text(card.birthday, &stored.birthday),
+        favorite: stored.favorite,
+        emails: merged_emails(card.emails, &stored.emails),
+        phones: list(card.phones, &stored.phones),
+        addresses: list(card.addresses, &stored.addresses),
+    }
+}
+
+/// Whether `contact` is the one an imported `card` updates: the same UID,
+/// else a shared email.
+fn same_uid(card: &ContactInput, contact: &ContactInput) -> bool {
+    card.uid.is_some() && card.uid == contact.uid
+}
+
+fn shares_email(card: &ContactInput, contact: &ContactInput) -> bool {
+    card.emails.iter().any(|e| {
+        contact
+            .emails
+            .iter()
+            .any(|c| c.value.eq_ignore_ascii_case(&e.value))
+    })
+}
+
+/// `n` random bytes as lower-case hex.
+fn random_hex(n: usize) -> String {
+    let mut bytes = vec![0u8; n];
+    getrandom::fill(&mut bytes).expect("the OS random source is available");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A random RFC 4122 version 4 UUID.
+fn new_uid() -> String {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).expect("the OS random source is available");
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
+/// The client's op id, checked, else a new one.
+fn op_id_of(op_id: Option<String>) -> Result<String, Response> {
+    match op_id {
+        Some(id) if valid_op_id(&id) => Ok(id),
+        Some(_) => Err(write_error(WriteError::invalid(
+            "opId",
+            "1 to 64 characters of letters, digits, '-', '_' or '.'",
+        ))),
+        None => Ok(format!("contact-{}", random_hex(16))),
+    }
+}
+
 /// A card as a validated contact; `None` when it has no name or email or
 /// fails validation. Invalid emails are dropped. `FN` becomes the display
 /// name only when it differs from the name the other fields give.
@@ -438,7 +562,6 @@ pub fn card_contact(card: Card) -> Option<ContactInput> {
         .filter(|e| valid_address(&e.value))
         .collect();
     let dto = NewContactDto {
-        display_name: None,
         given: card.given,
         family: card.family,
         org: card.org,
@@ -449,6 +572,7 @@ pub fn card_contact(card: Card) -> Option<ContactInput> {
         emails: Some(untyped(emails)),
         phones: Some(untyped(card.phones)),
         addresses: Some(untyped(card.addresses)),
+        ..NewContactDto::default()
     };
     let derived = contact_name(
         None,
@@ -480,8 +604,55 @@ fn no_contact() -> Response {
     Response::error(404, "not_found", "no such contact")
 }
 
+fn no_addressbook() -> Response {
+    Response::error(
+        409,
+        "no_addressbook",
+        "no writable address book; connect an address book first",
+    )
+}
+
+/// A contact id: a cached contact's, or the negative one of a new contact
+/// that is not on the server yet.
+fn parse_id(s: &str) -> Option<i64> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok().filter(|id| *id != 0)
+}
+
 fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
     serde_json::from_slice(body).map_err(|e| bad_request(format!("invalid JSON: {e}")))
+}
+
+/// The address book a new contact goes to: `href` of `account`; else the
+/// default of `account`, else its first writable one; else the first
+/// default of any account, else the first writable one.
+fn target_book(
+    books: &[AddressBookDto],
+    account: Option<i64>,
+    href: Option<String>,
+) -> Result<(AccountId, String), Response> {
+    let pick = |b: &AddressBookDto| (AccountId(b.account_id), b.href.clone());
+    match (account, href) {
+        (Some(account), Some(href)) => books
+            .iter()
+            .find(|b| b.account_id == account && b.href == href && b.writable)
+            .map(pick)
+            .ok_or_else(|| invalid("addressbookHref", "no writable address book of the account")),
+        (None, Some(_)) => Err(invalid("accountId", "give accountId with addressbookHref")),
+        (account, None) => {
+            let mut of = books
+                .iter()
+                .filter(|b| b.writable && account.is_none_or(|a| b.account_id == a));
+            let first = of.clone().next();
+            of.find(|b| b.is_default)
+                .or(first)
+                .map(pick)
+                .ok_or_else(no_addressbook)
+        }
+    }
 }
 
 type Served = Result<Response, StoreError>;
@@ -499,7 +670,7 @@ impl<S: Store> Api<S> {
             RouteId::CreateContact => self.create_contact(body).await,
             RouteId::Contact => self.get_contact(params[0]).await,
             RouteId::UpdateContact => self.update_contact(params[0], body).await,
-            RouteId::DeleteContact => self.delete_contact(params[0]).await,
+            RouteId::DeleteContact => self.delete_contact(params[0], query).await,
             RouteId::SuggestContacts => self.suggest_contacts(query).await,
             RouteId::ImportContacts => self.import_contacts(body).await,
             RouteId::ExportContacts => self.export_contacts().await,
@@ -523,22 +694,18 @@ impl<S: Store> Api<S> {
             )));
         }
         let contacts = search(self.store.contacts().await?, &q);
-        Ok(Response::json(200, &ContactsDto { contacts }))
-    }
-
-    async fn create_contact(&self, body: &[u8]) -> Served {
-        let contact = match parse(body).and_then(validate_contact) {
-            Ok(contact) => contact,
-            Err(resp) => return Ok(resp),
-        };
+        let configured = self.store.contacts_configured().await?;
         Ok(Response::json(
-            201,
-            &self.store.create_contact(contact).await?,
+            200,
+            &ContactsDto {
+                contacts,
+                configured,
+            },
         ))
     }
 
     async fn get_contact(&self, id: &str) -> Served {
-        let Some(id) = parse_row_id(id) else {
+        let Some(id) = parse_id(id) else {
             return Ok(no_contact());
         };
         Ok(match self.store.contact(id).await? {
@@ -547,30 +714,176 @@ impl<S: Store> Api<S> {
         })
     }
 
-    async fn update_contact(&self, id: &str, body: &[u8]) -> Served {
-        let Some(id) = parse_row_id(id) else {
-            return Ok(no_contact());
+    /// The answer to an op id sent before: the op and its contact now.
+    async fn replay(
+        &self,
+        service: &dyn ContactService,
+        op_id: &str,
+    ) -> Result<Option<Response>, StoreError> {
+        let op = match service.existing(op_id.to_owned()).await {
+            Ok(Some(op)) => op,
+            Ok(None) => return Ok(None),
+            Err(e) => return Ok(Some(write_error(e))),
         };
-        let patch: ContactPatchDto = match parse(body) {
+        Ok(Some(self.written(200, op).await?))
+    }
+
+    /// `{op, contact}` with the contact `op` writes as it shows now.
+    async fn written(&self, status: u16, op: crate::ops_dto::OpDto) -> Served {
+        let contact = match &op.contact {
+            Some(info) if op.kind != crate::ops_dto::OpKindDto::ContactDelete => {
+                self.store
+                    .contact_by_uid(
+                        AccountId(op.account_id),
+                        info.addressbook_href.clone(),
+                        info.uid.clone(),
+                    )
+                    .await?
+            }
+            _ => None,
+        };
+        Ok(Response::json(status, &ContactWriteDto { op, contact }))
+    }
+
+    /// Queues one write; `202` with the op and the contact as it shows.
+    async fn queue(&self, service: &dyn ContactService, write: ContactWrite) -> Served {
+        let submitted = match service.submit(vec![write]).await {
+            Ok(mut submitted) => submitted.pop(),
+            Err(e) => return Ok(write_error(e)),
+        };
+        match submitted {
+            Some(Submitted::Created(op)) => self.written(202, op).await,
+            Some(Submitted::Existing(op)) => self.written(200, op).await,
+            None => Err("the contact service answered no op".into()),
+        }
+    }
+
+    async fn create_contact(&self, body: &[u8]) -> Served {
+        let service = match self.contact_service() {
+            Ok(s) => s,
+            Err(resp) => return Ok(resp),
+        };
+        let mut dto: NewContactDto = match parse(body) {
+            Ok(dto) => dto,
+            Err(resp) => return Ok(resp),
+        };
+        let op_id = match op_id_of(dto.op_id.take()) {
+            Ok(id) => id,
+            Err(resp) => return Ok(resp),
+        };
+        if let Some(resp) = self.replay(service, &op_id).await? {
+            return Ok(resp);
+        }
+        let books = self.store.addressbooks().await?;
+        let (account, book) =
+            match target_book(&books, dto.account_id.take(), dto.addressbook_href.take()) {
+                Ok(target) => target,
+                Err(resp) => return Ok(resp),
+            };
+        let contact = match validate_contact(dto) {
+            Ok(contact) => contact,
+            Err(resp) => return Ok(resp),
+        };
+        let uid = new_uid();
+        let card = input_card(&contact, &uid);
+        let write = ContactWrite {
+            op_id,
+            account,
+            addressbook_href: book,
+            href: None,
+            uid,
+            kind: ContactWriteKind::Create,
+            vcard: Some(vcard::serialize(std::slice::from_ref(&card))),
+            base_vcard: None,
+            if_match: None,
+        };
+        self.queue(service, write).await
+    }
+
+    /// What an edit or delete of `id` is made over, or the error answer.
+    async fn source(&self, id: &str) -> Result<Result<ContactSource, Response>, StoreError> {
+        let Some(id) = parse_id(id) else {
+            return Ok(Err(no_contact()));
+        };
+        if id < 0 && self.store.contact(id).await?.is_some() {
+            return Ok(Err(Response::error(
+                409,
+                "pending",
+                "the contact is not on the server yet; try again when it is saved",
+            )));
+        }
+        Ok(self.store.contact_source(id).await?.ok_or_else(no_contact))
+    }
+
+    async fn update_contact(&self, id: &str, body: &[u8]) -> Served {
+        let service = match self.contact_service() {
+            Ok(s) => s,
+            Err(resp) => return Ok(resp),
+        };
+        let mut patch: ContactPatchDto = match parse(body) {
             Ok(patch) => patch,
             Err(resp) => return Ok(resp),
         };
-        Ok(match self.store.patch_contact(id, patch).await? {
-            ContactPatched::Updated(contact) => Response::json(200, &contact),
-            ContactPatched::NotFound => no_contact(),
-            ContactPatched::Invalid(resp) => resp,
-        })
+        let op_id = match op_id_of(patch.op_id.take()) {
+            Ok(id) => id,
+            Err(resp) => return Ok(resp),
+        };
+        if let Some(resp) = self.replay(service, &op_id).await? {
+            return Ok(resp);
+        }
+        let source = match self.source(id).await? {
+            Ok(source) => source,
+            Err(resp) => return Ok(resp),
+        };
+        let contact = match validate_contact(patched(&source.contact, patch)) {
+            Ok(contact) => contact,
+            Err(resp) => return Ok(resp),
+        };
+        let current = &source.contact;
+        let card = input_card(&contact, &current.uid);
+        let write = ContactWrite {
+            op_id,
+            account: AccountId(current.account_id),
+            addressbook_href: current.addressbook_href.clone(),
+            href: Some(source.href.clone()),
+            uid: current.uid.clone(),
+            kind: ContactWriteKind::Update,
+            vcard: Some(vcard::patch(&source.vcard, &card)),
+            base_vcard: Some(source.vcard),
+            if_match: source.etag,
+        };
+        self.queue(service, write).await
     }
 
-    async fn delete_contact(&self, id: &str) -> Served {
-        let Some(id) = parse_row_id(id) else {
-            return Ok(no_contact());
+    async fn delete_contact(&self, id: &str, query: &str) -> Served {
+        let service = match self.contact_service() {
+            Ok(s) => s,
+            Err(resp) => return Ok(resp),
         };
-        Ok(if self.store.delete_contact(id).await? {
-            Response::new(204, crate::api::JSON, Vec::new())
-        } else {
-            no_contact()
-        })
+        let op_id = match op_id_of(query_param(query, "opId")) {
+            Ok(id) => id,
+            Err(resp) => return Ok(resp),
+        };
+        if let Some(resp) = self.replay(service, &op_id).await? {
+            return Ok(resp);
+        }
+        let source = match self.source(id).await? {
+            Ok(source) => source,
+            Err(resp) => return Ok(resp),
+        };
+        let current = &source.contact;
+        let write = ContactWrite {
+            op_id,
+            account: AccountId(current.account_id),
+            addressbook_href: current.addressbook_href.clone(),
+            href: Some(source.href.clone()),
+            uid: current.uid.clone(),
+            kind: ContactWriteKind::Delete,
+            vcard: None,
+            base_vcard: Some(source.vcard),
+            if_match: source.etag,
+        };
+        self.queue(service, write).await
     }
 
     async fn suggest_contacts(&self, query: &str) -> Served {
@@ -594,6 +907,10 @@ impl<S: Store> Api<S> {
     }
 
     async fn import_contacts(&self, body: &[u8]) -> Served {
+        let service = match self.contact_service() {
+            Ok(s) => s,
+            Err(resp) => return Ok(resp),
+        };
         if body.len() > MAX_CONTACT_IMPORT {
             return Ok(Response::error(
                 413,
@@ -616,27 +933,142 @@ impl<S: Store> Api<S> {
             ));
         }
         let total = cards.len();
-        let contacts: Vec<ContactInput> = cards.into_iter().filter_map(card_contact).collect();
-        let invalid_cards = u32::try_from(total - contacts.len()).unwrap_or(u32::MAX);
-        let mut result = self.store.import_contacts(contacts).await?;
-        result.skipped += invalid_cards;
+        let inputs: Vec<ContactInput> = cards.into_iter().filter_map(card_contact).collect();
+        let mut result = ContactImportResultDto {
+            skipped: u32::try_from(total - inputs.len()).unwrap_or(u32::MAX),
+            ..ContactImportResultDto::default()
+        };
+        let mut cached: Vec<ContactDto> = self
+            .store
+            .contacts()
+            .await?
+            .into_iter()
+            .filter(|c| c.id > 0)
+            .collect();
+        cached.sort_by_key(|c| c.id);
+        let cached: Vec<(i64, ContactInput)> =
+            cached.iter().map(|c| (c.id, shown_input(c))).collect();
+        // (cached id, as stored, as imported), and new contacts.
+        let mut updates: Vec<(i64, ContactInput, ContactInput)> = Vec::new();
+        let mut creates: Vec<ContactInput> = Vec::new();
+        for card in inputs {
+            let pending = creates
+                .iter()
+                .position(|c| same_uid(&card, c) || shares_email(&card, c));
+            if let Some(i) = pending {
+                let now = merged(card, &creates[i]);
+                if now == creates[i] {
+                    result.skipped += 1;
+                } else {
+                    creates[i] = now;
+                    result.updated += 1;
+                }
+                continue;
+            }
+            let stored = cached
+                .iter()
+                .find(|(_, c)| same_uid(&card, c))
+                .or_else(|| cached.iter().find(|(_, c)| shares_email(&card, c)));
+            match stored {
+                Some((id, stored)) => {
+                    let at = match updates.iter().position(|(u, _, _)| u == id) {
+                        Some(at) => at,
+                        None => {
+                            updates.push((*id, stored.clone(), stored.clone()));
+                            updates.len() - 1
+                        }
+                    };
+                    let now = merged(card, &updates[at].2);
+                    if now == updates[at].2 {
+                        result.skipped += 1;
+                    } else {
+                        updates[at].2 = now;
+                        result.updated += 1;
+                    }
+                }
+                None => {
+                    let uid = card.uid.clone().unwrap_or_else(new_uid);
+                    creates.push(ContactInput {
+                        uid: Some(uid),
+                        ..card
+                    });
+                    result.created += 1;
+                }
+            }
+        }
+        let target = if creates.is_empty() {
+            None
+        } else {
+            let books = self.store.addressbooks().await?;
+            match target_book(&books, import.account_id, import.addressbook_href) {
+                Ok(target) => Some(target),
+                Err(resp) => return Ok(resp),
+            }
+        };
+        let mut writes = Vec::new();
+        for (id, stored, now) in updates {
+            if now == stored {
+                continue;
+            }
+            let Some(source) = self.store.contact_source(id).await? else {
+                continue;
+            };
+            let current = &source.contact;
+            let card = input_card(&now, &current.uid);
+            writes.push(ContactWrite {
+                op_id: format!("import-{}", random_hex(16)),
+                account: AccountId(current.account_id),
+                addressbook_href: current.addressbook_href.clone(),
+                href: Some(source.href.clone()),
+                uid: current.uid.clone(),
+                kind: ContactWriteKind::Update,
+                vcard: Some(vcard::patch(&source.vcard, &card)),
+                base_vcard: Some(source.vcard),
+                if_match: source.etag,
+            });
+        }
+        if let Some((account, book)) = target {
+            for contact in creates {
+                let uid = contact.uid.clone().unwrap_or_else(new_uid);
+                let card = input_card(&contact, &uid);
+                writes.push(ContactWrite {
+                    op_id: format!("import-{}", random_hex(16)),
+                    account,
+                    addressbook_href: book.clone(),
+                    href: None,
+                    uid,
+                    kind: ContactWriteKind::Create,
+                    vcard: Some(vcard::serialize(std::slice::from_ref(&card))),
+                    base_vcard: None,
+                    if_match: None,
+                });
+            }
+        }
+        result.queued = u32::try_from(writes.len()).unwrap_or(u32::MAX);
+        if !writes.is_empty()
+            && let Err(e) = service.submit(writes).await
+        {
+            return Ok(write_error(e));
+        }
         tracing::info!(
             created = result.created,
             updated = result.updated,
             skipped = result.skipped,
+            queued = result.queued,
             "contacts imported"
         );
         Ok(Response::json(200, &result))
     }
 
     async fn export_contacts(&self) -> Served {
-        let contacts = search(self.store.contacts().await?, "");
-        let cards: Vec<Card> = contacts.iter().map(contact_card).collect();
-        let mut resp = Response::new(
-            200,
-            "text/vcard; charset=utf-8",
-            vcard::serialize(&cards).into_bytes(),
-        );
+        let mut text = String::new();
+        for card in self.store.contact_vcards().await? {
+            text.push_str(&card);
+            if !card.ends_with('\n') {
+                text.push_str("\r\n");
+            }
+        }
+        let mut resp = Response::new(200, "text/vcard; charset=utf-8", text.into_bytes());
         resp.headers.push((
             "content-disposition",
             "attachment; filename=\"tagmail-contacts.vcf\"".to_owned(),
@@ -659,6 +1091,8 @@ mod tests {
     fn dto(id: i64, name: &str, emails: &[&str]) -> ContactDto {
         ContactDto {
             id,
+            account_id: 1,
+            addressbook_href: "/ab/".to_owned(),
             uid: format!("uid-{id}"),
             name: name.to_owned(),
             display_name: Some(name.to_owned()),
@@ -674,6 +1108,8 @@ mod tests {
             addresses: Vec::new(),
             created_at: 0,
             updated_at: 0,
+            sync_state: crate::contact_dto::ContactSyncStateDto::Synced,
+            op_id: None,
         }
     }
 
@@ -984,7 +1420,7 @@ mod tests {
             value: "+44".to_owned(),
             label: Some("cell".to_owned()),
         }];
-        let text = vcard::serialize(&[contact_card(&contact)]);
+        let text = vcard::serialize(&[input_card(&shown_input(&contact), &contact.uid)]);
         let input = card_contact(vcard::parse(&text).remove(0)).unwrap();
         assert_eq!(input.uid.as_deref(), Some("uid-7"));
         assert_eq!(input.display_name, None, "FN equal to the derived name");
@@ -996,7 +1432,7 @@ mod tests {
         let email_only = dto(8, "x@example.com", &["x@example.com"]);
         let mut email_only = email_only;
         email_only.display_name = None;
-        let text = vcard::serialize(&[contact_card(&email_only)]);
+        let text = vcard::serialize(&[input_card(&shown_input(&email_only), &email_only.uid)]);
         let input = card_contact(vcard::parse(&text).remove(0)).unwrap();
         assert_eq!(input.display_name, None);
     }
@@ -1012,5 +1448,77 @@ mod tests {
         let keeps = contacts.next().unwrap().unwrap();
         assert_eq!(keeps.display_name.as_deref(), Some("Keeps"));
         assert_eq!(keeps.emails, [field("ok@example.com")]);
+    }
+
+    #[test]
+    fn imports_merge_over_stored_contacts() {
+        let mut stored = shown_input(&dto(1, "Ada", &["ada@example.com"]));
+        stored.favorite = true;
+        stored.phones = vec![field("+1")];
+        let card = ContactInput {
+            uid: Some("other".to_owned()),
+            title: Some("Countess".to_owned()),
+            emails: vec![field("ADA@example.com"), field("lovelace@example.com")],
+            ..ContactInput::default()
+        };
+        assert!(shares_email(&card, &stored));
+        assert!(!same_uid(&card, &stored));
+        let now = merged(card, &stored);
+        assert_eq!(now.uid, stored.uid, "the UID stays");
+        assert!(now.favorite, "favorite stays");
+        assert_eq!(now.title.as_deref(), Some("Countess"));
+        assert_eq!(now.phones, stored.phones, "absent lists stay");
+        assert_eq!(
+            now.emails,
+            [field("ada@example.com"), field("lovelace@example.com")]
+        );
+    }
+
+    #[test]
+    fn new_uids_are_version_4_uuids_and_ids_parse_signed() {
+        let uid = new_uid();
+        assert_eq!(uid.len(), 36);
+        assert_eq!(&uid[14..15], "4");
+        assert_ne!(new_uid(), uid);
+        assert_eq!(parse_id("12"), Some(12));
+        assert_eq!(parse_id("-1700000000000"), Some(-1_700_000_000_000));
+        for bad in ["0", "-", "", "+1", "1a", "--1"] {
+            assert_eq!(parse_id(bad), None, "{bad}");
+        }
+        assert!(op_id_of(Some("bad id".to_owned())).is_err());
+        assert!(valid_op_id(&op_id_of(None).unwrap()));
+    }
+
+    #[test]
+    fn new_contacts_go_to_the_default_address_book() {
+        let book = |account: i64, href: &str, writable: bool, is_default: bool| AddressBookDto {
+            id: 0,
+            account_id: account,
+            href: href.to_owned(),
+            display_name: None,
+            visible: true,
+            sort: None,
+            writable,
+            is_default,
+        };
+        let books = [
+            book(1, "/ro/", false, false),
+            book(1, "/a/", true, false),
+            book(2, "/b/", true, true),
+            book(2, "/c/", true, false),
+        ];
+        let target = |a: Option<i64>, h: Option<&str>| {
+            target_book(&books, a, h.map(str::to_owned)).map_err(|r| r.status)
+        };
+        assert_eq!(target(None, None), Ok((AccountId(2), "/b/".to_owned())));
+        assert_eq!(target(Some(1), None), Ok((AccountId(1), "/a/".to_owned())));
+        assert_eq!(
+            target(Some(2), Some("/c/")),
+            Ok((AccountId(2), "/c/".to_owned()))
+        );
+        assert_eq!(target(Some(1), Some("/ro/")), Err(422));
+        assert_eq!(target(None, Some("/a/")), Err(422));
+        assert_eq!(target(Some(3), None), Err(409));
+        assert_eq!(target_book(&[], None, None).map_err(|r| r.status), Err(409));
     }
 }

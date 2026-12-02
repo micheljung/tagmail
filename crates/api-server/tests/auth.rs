@@ -199,6 +199,12 @@ fn the_route_table_covers_every_api_area() {
         "GET /api/contacts/{id}",
         "PATCH /api/contacts/{id}",
         "DELETE /api/contacts/{id}",
+        "GET /api/accounts/{id}/carddav",
+        "PUT /api/accounts/{id}/carddav",
+        "POST /api/accounts/{id}/carddav/discover",
+        "POST /api/accounts/{id}/carddav/confirm-host",
+        "GET /api/addressbooks",
+        "PATCH /api/addressbooks",
     ] {
         assert!(
             routes.iter().any(|r| r == expected),

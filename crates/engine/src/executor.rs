@@ -121,6 +121,7 @@ impl Stored {
             created_at: self.created_at,
             domain: tagmail_api_core::ops_dto::OpDomainDto::Mail,
             calendar: None,
+            contact: None,
         }
     }
 }

@@ -6,10 +6,13 @@ pub mod api;
 pub mod auth_dto;
 pub mod caldav;
 pub mod calendar_dto;
+pub mod carddav;
 pub mod compose;
 pub mod compose_dto;
 pub mod contact_dto;
 pub mod contacts;
+#[cfg(any(feature = "calendar", feature = "contacts"))]
+mod dav_input;
 pub mod desktop_dto;
 pub mod dto;
 #[cfg(feature = "calendar")]
@@ -30,7 +33,7 @@ pub mod signing;
 #[cfg(feature = "sqlite")]
 mod sqlite_calendar;
 #[cfg(feature = "sqlite")]
-mod sqlite_contacts;
+pub mod sqlite_contacts;
 #[cfg(feature = "sqlite")]
 pub mod sqlite_store;
 pub mod store;
@@ -39,11 +42,13 @@ pub mod writes;
 
 pub use api::{API_VERSION, Api, Method, PARTIAL_HEADER, Request, Response, offline_error};
 pub use caldav::{CalAction, CalRequest, CalendarError, CalendarService};
+pub use carddav::{CarddavError, ContactService, ContactWrite, ContactWriteKind};
 pub use events::{Arrival, ChangeFeed, Event, EventSession, EventSource, OpenError, ReminderPush};
 pub use store::{
-    AccountPatch, AccountRegistry, AccountSummary, BoxFuture, CaldavSettingsUpdate, CalendarPatch,
-    ChangePage, FeatureDisabled, FetchRawError, ImageProxy, InvitationContext, MarkDeleting,
-    MessageRecord, NewAccount, ProxiedImage, ProxyError, RuntimeStatus, Secret, Store, StoreError,
-    StoreResult, StoredCopy, ThreadDetail, ThreadRows, View, ViewError, ViewIndex,
+    AccountPatch, AccountRegistry, AccountSummary, AddressBookPatch, BoxFuture,
+    CaldavSettingsUpdate, CalendarPatch, CarddavSettingsUpdate, ChangePage, FeatureDisabled,
+    FetchRawError, ImageProxy, InvitationContext, MarkDeleting, MessageRecord, NewAccount,
+    ProxiedImage, ProxyError, RuntimeStatus, Secret, Store, StoreError, StoreResult, StoredCopy,
+    ThreadDetail, ThreadRows, View, ViewError, ViewIndex,
 };
 pub use writes::{OpMailbox, OpRequest, Submitted, WriteError, WriteResult, WriteService};

@@ -201,6 +201,7 @@ async fn a_server_op_change_settles_the_intent() {
         created_at: now(),
         domain: tagmail_api_core::ops_dto::OpDomainDto::Mail,
         calendar: None,
+        contact: None,
     };
     let payload = serde_json::to_string(&done).unwrap();
     f.server

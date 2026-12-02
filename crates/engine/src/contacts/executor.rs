@@ -12,12 +12,12 @@
 //! conflict until it is retried or discarded. A delete uses `If-Match`
 //! too, and goes ahead over a server copy that changed nothing modelled.
 
+use tagmail_api_core::sqlite_contacts;
 use tagmail_core::ops::OpState;
 use tagmail_core::vcard::{self, Card};
 use tagmail_dav::{DavError, PutCondition, Resource};
 use tagmail_store::carddav::{self, ContactOp, ContactOpKind};
 use tagmail_store::contacts;
-use tagmail_store::{ChangeOp, Entity, NewChange, changes};
 use url::Url;
 
 use super::sync::{self, Removing, href, parse};
@@ -147,7 +147,10 @@ impl Exec<'_> {
             };
             match card {
                 Some(card) => {
-                    contacts::put_contact(tx, book.id, &card, now_secs(), |_| None)?;
+                    // The op's own change follows with its final state.
+                    contacts::put_contact(tx, book.id, &card, now_secs(), |row| {
+                        sqlite_contacts::payload(row, &[])
+                    })?;
                 }
                 None => {
                     contacts::delete_contacts(tx, book.id, &[key])?;
@@ -443,30 +446,12 @@ pub(crate) async fn publish_head(stores: &Stores) {
     }
 }
 
-/// Publishes the op's state as a `contact_op` change.
+/// Publishes the op's state as a `contact_op` change, with the `contact`
+/// changes of the contact it writes.
 pub(crate) async fn emit(stores: &Stores, op: &ContactOp) {
-    let change = NewChange {
-        entity: Entity::ContactOp,
-        entity_id: op.seq,
-        op: ChangeOp::Upsert,
-        payload: Some(
-            serde_json::json!({
-                "opId": op.op_id,
-                "accountId": op.account.0,
-                "uid": op.uid,
-                "state": op.state.as_str(),
-                "error": op.error,
-            })
-            .to_string(),
-        ),
-    };
-    let written = stores
-        .cache
-        .write(move |tx| changes::append(tx, &change))
-        .await;
-    match written {
-        Ok(_) => publish_head(stores).await,
-        Err(e) => tracing::warn!(error = %e, "cannot publish a contact op change"),
+    match sqlite_contacts::log_ops(&stores.config, &stores.cache, vec![op.clone()]).await {
+        Ok(head) => stores.feed.publish(head),
+        Err(e) => tracing::warn!(op = %op.op_id, error = %e, "cannot publish a contact op change"),
     }
 }
 

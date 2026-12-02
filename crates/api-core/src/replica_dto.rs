@@ -590,6 +590,7 @@ mod tests {
             created_at: 5,
             domain: crate::ops_dto::OpDomainDto::Mail,
             calendar: None,
+            contact: None,
         });
         let attachment = AttachmentDto {
             id: "3".into(),

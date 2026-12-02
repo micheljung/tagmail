@@ -17,7 +17,7 @@ workspace = true
 [features]
 default = ["calendar", "contacts"]
 calendar = ["tagmail-api-core/calendar", "tagmail-engine/calendar"]
-contacts = ["tagmail-engine/contacts"]
+contacts = ["tagmail-api-core/contacts", "tagmail-engine/contacts"]
 
 [dependencies]
 aes-gcm.workspace = true

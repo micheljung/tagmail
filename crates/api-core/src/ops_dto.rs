@@ -49,9 +49,16 @@ pub enum OpKindDto {
     CalDelete,
     #[serde(rename = "cal.move")]
     CalMove,
+    /// Contact ops (`domain: "contact"`), queued by `/api/contacts`.
+    #[serde(rename = "contact.create")]
+    ContactCreate,
+    #[serde(rename = "contact.update")]
+    ContactUpdate,
+    #[serde(rename = "contact.delete")]
+    ContactDelete,
 }
 
-/// A calendar kind, which is no mail op.
+/// A calendar or contact kind, which is no mail op.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotAMailOp;
 
@@ -77,7 +84,10 @@ impl TryFrom<OpKindDto> for OpKind {
             | OpKindDto::CalApply
             | OpKindDto::CalPut
             | OpKindDto::CalDelete
-            | OpKindDto::CalMove => return Err(NotAMailOp),
+            | OpKindDto::CalMove
+            | OpKindDto::ContactCreate
+            | OpKindDto::ContactUpdate
+            | OpKindDto::ContactDelete => return Err(NotAMailOp),
         })
     }
 }
@@ -165,13 +175,15 @@ impl From<OpState> for OpStatusDto {
     }
 }
 
-/// Which queue an op is in: mail ops act on IMAP, calendar ops on CalDAV.
+/// Which queue an op is in: mail ops act on IMAP, calendar ops on CalDAV,
+/// contact ops on CardDAV.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 pub enum OpDomainDto {
     #[default]
     Mail,
     Cal,
+    Contact,
 }
 
 /// Why a calendar op failed without retrying by itself.
@@ -216,9 +228,22 @@ pub struct CalOpInfoDto {
     pub retry_only: bool,
 }
 
+/// What a contact op (`domain: "contact"`) writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ContactOpInfoDto {
+    pub addressbook_href: String,
+    pub uid: String,
+    /// The contact's name as the op writes it (as it was, for a delete).
+    pub name: Option<String>,
+    /// The server copy changed in a way the edit could not merge.
+    pub conflict: bool,
+}
+
 /// One op; also the payload of `op` change events (whose id is the op's
-/// numeric `seq`) and, for calendar ops, of `cal_op` change events. Done
-/// ops are not listed but stay readable by id.
+/// numeric `seq`) and, for calendar and contact ops, of `cal_op` and
+/// `contact_op` change events. Done ops are not listed but stay readable
+/// by id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct OpDto {
@@ -244,6 +269,9 @@ pub struct OpDto {
     /// Set for calendar ops only.
     #[serde(default)]
     pub calendar: Option<CalOpInfoDto>,
+    /// Set for contact ops only.
+    #[serde(default)]
+    pub contact: Option<ContactOpInfoDto>,
 }
 
 /// `GET /api/ops?status=`.
