@@ -81,11 +81,12 @@
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <nav class="list" aria-label="Contact list" bind:this={list} {onkeydown}>
-	{#if shown.length === 0}
-		<p class="none" role="status">
+	<!-- Mounted throughout, so screen readers announce when the text appears. -->
+	<p class="none" role="status">
+		{#if shown.length === 0}
 			{favoritesOnly && !query.trim() ? 'No favorites yet' : `No contacts match “${query.trim()}”`}
-		</p>
-	{/if}
+		{/if}
+	</p>
 	{#if grouped.favorites.length > 0}
 		<section aria-labelledby="letter-favorites">
 			<h2 id="letter-favorites"><Icon name="star" size={13} filled />Favorites</h2>
@@ -190,6 +191,10 @@
 	.fav {
 		flex: none;
 		color: var(--star);
+	}
+
+	.none:empty {
+		display: none;
 	}
 
 	.none {
