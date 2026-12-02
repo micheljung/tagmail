@@ -122,7 +122,8 @@ export function startCalOp(ctx: WriteContext, input: NewCalOp): OpDto {
 		mailboxId: null,
 		createdAt: Math.floor(Date.now() / 1000),
 		domain: 'cal',
-		calendar: info
+		calendar: info,
+		contact: null
 	};
 	const op: CalOp = { dto, onDone: input.onDone };
 	ops.set(dto.opId, op);
