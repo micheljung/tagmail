@@ -100,9 +100,23 @@ impl ContactInput {
     }
 }
 
-fn printable(s: &str, newlines: bool) -> bool {
-    s.chars()
-        .all(|c| !c.is_control() || (newlines && c == '\n'))
+/// Zero-width and bidi control characters: they can make a name or an
+/// address look like another one.
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
+/// No control characters. Multi-line text (notes, addresses) may hold
+/// newlines and invisible characters, which emoji sequences use; one-line
+/// text (names, labels, emails, phones) may not.
+fn printable(s: &str, multiline: bool) -> bool {
+    s.chars().all(|c| {
+        if multiline {
+            !c.is_control() || c == '\n'
+        } else {
+            !c.is_control() && !invisible(c)
+        }
+    })
 }
 
 /// Trimmed; empty is `None`.
@@ -825,6 +839,54 @@ mod tests {
                 },
                 "birthday",
             ),
+            (
+                NewContactDto {
+                    given: Some("A".to_owned()),
+                    birthday: Some("2023-02-29".to_owned()),
+                    ..NewContactDto::default()
+                },
+                "birthday",
+            ),
+            (
+                NewContactDto {
+                    family: Some("Evil\u{202E}gpj.exe".to_owned()),
+                    ..NewContactDto::default()
+                },
+                "family",
+            ),
+            (
+                NewContactDto {
+                    display_name: Some("Zero\u{200B}Width".to_owned()),
+                    ..NewContactDto::default()
+                },
+                "displayName",
+            ),
+            (
+                NewContactDto {
+                    emails: Some(vec![field("a\u{2066}@example.com")]),
+                    ..NewContactDto::default()
+                },
+                "emails",
+            ),
+            (
+                NewContactDto {
+                    given: Some("A".to_owned()),
+                    emails: Some(vec![ContactFieldDto {
+                        value: "a@example.com".to_owned(),
+                        label: Some("\u{FEFF}work".to_owned()),
+                    }]),
+                    ..NewContactDto::default()
+                },
+                "emails",
+            ),
+            (
+                NewContactDto {
+                    given: Some("A".to_owned()),
+                    phones: Some(vec![field("+41\u{200E}44")]),
+                    ..NewContactDto::default()
+                },
+                "phones",
+            ),
         ];
         for (dto, want) in cases {
             assert_eq!(
@@ -833,6 +895,18 @@ mod tests {
                 "{dto:?}"
             );
         }
+    }
+
+    #[test]
+    fn notes_keep_emoji_sequences() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let contact = validate_contact(NewContactDto {
+            given: Some("A".to_owned()),
+            notes: Some(format!("family {family}")),
+            ..NewContactDto::default()
+        })
+        .unwrap();
+        assert_eq!(contact.notes, Some(format!("family {family}")));
     }
 
     #[test]
