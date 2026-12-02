@@ -3,8 +3,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use tagmail_core::ops::{DRAFTS_NAMES, JUNK_NAMES, TRASH_NAMES, folder_named};
+use tagmail_core::{Flags, SpecialUse};
 use tagmail_store::contacts::{self, ContactData, ContactField, ContactRow};
 use tagmail_store::rusqlite::Connection;
+use tagmail_store::search::delimiter_char;
 
 use crate::contact_dto::{ContactDto, ContactFieldDto, ContactImportResultDto, ContactPatchDto};
 use crate::contacts::{
@@ -201,17 +204,59 @@ pub(crate) fn own_addresses(conn: &Connection) -> tagmail_store::Result<HashSet<
 
 /// From, To and Cc of the newest `window` messages (by row id, a proxy for
 /// arrival that needs no extra index), aggregated per address.
+/// Ids of Junk, Trash and Drafts mailboxes: by special use, else by name
+/// as search finds Trash and Junk.
+fn unsuggested_mailboxes(conn: &Connection) -> tagmail_store::Result<Vec<i64>> {
+    let mut stmt = conn.prepare_cached("SELECT id, name, delimiter, special_use FROM mailbox")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    let mut ids = Vec::new();
+    for row in rows {
+        let (id, name, delimiter, special) = row?;
+        let skip = match special.and_then(|s| s.parse::<SpecialUse>().ok()) {
+            Some(u) => matches!(u, SpecialUse::Junk | SpecialUse::Trash | SpecialUse::Drafts),
+            None => [JUNK_NAMES, TRASH_NAMES, DRAFTS_NAMES].iter().any(|names| {
+                folder_named(
+                    names,
+                    [(name.as_str(), delimiter_char(delimiter.as_deref()))],
+                )
+                .is_some()
+            }),
+        };
+        if skip {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
 pub(crate) fn correspondents(
     conn: &Connection,
     window: usize,
     own: &HashSet<String>,
 ) -> tagmail_store::Result<Vec<Correspondent>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT date, from_json, to_json, cc_json FROM message \
-         WHERE tombstoned_at IS NULL ORDER BY id DESC LIMIT ?1",
-    )?;
+    let skipped = unsuggested_mailboxes(conn)?
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    // Messages in Junk, Trash or Drafts, or flagged \Draft, do not count.
+    let mut stmt = conn.prepare(&format!(
+        "SELECT date, from_json, to_json, cc_json FROM message m \
+         WHERE tombstoned_at IS NULL AND NOT EXISTS (\
+             SELECT 1 FROM location l WHERE l.message_id = m.id \
+             AND (l.mailbox_id IN ({skipped}) OR l.flags & ?2 != 0)) \
+         ORDER BY id DESC LIMIT ?1"
+    ))?;
     let window = i64::try_from(window).unwrap_or(i64::MAX);
-    let rows = stmt.query_map([window], |r| {
+    let draft = i64::from(Flags::DRAFT.bits());
+    let rows = stmt.query_map([window, draft], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             [

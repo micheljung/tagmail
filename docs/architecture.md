@@ -190,10 +190,14 @@ too.
 
 Contacts (`/api/contacts`) are the owner's address book. Recipient
 suggestions merge contacts with frequent correspondents from the From,
-To and Cc of the newest 5,000 cached messages (the owner's own addresses
-left out); those correspondents are not stored. Import and export use
-vCard (`.vcf`, written as 3.0). The desktop replica does not hold
-contacts: their routes go to the server.
+To and Cc of the newest 5,000 cached messages outside Junk, Trash and
+drafts (the owner's own addresses left out); those correspondents are
+not stored. Import and export use vCard (`.vcf`, written as 3.0). An
+imported card updates the contact with the same UID, else the first
+contact sharing one of its emails, else becomes a new contact. An update
+keeps the contact's emails and adds the card's new ones; other fields
+the card has replace the stored ones, and `favorite` stays. The desktop
+replica does not hold contacts: their routes go to the server.
 
 The web app loads the address book on first use and names known
 addresses in conversation lists, messages and invitations from it; it

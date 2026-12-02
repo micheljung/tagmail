@@ -26,7 +26,7 @@ const INBOX: &str = "INBOX";
 pub const TRASH_NAMES: &[&str] = &["Trash", "Deleted Items", "Deleted Messages"];
 pub const JUNK_NAMES: &[&str] = &["Junk", "Spam", "Junk E-mail"];
 const SENT_NAMES: &[&str] = &["Sent", "Sent Items", "Sent Messages"];
-const DRAFTS_NAMES: &[&str] = &["Drafts"];
+pub const DRAFTS_NAMES: &[&str] = &["Drafts"];
 const ALL_NAMES: &[&str] = &["All Mail"];
 /// Folders other clients keep for themselves (Horde's and Thunderbird's
 /// message templates), hidden unless asked for.

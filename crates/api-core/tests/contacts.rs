@@ -453,3 +453,48 @@ async fn concurrent_patches_keep_every_change_and_log_the_last_state() {
         "the last logged change is the stored state"
     );
 }
+
+#[tokio::test]
+async fn junk_trash_and_drafts_do_not_feed_suggestions() {
+    let dir = TempDir::new().unwrap();
+    let api = api(&dir).await;
+    api.store()
+        .cache()
+        .write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO mailbox (id, account_id, name, delimiter, special_use, uidvalidity) \
+                 VALUES (1, 1, 'INBOX', '.', NULL, 1), (2, 1, 'Spam', '.', '\\Junk', 1), \
+                 (3, 1, 'INBOX.Trash', '.', NULL, 1), (4, 1, 'Entwürfe', '.', '\\Drafts', 1);",
+            )?;
+            let mut message = tx.prepare(
+                "INSERT INTO message (id, account_id, email_id, date, from_json) \
+                 VALUES (?1, 1, ?1, 0, ?2)",
+            )?;
+            let mut location = tx.prepare(
+                "INSERT INTO location (mailbox_id, uid, message_id, flags) VALUES (?1, ?2, ?2, ?3)",
+            )?;
+            for (id, mailbox, flags, from) in [
+                (1, 1, 0, "inbox"),
+                (2, 2, 0, "junk"),
+                (3, 3, 0, "trash"),
+                (4, 4, 0, "drafts"),
+                (5, 1, 8, "flagged-draft"),
+            ] {
+                let from = format!(r#"[{{"email":"{from}@example.com"}}]"#);
+                message.execute(tagmail_store::rusqlite::params![id, from])?;
+                location.execute(tagmail_store::rusqlite::params![mailbox, id, flags])?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let resp = call(&api, Method::Get, "/api/contacts/suggest", Value::Null).await;
+    let got = json_of(&resp);
+    let emails: Vec<&str> = got["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["email"].as_str().unwrap())
+        .collect();
+    assert_eq!(emails, ["inbox@example.com"]);
+}
