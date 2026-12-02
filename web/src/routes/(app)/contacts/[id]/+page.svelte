@@ -3,9 +3,11 @@
 	import { page } from '$app/state';
 	import ContactDetail from '#lib/contacts/ContactDetail.svelte';
 	import ContactEditor from '#lib/contacts/ContactEditor.svelte';
-	import { formOf, newContactCopy, patchOf, type ContactForm } from '#lib/contacts/contacts.ts';
+	import { formOf, patchOf, type ContactForm } from '#lib/contacts/contacts.ts';
 	import { APP_NAME } from '#lib/document-title.ts';
 	import { contacts, toasts } from '#lib/stores/index.ts';
+	import { TOAST_MS } from '#lib/stores/toasts.svelte.ts';
+	import type { ContactDto } from '@tagmail/api-types';
 	import { errorText } from '#lib/ui/errors.ts';
 	import { tick } from 'svelte';
 
@@ -14,6 +16,8 @@
 	const editing = $derived(page.url.searchParams.has('edit'));
 
 	let form = $state<ContactForm | null>(null);
+	/** The contact as the form was filled from it: only what the player changed since is sent. */
+	let base: ContactDto | null = null;
 	/** The contact and mode `form` was filled for; live updates must not reset typing. */
 	let formFor = $state<string | null>(null);
 
@@ -25,6 +29,7 @@
 		}
 		if (!contact || formFor === key) return;
 		form = formOf(contact);
+		base = contact;
 		formFor = key;
 	});
 
@@ -43,8 +48,8 @@
 	}
 
 	async function save() {
-		if (!contact || !form) return;
-		const change = patchOf(form, contact);
+		if (!contact || !form || !base) return;
+		const change = patchOf(form, base);
 		if (Object.keys(change).length > 0) await contacts.update(contact.id, change);
 		toasts.show(`Saved ${contacts.get(contact.id)?.name ?? contact.name}`);
 		setEditing(false);
@@ -60,27 +65,24 @@
 	async function remove() {
 		if (!contact) return;
 		const gone = contact;
-		try {
-			await contacts.remove(gone.id);
-		} catch (e) {
-			toasts.show(`Couldn't delete ${gone.name}: ${errorText(e)}`, { tone: 'error' });
-			return;
-		}
+		const undo = contacts.removeLater(gone.id, TOAST_MS, (e) =>
+			toasts.show(`Couldn't delete ${gone.name}: ${errorText(e)}`, { tone: 'error' })
+		);
 		await goto('/contacts', { replace: true });
 		toasts.show(`Deleted ${gone.name}`, {
 			key: `contact-deleted-${gone.id}`,
-			actions: [{ label: 'Undo', run: () => void restore(gone) }]
+			duration: TOAST_MS,
+			actions: [
+				{
+					label: 'Undo',
+					run: () => {
+						undo();
+						toasts.show(`Restored ${gone.name}`, { key: `contact-deleted-${gone.id}` });
+						void goto(`/contacts/${gone.id}`);
+					}
+				}
+			]
 		});
-	}
-
-	async function restore(gone: NonNullable<typeof contact>) {
-		try {
-			const back = await contacts.create(newContactCopy(gone));
-			toasts.show(`Restored ${back.name}`, { key: `contact-deleted-${gone.id}` });
-			await goto(`/contacts/${back.id}`);
-		} catch (e) {
-			toasts.show(`Couldn't restore ${gone.name}: ${errorText(e)}`, { tone: 'error' });
-		}
 	}
 </script>
 

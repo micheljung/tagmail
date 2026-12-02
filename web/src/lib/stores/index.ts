@@ -20,7 +20,6 @@ export {
 	type AccountNotice,
 	type BannerCode
 } from './accounts.svelte';
-export { ContactsStore } from './contacts.svelte';
 export { parseCursor, type Cursor } from './cursor';
 export { EventHub, type ChangeListener } from './events.svelte';
 export {
