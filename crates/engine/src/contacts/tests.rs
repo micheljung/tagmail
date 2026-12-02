@@ -835,3 +835,187 @@ async fn contact_ops_are_listed_retried_and_discarded_beside_mail_ops() {
         "the pending contact goes with its op"
     );
 }
+
+#[tokio::test]
+async fn a_retried_conflict_keeps_the_servers_other_changes() {
+    use tagmail_api_core::WriteService;
+
+    let f = fixture().await;
+    let base = vcard("ada", "Lovelace", "ada@example.com");
+    f.dav.put("ada.vcf", "\"1\"", &base);
+    f.configured().await;
+    let mut ours = vcard::parse(&base).remove(0);
+    ours.title = Some("Countess".into());
+    f.submit(ContactOp {
+        href: Some(format!("{BOOK}ada.vcf")),
+        vcard: Some(vcard::patch(&base, &ours)),
+        base_vcard: Some(base.clone()),
+        if_match: Some("\"1\"".into()),
+        ..op("u1", "ada", ContactOpKind::Update)
+    })
+    .await;
+    // The server changed the same field, and a phone.
+    let theirs = base.replace("END:VCARD", "TITLE:Mathematician\r\nTEL:+44 1\r\nEND:VCARD");
+    f.dav.rewrite_before_next_put("ada.vcf", &theirs);
+    f.run_ops().await;
+    assert_eq!(f.op("u1").await.error.as_deref(), Some(executor::CONFLICT));
+
+    f.engine.retry_op("u1".into()).await.unwrap();
+    let retried = f.op("u1").await;
+    assert_eq!(retried.base_vcard.as_deref(), Some(theirs.as_str()));
+    // Before the retry lands the server changes once more: the 412 merges
+    // over it without reverting the earlier server edit.
+    let later = theirs.replace("END:VCARD", "NOTE:later\r\nEND:VCARD");
+    f.dav.rewrite_before_next_put("ada.vcf", &later);
+    f.run_ops().await;
+    assert_eq!(f.op("u1").await.state, OpState::Done);
+    let stored = f.dav.resource("ada.vcf").unwrap().1;
+    for kept in [
+        "TITLE:Countess",
+        "TEL:+44 1",
+        "NOTE:later",
+        "PHOTO;ENCODING=b;TYPE=JPEG:AAAA",
+        "item1.X-ABLabel:Club",
+    ] {
+        assert!(stored.contains(kept), "lost {kept:?}: {stored}");
+    }
+    assert!(!stored.contains("Mathematician"), "{stored}");
+}
+
+#[tokio::test]
+async fn an_update_without_an_etag_merges_over_the_server_copy() {
+    let f = fixture().await;
+    let base = vcard("ada", "Lovelace", "ada@example.com");
+    f.dav.put("ada.vcf", "\"1\"", &base);
+    f.configured().await;
+    let theirs = base.replace("END:VCARD", "TEL:+44 1\r\nEND:VCARD");
+    f.dav.put("ada.vcf", "\"2\"", &theirs);
+    let mut ours = vcard::parse(&base).remove(0);
+    ours.title = Some("Countess".into());
+    f.submit(ContactOp {
+        href: Some(format!("{BOOK}ada.vcf")),
+        vcard: Some(vcard::patch(&base, &ours)),
+        base_vcard: Some(base.clone()),
+        if_match: None,
+        ..op("u1", "ada", ContactOpKind::Update)
+    })
+    .await;
+    f.dav.clear_calls();
+    f.run_ops().await;
+    assert_eq!(
+        f.dav.calls(),
+        [
+            "get:/ab/main/ada.vcf",
+            "put:/ab/main/ada.vcf if-match \"2\""
+        ]
+    );
+    let stored = f.dav.resource("ada.vcf").unwrap().1;
+    assert!(stored.contains("TITLE:Countess") && stored.contains("TEL:+44 1"));
+}
+
+#[tokio::test]
+async fn a_delete_over_a_changed_contact_keeps_the_server_copy() {
+    let f = fixture().await;
+    let base = vcard("ada", "Lovelace", "ada@example.com");
+    f.dav.put("ada.vcf", "\"1\"", &base);
+    f.configured().await;
+    let theirs = base.replace("END:VCARD", "TITLE:Mathematician\r\nEND:VCARD");
+    f.dav.put("ada.vcf", "\"2\"", &theirs);
+    f.submit(ContactOp {
+        href: Some(format!("{BOOK}ada.vcf")),
+        base_vcard: Some(base.clone()),
+        if_match: Some("\"1\"".into()),
+        ..op("d1", "ada", ContactOpKind::Delete)
+    })
+    .await;
+    f.run_ops().await;
+    let failed = f.op("d1").await;
+    assert_eq!(failed.error.as_deref(), Some(executor::CONFLICT));
+    assert_eq!(failed.conflict_vcard.as_deref(), Some(theirs.as_str()));
+    assert_eq!(failed.conflict_etag.as_deref(), Some("\"2\""));
+    assert!(f.dav.resource("ada.vcf").is_some());
+}
+
+#[tokio::test]
+async fn a_create_whose_uid_is_taken_is_not_retried() {
+    use tagmail_api_core::WriteService;
+
+    let f = fixture().await;
+    f.dav.put(
+        "dup.vcf",
+        "\"1\"",
+        &vcard("dup", "Other", "other@example.com"),
+    );
+    f.configured().await;
+    f.submit(ContactOp {
+        vcard: Some(vcard("dup", "Mine", "mine@example.com")),
+        ..op("c1", "dup", ContactOpKind::Create)
+    })
+    .await;
+    f.run_ops().await;
+    assert_eq!(f.op("c1").await.state, OpState::Failed);
+    assert!(matches!(
+        f.engine.retry_op("c1".into()).await,
+        Err(tagmail_api_core::WriteError::Conflict(_))
+    ));
+    assert_eq!(f.op("c1").await.state, OpState::Failed);
+    f.engine.discard_op("c1".into()).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unconfirmed_host_gets_no_login_and_keeps_the_cache() {
+    let f = fixture().await;
+    f.dav
+        .put("ada.vcf", "\"1\"", &vcard("ada", "Ada", "ada@example.com"));
+    f.configured().await;
+    f.stores
+        .config
+        .write(|tx| {
+            let mut c = carddav::load_carddav(tx, ACCOUNT)?.unwrap();
+            c.status = CarddavStatus::NeedsConfirmation;
+            c.pending_host = Some("evil.example".into());
+            carddav::save_carddav(tx, ACCOUNT, &c)
+        })
+        .await
+        .unwrap();
+    f.submit(ContactOp {
+        href: Some(format!("{BOOK}ada.vcf")),
+        base_vcard: Some(vcard("ada", "Ada", "ada@example.com")),
+        if_match: Some("\"1\"".into()),
+        ..op("d1", "ada", ContactOpKind::Delete)
+    })
+    .await;
+    let mut runner = sync::Runner {
+        stores: f.stores.clone(),
+        connector: Arc::new(f.connector.clone()),
+        removing: Removing::default(),
+        broken: BrokenReports::new(),
+    };
+    f.dav.clear_calls();
+    runner.poll().await;
+    assert!(f.dav.calls().is_empty(), "{:?}", f.dav.calls());
+    assert!(f.dav.logins().is_empty(), "{:?}", f.dav.logins());
+    let waiting = f.op("d1").await;
+    assert_eq!(waiting.state, OpState::Pending);
+    assert_eq!(waiting.attempts, 0, "waiting for the owner is no attempt");
+    assert!(waiting.next_at.is_some());
+    assert!(f.cached("ada").await.is_some(), "the cache stays");
+
+    // Without a confirmed host, the home's host is no stand-in.
+    f.stores
+        .config
+        .write(|tx| {
+            let mut c = carddav::load_carddav(tx, ACCOUNT)?.unwrap();
+            c.status = CarddavStatus::Ok;
+            c.pending_host = None;
+            c.confirmed_host = None;
+            carddav::save_carddav(tx, ACCOUNT, &c)
+        })
+        .await
+        .unwrap();
+    let account = super::load(&f.stores, ACCOUNT).await.unwrap().unwrap();
+    assert!(matches!(
+        runner.connect(&account),
+        Err(sync::SyncError::Unconfirmed)
+    ));
+}

@@ -74,26 +74,47 @@ fn pick<T: PartialEq + Clone>(base: &T, ours: &T, theirs: &T) -> Option<T> {
     }
 }
 
+/// [`pick`], with `ours` for a conflict when `ours_wins`.
+fn pick_or<T: PartialEq + Clone>(base: &T, ours: &T, theirs: &T, ours_wins: bool) -> Option<T> {
+    pick(base, ours, theirs).or_else(|| ours_wins.then(|| ours.clone()))
+}
+
 /// A three-way merge of the modelled fields: `ours` was made over `base`,
 /// the server now has `theirs`. `None` when a field conflicts.
 pub(crate) fn merge(base: &Card, ours: &Card, theirs: &Card) -> Option<Card> {
+    merge_with(base, ours, theirs, false)
+}
+
+/// [`merge`] where a conflicting field takes our value: the owner chose
+/// to write the edit over the server copy.
+pub(crate) fn merge_ours(base: &Card, ours: &Card, theirs: &Card) -> Card {
+    merge_with(base, ours, theirs, true).expect("ours wins every conflict")
+}
+
+fn merge_with(base: &Card, ours: &Card, theirs: &Card, ours_wins: bool) -> Option<Card> {
     Some(Card {
         uid: theirs.uid.clone().or_else(|| ours.uid.clone()),
-        formatted_name: pick(
+        formatted_name: pick_or(
             &base.formatted_name,
             &ours.formatted_name,
             &theirs.formatted_name,
+            ours_wins,
         )?,
-        given: pick(&base.given, &ours.given, &theirs.given)?,
-        family: pick(&base.family, &ours.family, &theirs.family)?,
-        org: pick(&base.org, &ours.org, &theirs.org)?,
-        title: pick(&base.title, &ours.title, &theirs.title)?,
-        note: pick(&base.note, &ours.note, &theirs.note)?,
-        birthday: pick(&base.birthday, &ours.birthday, &theirs.birthday)?,
-        emails: pick(&base.emails, &ours.emails, &theirs.emails)?,
-        phones: pick(&base.phones, &ours.phones, &theirs.phones)?,
-        addresses: pick(&base.addresses, &ours.addresses, &theirs.addresses)?,
-        favorite: pick(&base.favorite, &ours.favorite, &theirs.favorite)?,
+        given: pick_or(&base.given, &ours.given, &theirs.given, ours_wins)?,
+        family: pick_or(&base.family, &ours.family, &theirs.family, ours_wins)?,
+        org: pick_or(&base.org, &ours.org, &theirs.org, ours_wins)?,
+        title: pick_or(&base.title, &ours.title, &theirs.title, ours_wins)?,
+        note: pick_or(&base.note, &ours.note, &theirs.note, ours_wins)?,
+        birthday: pick_or(&base.birthday, &ours.birthday, &theirs.birthday, ours_wins)?,
+        emails: pick_or(&base.emails, &ours.emails, &theirs.emails, ours_wins)?,
+        phones: pick_or(&base.phones, &ours.phones, &theirs.phones, ours_wins)?,
+        addresses: pick_or(
+            &base.addresses,
+            &ours.addresses,
+            &theirs.addresses,
+            ours_wins,
+        )?,
+        favorite: pick_or(&base.favorite, &ours.favorite, &theirs.favorite, ours_wins)?,
     })
 }
 
@@ -107,7 +128,8 @@ fn same_contact(a: &str, b: &str) -> bool {
     Card { uid: None, ..a } == Card { uid: None, ..b }
 }
 
-/// A new resource for `uid` in `addressbook`.
+/// A new resource for `uid` in `addressbook`, spelled as sync spells the
+/// server's hrefs, so the copy it lists later is the same contact.
 fn new_resource(addressbook: &Url, uid: &str) -> Url {
     let mut url = addressbook.clone();
     if let Ok(mut segments) = url.path_segments_mut() {
@@ -115,7 +137,7 @@ fn new_resource(addressbook: &Url, uid: &str) -> Url {
             .pop_if_empty()
             .push(&format!("{uid}.{VCARD_EXTENSION}"));
     }
-    url
+    tagmail_dav::normalize_href(&url, url.path()).unwrap_or(url)
 }
 
 /// One op's run against the account's server.
@@ -227,6 +249,32 @@ impl Exec<'_> {
         }
     }
 
+    /// The server copy at `target` for a 412 or a write without an ETag;
+    /// `Err` ends the run.
+    async fn theirs(&self, op: &ContactOp, target: &Url) -> Result<Resource, Outcome> {
+        match self.dav.get(target).await {
+            Ok(r) => Ok(r),
+            Err(DavError::NotFound { .. }) => {
+                self.cache(op, target, None).await;
+                Err(Outcome::Failed(GONE.to_owned()))
+            }
+            Err(e) => Err(failure(e)),
+        }
+    }
+
+    /// Keeps the server copy that won on `op`, which fails as a conflict.
+    async fn conflict(&self, op: &mut ContactOp, target: &Url, theirs: Resource) -> Outcome {
+        self.cache(op, target, Some((theirs.etag.clone(), theirs.data.clone())))
+            .await;
+        op.conflict_etag = theirs.etag;
+        op.conflict_vcard = Some(theirs.data);
+        Outcome::Failed(CONFLICT.to_owned())
+    }
+
+    /// PUTs over `if_match`. Without an ETag to match, or after a 412, the
+    /// server copy is fetched first and the edit merged over it (at most
+    /// [`MAX_REBASES`] times), so an edit never overwrites changes it did
+    /// not see.
     async fn update(&self, op: &mut ContactOp) -> Outcome {
         let (Some(path), Some(mut vcard)) = (op.href.clone(), op.vcard.clone()) else {
             return Outcome::Failed("the op has no resource or vCard".to_owned());
@@ -234,9 +282,29 @@ impl Exec<'_> {
         let Some(target) = self.url(&path) else {
             return Outcome::Failed(format!("bad resource {path:?}"));
         };
+        let mut rebase = op.if_match.is_none();
         for _ in 0..=MAX_REBASES {
+            if rebase {
+                let theirs = match self.theirs(op, &target).await {
+                    Ok(r) => r,
+                    Err(outcome) => return outcome,
+                };
+                // Without the copy the edit was made over, theirs is it:
+                // every field the edit sets wins.
+                let base = first_card(op.base_vcard.as_deref().unwrap_or(&theirs.data));
+                let Some(merged) = merge(&base, &first_card(&vcard), &first_card(&theirs.data))
+                else {
+                    tracing::info!(op = %op.op_id, "contact edit conflicts with the server copy");
+                    return self.conflict(op, &target, theirs).await;
+                };
+                vcard = vcard::patch(&theirs.data, &merged);
+                op.vcard = Some(vcard.clone());
+                op.base_vcard = Some(theirs.data);
+                op.if_match = theirs.etag;
+            }
             let condition = match &op.if_match {
                 Some(etag) => PutCondition::IfMatch(etag.clone()),
+                // The server sends no ETags; the merge above is all we can do.
                 None => PutCondition::Overwrite,
             };
             match self.dav.put(&target, &vcard, condition).await {
@@ -245,55 +313,31 @@ impl Exec<'_> {
                     self.written(op, &target, etag, &vcard).await;
                     return Outcome::Done;
                 }
-                Err(DavError::PreconditionFailed) => {}
+                Err(DavError::PreconditionFailed) => rebase = true,
                 Err(DavError::NotFound { .. }) => {
                     self.cache(op, &target, None).await;
                     return Outcome::Failed(GONE.to_owned());
                 }
                 Err(e) => return failure(e),
             }
-            let theirs = match self.dav.get(&target).await {
-                Ok(r) => r,
-                Err(DavError::NotFound { .. }) => {
-                    self.cache(op, &target, None).await;
-                    return Outcome::Failed(GONE.to_owned());
-                }
-                Err(e) => return failure(e),
-            };
-            let base = first_card(op.base_vcard.as_deref().unwrap_or_default());
-            let merged = merge(&base, &first_card(&vcard), &first_card(&theirs.data));
-            let Some(merged) = merged else {
-                tracing::info!(op = %op.op_id, "contact edit conflicts with the server copy");
-                self.cache(
-                    op,
-                    &target,
-                    Some((theirs.etag.clone(), theirs.data.clone())),
-                )
-                .await;
-                op.conflict_etag = theirs.etag;
-                op.conflict_vcard = Some(theirs.data);
-                return Outcome::Failed(CONFLICT.to_owned());
-            };
-            vcard = vcard::patch(&theirs.data, &merged);
-            op.vcard = Some(vcard.clone());
-            op.base_vcard = Some(theirs.data);
-            op.if_match = theirs.etag;
         }
         Outcome::Retry("the contact keeps changing on the server".to_owned())
     }
 
+    /// DELETEs over `if_match`; after a 412 it goes ahead over a server
+    /// copy that changed nothing modelled, else fails as a conflict.
     async fn delete(&self, op: &mut ContactOp) -> Outcome {
         let Some(target) = op.href.as_deref().and_then(|p| self.url(p)) else {
             return Outcome::Failed("the op has no resource".to_owned());
         };
         let mut etag = op.if_match.clone();
-        for attempt in 0..2 {
+        for _ in 0..=MAX_REBASES {
             match self.dav.delete(&target, etag.as_deref()).await {
                 Ok(()) | Err(DavError::NotFound { .. }) => {
                     self.cache(op, &target, None).await;
                     return Outcome::Done;
                 }
-                Err(DavError::PreconditionFailed) if attempt == 0 => {}
+                Err(DavError::PreconditionFailed) => {}
                 Err(e) => return failure(e),
             }
             let theirs = match self.dav.get(&target).await {
@@ -309,20 +353,30 @@ impl Exec<'_> {
                 .as_deref()
                 .is_some_and(|base| same_contact(base, &theirs.data));
             if !unchanged {
-                self.cache(
-                    op,
-                    &target,
-                    Some((theirs.etag.clone(), theirs.data.clone())),
-                )
-                .await;
-                op.conflict_etag = theirs.etag;
-                op.conflict_vcard = Some(theirs.data);
-                return Outcome::Failed(CONFLICT.to_owned());
+                return self.conflict(op, &target, theirs).await;
             }
             etag = theirs.etag;
         }
         Outcome::Retry("the contact keeps changing on the server".to_owned())
     }
+}
+
+/// Prepares a failed op for a retry: an edit that lost a conflict is
+/// merged over the server copy that won, our values taking the fields
+/// both changed, so the server's other changes and the properties Tagmail
+/// does not model survive. `Err` when the op cannot be retried.
+pub(crate) fn rebase_for_retry(op: &mut ContactOp) -> std::result::Result<(), &'static str> {
+    if op.kind == ContactOpKind::Create && op.conflict_vcard.is_some() {
+        return Err("another contact on the server has this UID; discard this op");
+    }
+    if op.kind == ContactOpKind::Update
+        && let (Some(theirs), Some(ours)) = (op.conflict_vcard.clone(), op.vcard.clone())
+    {
+        let base = first_card(op.base_vcard.as_deref().unwrap_or_default());
+        let merged = merge_ours(&base, &first_card(&ours), &first_card(&theirs));
+        op.vcard = Some(vcard::patch(&theirs, &merged));
+    }
+    Ok(())
 }
 
 /// Records `outcome` on `op`.
@@ -411,6 +465,17 @@ pub(crate) async fn defer(stores: &Stores, ops: Vec<ContactOp>, error: &str) {
     }
 }
 
+/// Puts off `ops` until `until` (Unix seconds) without counting an
+/// attempt, as while the owner has to confirm the server's host.
+pub(crate) async fn postpone(stores: &Stores, ops: Vec<ContactOp>, error: &str, until: i64) {
+    for mut op in ops {
+        op.state = OpState::Pending;
+        op.next_at = Some(until);
+        op.error = Some(error.to_owned());
+        save(stores, &op).await;
+    }
+}
+
 /// Pending ops due now.
 pub(crate) async fn due(stores: &Stores) -> tagmail_store::Result<Vec<ContactOp>> {
     let now = now_secs();
@@ -463,4 +528,18 @@ pub(crate) async fn open_ops(stores: &Stores, account: tagmail_core::AccountId) 
         .read(move |c| carddav::open_ops(c, account))
         .await
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_resources_are_spelled_like_listed_hrefs() {
+        let book = Url::parse("https://dav.example.com/ab/main/").unwrap();
+        let made = new_resource(&book, "a|b[c]^d\\e@f");
+        let listed =
+            tagmail_dav::normalize_href(&book, "/ab/main/a%7Cb%5Bc%5D%5Ed%5Ce%40f.vcf").unwrap();
+        assert_eq!(href(&made), href(&listed));
+    }
 }

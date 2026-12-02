@@ -202,6 +202,18 @@ pub fn carddav_accounts(conn: &Connection) -> Result<Vec<AccountId>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
+/// Active accounts with a discovered address book home, awaiting host
+/// confirmation included: the ones whose address books stay cached.
+pub fn cached_accounts(conn: &Connection) -> Result<Vec<AccountId>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT c.account_id FROM carddav c JOIN account a ON a.id = c.account_id \
+         WHERE c.home_url IS NOT NULL AND a.status = 'active' ORDER BY c.account_id",
+    )?;
+    Ok(stmt
+        .query_map([], |r| r.get(0).map(AccountId))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// Records the outcome of a sync; an account awaiting host confirmation
 /// keeps that status.
 pub fn set_carddav_status(
@@ -663,6 +675,7 @@ mod tests {
             Some(config.clone())
         );
         assert_eq!(carddav_accounts(&conn).unwrap(), [AccountId(1)]);
+        assert_eq!(cached_accounts(&conn).unwrap(), [AccountId(1)]);
 
         let found = CarddavDiscoveryResult {
             url: Some("https://dav.example.com/".into()),

@@ -241,9 +241,9 @@ pub(crate) struct CardAccount {
     /// The sender address, else the IMAP username.
     pub email: String,
     pub config: CarddavConfig,
-    /// The host credentials may go to: the CardDAV one, else the one the
-    /// owner confirmed for CalDAV (the same server on Horde, Stalwart,
-    /// Radicale).
+    /// The host credentials may go to: the CardDAV one, else, while
+    /// CardDAV has no login of its own, the one the owner confirmed for
+    /// CalDAV (the same server on Horde, Stalwart, Radicale).
     pub confirmed_host: Option<String>,
     pub login: CardLogin,
 }
@@ -318,10 +318,15 @@ pub(crate) async fn load(stores: &Stores, id: AccountId) -> Result<Option<CardAc
         id,
         imap_host,
         email: email.unwrap_or_else(|| imap_username.clone()),
-        confirmed_host: config
-            .confirmed_host
-            .clone()
-            .or_else(|| caldav.confirmed_host.clone()),
+        // The CalDAV host was confirmed for the CalDAV (or IMAP) login, so
+        // it vouches only while CardDAV uses that login too.
+        confirmed_host: config.confirmed_host.clone().or_else(|| {
+            config
+                .username
+                .is_none()
+                .then(|| caldav.confirmed_host.clone())
+                .flatten()
+        }),
         login: CardLogin {
             username,
             password,
@@ -637,32 +642,35 @@ impl<F: ConnectorFactory> Engine<F> {
     }
 
     /// Puts a failed contact op back in the queue; a conflicting edit is
-    /// written over the server copy it lost to. `None` when no contact op
-    /// has this id.
+    /// merged over the server copy it lost to, its own values winning (see
+    /// [`executor::rebase_for_retry`]). A create whose UID is taken can
+    /// only be discarded. `None` when no contact op has this id.
     pub(crate) async fn retry_contact_op(&self, op_id: String) -> WriteResult<Option<OpDto>> {
         let stores = &self.inner.stores;
         let id = op_id.clone();
         let retried = stores
             .config
             .write(move |tx| {
-                let Some(op) = carddav::load_op(tx, &id)? else {
+                let Some(mut op) = carddav::load_op(tx, &id)? else {
                     return Ok(None);
                 };
                 if op.state != OpState::Failed {
-                    return Ok(Some(None));
+                    return Ok(Some(Err("only failed ops can be retried")));
                 }
-                Ok(Some(carddav::retry_op(tx, &id)?))
+                if let Err(why) = executor::rebase_for_retry(&mut op) {
+                    return Ok(Some(Err(why)));
+                }
+                carddav::save_op_state(tx, &op)?;
+                Ok(Some(
+                    carddav::retry_op(tx, &id)?.ok_or("the op was discarded"),
+                ))
             })
             .await
             .map_err(WriteError::internal)?;
         let op = match retried {
             None => return Ok(None),
-            Some(None) => {
-                return Err(WriteError::Conflict(
-                    "only failed ops can be retried".to_owned(),
-                ));
-            }
-            Some(Some(op)) => op,
+            Some(Err(why)) => return Err(WriteError::Conflict(why.to_owned())),
+            Some(Ok(op)) => op,
         };
         executor::emit(stores, &op).await;
         self.inner.contacts.ops.notify_one();
