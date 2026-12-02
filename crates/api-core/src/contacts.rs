@@ -424,6 +424,7 @@ pub fn contact_card(contact: &ContactDto) -> Card {
         emails: typed(&contact.emails),
         phones: typed(&contact.phones),
         addresses: typed(&contact.addresses),
+        favorite: contact.favorite,
     }
 }
 
@@ -444,7 +445,7 @@ pub fn card_contact(card: Card) -> Option<ContactInput> {
         title: card.title,
         notes: card.note,
         birthday: card.birthday,
-        favorite: None,
+        favorite: card.favorite.then_some(true),
         emails: Some(untyped(emails)),
         phones: Some(untyped(card.phones)),
         addresses: Some(untyped(card.addresses)),
