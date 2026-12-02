@@ -76,7 +76,8 @@
 	>
 		<span class="avatar" aria-hidden="true">{sender.slice(0, 1).toUpperCase()}</span>
 		<span class="who">
-			<strong>{sender}</strong>
+			<!-- A contact name never vouches for the address: a forged From shows its real address. -->
+			<strong title={message.from?.email}>{sender}</strong>
 			{#if open && message.from}<span class="addr">&lt;{message.from.email}&gt;</span>{/if}
 		</span>
 		{#if !open}<span class="snip">{message.snippet}</span>{/if}
