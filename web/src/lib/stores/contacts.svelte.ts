@@ -71,6 +71,12 @@ export class ContactsStore {
 	#failedAt = -Infinity;
 	/** The latest write per contact; feed echoes from before its answer must not undo it. */
 	readonly #editing = new Map<number, number>();
+	/** The newest feed copy of a contact whose write was in flight; `null`: deleted. */
+	readonly #deferred = new Map<number, ContactDto | null>();
+	/** Contact ops the feed reported done or discarded (bounded). */
+	readonly #settledOps = new Set<string>();
+	/** New contacts' negative ids the feed removed (landed or discarded). */
+	readonly #goneNew = new Set<number>();
 	#edits = 0;
 	readonly #held = new Map<number, HeldDelete>();
 	/** A new contact's negative id → the id it got once it landed. */
@@ -164,6 +170,9 @@ export class ContactsStore {
 		for (const held of this.#held.values()) clearTimeout(held.timer);
 		this.#held.clear();
 		this.#editing.clear();
+		this.#deferred.clear();
+		this.#settledOps.clear();
+		this.#goneNew.clear();
 		this.#renamed.clear();
 		for (const waiters of this.#waiting.values()) for (const done of waiters) done(null);
 		this.#waiting.clear();
@@ -231,10 +240,11 @@ export class ContactsStore {
 		const written = await this.#resending(() => this.#api.createContact(body));
 		this.#host.onOp?.(written.op);
 		if (!written.contact) throw new Error('the server answered no contact');
-		// The feed may have brought it, landed even, before this answer.
+		// The feed may have brought it, landed or dropped it before this answer.
 		const landed = this.#renamed.get(written.contact.id);
 		const now = this.get(landed ?? written.contact.id);
 		if (now) return now;
+		if (this.#goneNew.has(written.contact.id)) return written.contact;
 		this.#put(written.contact);
 		return written.contact;
 	}
@@ -263,11 +273,16 @@ export class ContactsStore {
 			this.#host.onOp?.(written.op);
 			const saved = written.contact ?? this.get(target);
 			if (!saved) throw new Error('the server answered no contact');
-			// Deleted meanwhile: a late answer must not bring it back.
-			if (this.#editing.get(target) === edit && this.get(target)) this.#put(saved);
+			if (this.#editing.get(target) === edit) {
+				this.#editing.delete(target);
+				this.#settleEdit(target, saved, written.op.opId);
+			}
 			return saved;
 		} finally {
-			if (this.#editing.get(target) === edit) this.#editing.delete(target);
+			if (this.#editing.get(target) === edit) {
+				this.#editing.delete(target);
+				this.#flushDeferred(target);
+			}
 		}
 	}
 
@@ -316,6 +331,30 @@ export class ContactsStore {
 		}
 	}
 
+	/**
+	 * After the latest write of `id` is answered: the feed copy that came
+	 * meanwhile wins when it is about this write or newer (the write already
+	 * settled), else the answer does. Deleted meanwhile: nothing comes back.
+	 */
+	#settleEdit(id: number, saved: ContactDto, opId: string): void {
+		const fed = this.#deferred.get(id);
+		const had = this.#deferred.has(id);
+		this.#deferred.delete(id);
+		if (had && fed === null) return;
+		if (!this.get(id)) return;
+		const newer = fed && (fed.opId === opId || this.#settledOps.has(opId));
+		this.#put(newer ? fed : saved);
+	}
+
+	/** A write failed: the feed copy that came meanwhile still applies. */
+	#flushDeferred(id: number): void {
+		if (!this.#deferred.has(id)) return;
+		const fed = this.#deferred.get(id);
+		this.#deferred.delete(id);
+		if (fed) this.#put(fed);
+		else this.#drop(id);
+	}
+
 	/** Shows a visibility or default change at once; the server's answer then replaces it. */
 	async patchBook(change: AddressBookPatchDto): Promise<void> {
 		const key = bookKey({ accountId: change.accountId, href: change.href });
@@ -348,6 +387,15 @@ export class ContactsStore {
 			return;
 		}
 		if (!this.loaded) return;
+		for (const c of page.changes) {
+			if (c.entity !== 'contact_op') continue;
+			const op = c.payload as Partial<OpDto> | null;
+			if (op?.opId && (c.op.kind === 'delete' || op.status === 'done')) {
+				this.#settledOps.add(op.opId);
+				if (this.#settledOps.size > 200)
+					this.#settledOps.delete(this.#settledOps.values().next().value!);
+			}
+		}
 		const books = page.changes.filter((c) => c.entity === 'address_book');
 		if (books.length > 0) this.#bookChanges(books);
 		const mine = page.changes.filter((c) => c.entity === 'contact');
@@ -359,6 +407,8 @@ export class ContactsStore {
 			if (c.op.kind === 'delete' || !payload) {
 				byId.delete(c.id);
 				this.#unhold(c.id);
+				if (this.#editing.has(c.id)) this.#deferred.set(c.id, null);
+				if (c.id < 0) this.#goneNew.add(c.id);
 				// A new contact that went away without landing (its create was discarded).
 				if (c.id < 0 && !this.#renamed.has(c.id)) this.#settle(c.id, null);
 				continue;
@@ -375,7 +425,9 @@ export class ContactsStore {
 			}
 			if (this.#held.has(payload.id)) {
 				this.#held.get(payload.id)!.contact = payload;
-			} else if (!this.#editing.has(payload.id)) {
+			} else if (this.#editing.has(payload.id)) {
+				this.#deferred.set(payload.id, payload);
+			} else {
 				byId.set(payload.id, payload);
 			}
 		}

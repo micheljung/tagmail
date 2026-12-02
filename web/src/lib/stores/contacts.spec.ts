@@ -377,6 +377,56 @@ describe('ContactsStore', () => {
 		expect(h.store.get(1)?.syncState).toBe('synced');
 	});
 
+	it('a write that lands before its answer arrives does not stay pending', async () => {
+		const ben = contact(1, 'Ben');
+		const h = await loaded([ben]);
+		const saving = h.store.update(1, { title: 'CEO' });
+		const pending = { ...ben, title: 'CEO', syncState: 'pending' as const, opId: 'op-1' };
+		const opDone = {
+			seq: 3,
+			entity: 'contact_op' as const,
+			id: 1,
+			op: { kind: 'upsert' as const },
+			payload: { ...op('op-1', 'contact.update'), status: 'done' }
+		};
+		// A fast server: queued, written and synced before the 202 is read.
+		h.store.changes(page(upsert(pending), opDone, upsert({ ...ben, title: 'CEO' }, 4)));
+		h.last().answer(202, { op: op('op-1', 'contact.update'), contact: pending });
+		await saving;
+		expect(h.store.get(1)).toMatchObject({ title: 'CEO', syncState: 'synced' });
+	});
+
+	it('a feed copy from before the write does not replace its answer', async () => {
+		const ben = contact(1, 'Ben');
+		const h = await loaded([ben]);
+		const saving = h.store.update(1, { title: 'CEO' });
+		h.store.changes(page(upsert({ ...ben, favorite: true })));
+		const pending = { ...ben, title: 'CEO', syncState: 'pending' as const, opId: 'op-1' };
+		h.last().answer(202, { op: op('op-1', 'contact.update'), contact: pending });
+		await saving;
+		expect(h.store.get(1)).toMatchObject({ title: 'CEO', syncState: 'pending' });
+	});
+
+	it('a feed copy that came during a refused write still applies', async () => {
+		const ben = contact(1, 'Ben');
+		const h = await loaded([ben]);
+		const saving = h.store.update(1, { org: 'x' });
+		h.store.changes(page(upsert({ ...ben, favorite: true })));
+		h.last().answer(422, { error: 'invalid', message: 'nope' });
+		await expect(saving).rejects.toMatchObject({ status: 422 });
+		expect(h.store.get(1)?.favorite).toBe(true);
+	});
+
+	it('a new contact the feed dropped before its answer is not added back', async () => {
+		const h = await loaded([]);
+		const creating = h.store.create({ displayName: 'Ana' });
+		const pending = contact(-4, 'Ana', { syncState: 'pending', opId: 'op-1' });
+		h.store.changes(page(upsert(pending), gone(-4, 2)));
+		h.last().answer(202, { op: op('op-1'), contact: pending });
+		await creating;
+		expect(h.store.contacts).toEqual([]);
+	});
+
 	it('leaves the contact as it was when the server refuses an edit', async () => {
 		const h = await loaded([contact(1, 'Ben', { org: 'Acme' })]);
 		const saving = h.store.update(1, { org: 'Other' });

@@ -49,8 +49,11 @@ export const ELSEWHERE_TITLE = 'Changed on another device';
  * `unconfigured`: no address book connected yet.
  */
 export type CarddavScenario = 'unconfigured' | 'configured' | 'books' | 'failing' | 'no-books';
-/** How the next contact op settles; `hold` waits for `/__mock/contact-ops {release}`. */
-export type ContactOutcome = 'ok' | 'conflict' | 'failed' | 'hold';
+/**
+ * How the next contact op settles; `hold` waits for `/__mock/contact-ops
+ * {release}`, `instant` lands before the write is answered.
+ */
+export type ContactOutcome = 'ok' | 'conflict' | 'failed' | 'hold' | 'instant';
 
 const SEED: NewContactDto[] = [
 	{
@@ -94,6 +97,8 @@ interface ContactOp {
 	data: ContactDto | null;
 	planned: ContactOutcome;
 	timer: ReturnType<typeof setTimeout> | null;
+	/** What the write request answers, when fixed before the op settled. */
+	answer?: { op: OpDto; contact: ContactDto | null };
 }
 
 /** The server's copies (what the cache holds), by id. */
@@ -357,14 +362,20 @@ function queue(
 	const planned = outcome;
 	outcome = 'ok';
 	changing(ctx, () => {
-		run(ctx, op, planned);
+		run(ctx, op, planned === 'instant' ? 'hold' : planned);
 		return [opChange(op)];
 	});
+	if (planned === 'instant') {
+		// The server answers with the queued copy, but the feed has it landed already.
+		op.answer = structuredClone(written(op));
+		settle(ctx, op, 'ok');
+	}
 	return op;
 }
 
 /** `{op, contact}` as the server answers a write. */
-function written(op: ContactOp) {
+function written(op: ContactOp): { op: OpDto; contact: ContactDto | null } {
+	if (op.answer) return op.answer;
 	const contact =
 		op.dto.kind === 'contact.delete'
 			? null
