@@ -6,8 +6,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::calendar_dto::{CalEventDto, CaldavSettingsDto, CalendarDto};
-use crate::contact_dto::{ContactDto, ContactImportResultDto};
-use crate::contacts::{ContactInput, Correspondent};
+use crate::contact_dto::{ContactDto, ContactImportResultDto, ContactPatchDto};
+use crate::contacts::{ContactInput, ContactPatched, Correspondent};
 use crate::dto::{
     AccountDto, AccountStateDto, AddressDto, ArchiveModeDto, AuthMethod, ChangeDto, ChangeOpDto,
     EntityDto, LabelDto, MailboxDto, SpecialUseDto, ThreadRowDto, TlsMode,
@@ -54,6 +54,9 @@ pub struct SqliteStore {
     blobs: Arc<BlobStore>,
     /// Woken after account changes are logged; set once the feed exists.
     feed: OnceLock<Arc<ChangeFeed>>,
+    /// Held across a contact write and logging its change, so changes are
+    /// logged in the order they were written.
+    contact_writes: tokio::sync::Mutex<()>,
 }
 
 const ACCOUNT_COLUMNS: &str = "id, name, imap_host, imap_port, imap_tls, smtp_host, smtp_port, \
@@ -168,6 +171,7 @@ impl SqliteStore {
             vault: Arc::new(vault),
             blobs: Arc::new(blobs),
             feed: OnceLock::new(),
+            contact_writes: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -1513,6 +1517,7 @@ impl Store for SqliteStore {
     async fn create_contact(&self, contact: ContactInput) -> StoreResult<ContactDto> {
         let uid = contact.uid.clone();
         let data = sqlite_contacts::data(contact);
+        let _order = self.contact_writes.lock().await;
         let row = self
             .config
             .write(move |tx| contacts::insert(tx, uid.as_deref(), &data))
@@ -1522,25 +1527,20 @@ impl Store for SqliteStore {
         Ok(dto)
     }
 
-    async fn update_contact(
-        &self,
-        id: i64,
-        contact: ContactInput,
-    ) -> StoreResult<Option<ContactDto>> {
-        let data = sqlite_contacts::data(contact);
-        let row = self
+    async fn patch_contact(&self, id: i64, patch: ContactPatchDto) -> StoreResult<ContactPatched> {
+        let _order = self.contact_writes.lock().await;
+        let patched = self
             .config
-            .write(move |tx| contacts::update(tx, id, &data))
+            .write(move |tx| sqlite_contacts::patch(tx, id, patch))
             .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let dto = sqlite_contacts::contact_dto(row);
-        self.emit(Self::contact_change(id, Some(&dto))?).await?;
-        Ok(Some(dto))
+        if let ContactPatched::Updated(dto) = &patched {
+            self.emit(Self::contact_change(id, Some(dto))?).await?;
+        }
+        Ok(patched)
     }
 
     async fn delete_contact(&self, id: i64) -> StoreResult<bool> {
+        let _order = self.contact_writes.lock().await;
         let deleted = self
             .config
             .write(move |tx| contacts::delete(tx, id))
@@ -1555,6 +1555,7 @@ impl Store for SqliteStore {
         &self,
         imported: Vec<ContactInput>,
     ) -> StoreResult<ContactImportResultDto> {
+        let _order = self.contact_writes.lock().await;
         let (result, written) = self
             .config
             .write(move |tx| sqlite_contacts::import(tx, imported))

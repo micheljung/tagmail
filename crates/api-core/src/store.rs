@@ -18,8 +18,8 @@ use crate::calendar_dto::{
     CalEventDto, CaldavSettingsDto, CalendarDto, CalendarTargetDto, EventInstanceDto,
     SchedulingDto, StoredEventDto,
 };
-use crate::contact_dto::{ContactDto, ContactImportResultDto};
-use crate::contacts::{ContactInput, Correspondent};
+use crate::contact_dto::{ContactDto, ContactImportResultDto, ContactPatchDto};
+use crate::contacts::{ContactInput, ContactPatched, Correspondent};
 use crate::dto::{
     AccountDto, AccountStateDto, AccountTestDto, AddressDto, AuthMethod, ChangeDto, LabelDto,
     MailboxDto, TestStepDto, ThreadRowDto, TlsMode,
@@ -575,14 +575,14 @@ pub trait Store: Send + Sync + 'static {
         feature_disabled()
     }
 
-    /// Replaces the contact's fields (not its UID); `None` if it does not
-    /// exist.
-    fn update_contact(
+    /// Applies `patch` to the contact (not its UID) and validates the
+    /// result, reading and writing in one transaction.
+    fn patch_contact(
         &self,
         id: i64,
-        contact: ContactInput,
-    ) -> impl Future<Output = StoreResult<Option<ContactDto>>> + Send {
-        let _ = (id, contact);
+        patch: ContactPatchDto,
+    ) -> impl Future<Output = StoreResult<ContactPatched>> + Send {
+        let _ = (id, patch);
         feature_disabled()
     }
 

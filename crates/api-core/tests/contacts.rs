@@ -343,7 +343,7 @@ async fn export_and_import_round_trip() {
     let other_client = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:New Person\r\n\
         EMAIL:new@example.com\r\nEND:VCARD\r\n\
         BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada by mail\r\n\
-        EMAIL:ADA@example.com\r\nEND:VCARD\r\n\
+        EMAIL:lovelace@new.example\r\nEMAIL:ADA@example.com\r\nEND:VCARD\r\n\
         BEGIN:VCARD\r\nVERSION:4.0\r\nEMAIL:not-an-email\r\nEND:VCARD\r\n";
     assert_eq!(
         import(other_client.to_owned()).await,
@@ -351,6 +351,14 @@ async fn export_and_import_round_trip() {
     );
     let by_mail = json_of(&call(&api, Method::Get, &path, Value::Null).await);
     assert_eq!(by_mail["displayName"], "Ada by mail", "matched by email");
+    assert_eq!(
+        by_mail["emails"],
+        json!([
+            {"value": "ada@example.com", "label": "work"},
+            {"value": "lovelace@new.example", "label": null},
+        ]),
+        "stored emails first, new ones appended"
+    );
     let list = json_of(&call(&api, Method::Get, "/api/contacts", Value::Null).await);
     assert_eq!(list["contacts"].as_array().unwrap().len(), 3);
 
@@ -397,4 +405,51 @@ async fn contact_changes_reach_only_clients_that_include_contacts() {
     assert_eq!(seen[0]["payload"], ada);
     assert_eq!(seen[1]["op"], json!({"kind": "delete"}));
     assert_eq!(seen[1]["payload"], Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_patches_keep_every_change_and_log_the_last_state() {
+    let dir = TempDir::new().unwrap();
+    let api = api(&dir).await;
+    let start = api.store().head().await.unwrap().to_string();
+    let ada = create(&api, json!({"given": "Ada"})).await;
+    let path = format!("/api/contacts/{}", ada["id"]);
+    let patch = |body: Value| {
+        let (api, path) = (&api, &path);
+        async move {
+            let resp = call(api, Method::Patch, path, body).await;
+            assert_eq!(resp.status, 200);
+        }
+    };
+    tokio::join!(
+        patch(json!({"family": "Lovelace"})),
+        patch(json!({"org": "Engines"})),
+        patch(json!({"title": "Countess"})),
+        patch(json!({"notes": "Notes"})),
+        patch(json!({"birthday": "1815-12-10"})),
+        patch(json!({"favorite": true})),
+        patch(json!({"phones": [{"value": "+44"}]})),
+    );
+    let got = json_of(&call(&api, Method::Get, &path, Value::Null).await);
+    for (field, want) in [
+        ("family", json!("Lovelace")),
+        ("org", json!("Engines")),
+        ("title", json!("Countess")),
+        ("notes", json!("Notes")),
+        ("birthday", json!("1815-12-10")),
+        ("favorite", json!(true)),
+        ("phones", json!([{"value": "+44", "label": null}])),
+    ] {
+        assert_eq!(got[field], want, "{field} lost");
+    }
+
+    let path = format!("/api/changes?since={start}&include=contacts");
+    let changes = json_of(&call(&api, Method::Get, &path, Value::Null).await)["changes"].clone();
+    let changes = changes.as_array().unwrap();
+    assert_eq!(changes.len(), 8);
+    assert_eq!(
+        changes.last().unwrap()["payload"],
+        got,
+        "the last logged change is the stored state"
+    );
 }
