@@ -148,6 +148,37 @@ test('compose opens as a full-screen sheet', async ({ page }) => {
 	await expectTouchSize(sheet.getByRole('button', { name: 'Save and close' }));
 });
 
+test('a contact opens full screen and its back button returns to the list', async ({ page }) => {
+	await signIn(page);
+	await page.goto('/contacts');
+	const contactList = page.getByRole('navigation', { name: 'Contact list' });
+	await contactList.getByRole('link', { name: /Maya Lindqvist/ }).tap();
+	await expect(page).toHaveURL(/\/contacts\/1$/);
+	const detail = page.getByRole('article', { name: 'Maya Lindqvist' });
+	await expect(detail).toBeInViewport();
+	await expect(contactList).toBeHidden();
+	const box = (await detail.boundingBox())!;
+	expect(box.x).toBe(0);
+	expect(box.width).toBe(page.viewportSize()!.width);
+	for (const name of ['Back to contacts', 'Call']) {
+		await expectTouchSize(detail.getByRole('link', { name, exact: true }));
+	}
+	for (const name of ['Edit', 'Favorite', 'Delete contact']) {
+		await expectTouchSize(detail.getByRole('button', { name, exact: true }));
+	}
+	await detail.getByRole('link', { name: 'Back to contacts' }).tap();
+	await expect(page).toHaveURL(/\/contacts$/);
+	await expect(contactList).toBeVisible();
+
+	await page.getByRole('main').getByRole('link', { name: 'New contact' }).tap();
+	const form = page.getByRole('form', { name: 'New contact' });
+	await expect(form).toBeInViewport();
+	await expect(contactList).toBeHidden();
+	await form.getByRole('button', { name: 'Add email' }).tap();
+	await expectTouchSize(form.getByRole('button', { name: 'Remove email 1' }));
+	await expectTouchSize(form.getByRole('button', { name: 'Save' }));
+});
+
 test('touch targets are at least 44 px', async ({ page }) => {
 	await openInbox(page);
 	await expectTouchSize(page.getByRole('button', { name: 'Menu', exact: true }));
