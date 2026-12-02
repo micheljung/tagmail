@@ -19,11 +19,27 @@ text field. While a dialog is open, only `?` works.
 | `/` | Search mail |
 | `g` then `i` | Go to Inbox |
 | `g` then `l` | Go to label |
+| `g` then `c` | Go to contacts |
 | `?` | Keyboard shortcuts |
 | `Escape` | Leave the focused field |
 
 In the conversation list, `↑`, `↓`, `Page Up`, `Page Down`, `Home` and
 `End` move the selection as well.
+
+## Contacts
+
+| Keys | Action |
+|------|--------|
+| `/` | Search contacts |
+| `j`, `k` | Next or previous contact |
+| `o` | Move focus into the list |
+| `u` | Back to the list |
+| `↑`, `↓`, `Home`, `End` | Move through the list |
+| `Escape` | Clear the search, or leave an edited contact |
+
+In a recipient or guest field, `↓` and `↑` move through the suggestions,
+`Enter` or `Tab` takes the highlighted one, and `Escape` closes them. An
+address typed in full goes in as typed unless a suggestion carries it.
 
 ## Act
 

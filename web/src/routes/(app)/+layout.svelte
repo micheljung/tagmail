@@ -94,7 +94,9 @@
 		prefs.setNavWidth(prefs.navWidth + step);
 	}
 	const onThread = $derived(page.url.pathname.startsWith('/thread/'));
-	const onMailList = $derived(!onThread && !/^\/(settings|calendar)(\/|$)/.test(page.url.pathname));
+	const onMailList = $derived(
+		!onThread && !/^\/(settings|calendar|contacts)(\/|$)/.test(page.url.pathname)
+	);
 	let unsyncedOpen = $state(false);
 
 	/** A change still on its way after this long gets surfaced; quick ones never flash. */
@@ -202,6 +204,9 @@
 					return true;
 				case 'goLabel':
 					labelJumpOpen = true;
+					return true;
+				case 'goContacts':
+					void goto('/contacts');
 					return true;
 				case 'back':
 					if (page.url.pathname.startsWith('/thread/')) {

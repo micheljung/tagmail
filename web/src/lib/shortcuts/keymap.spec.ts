@@ -55,9 +55,25 @@ describe('ShortcutMatcher', () => {
 		expect(m.match(key('l'))).toBe('goLabel');
 	});
 
+	it('keeps g c for contacts while a lone c composes', () => {
+		const m = new ShortcutMatcher(() => 0);
+		expect(m.match(key('c'))).toBe('compose');
+		m.match(key('g'));
+		expect(m.match(key('c'))).toBe('goContacts');
+	});
+
 	it('lists every bound action in the help', () => {
 		const bound = new Set(HELP.map((h) => h.action));
-		for (const action of ['archive', 'label', 'move', 'delete', 'compose', 'reply', 'markUnread']) {
+		for (const action of [
+			'archive',
+			'label',
+			'move',
+			'delete',
+			'compose',
+			'reply',
+			'markUnread',
+			'goContacts'
+		]) {
 			expect(bound.has(action as never)).toBe(true);
 		}
 	});

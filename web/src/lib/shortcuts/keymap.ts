@@ -7,6 +7,7 @@ export type ShortcutAction =
 	| 'help'
 	| 'goInbox'
 	| 'goLabel'
+	| 'goContacts'
 	| 'escape'
 	| 'select'
 	| 'archive'
@@ -40,6 +41,7 @@ const BINDINGS: Record<string, ShortcutAction> = {
 	'?': 'help',
 	'g i': 'goInbox',
 	'g l': 'goLabel',
+	'g c': 'goContacts',
 	Escape: 'escape',
 	x: 'select',
 	e: 'archive',
@@ -63,6 +65,7 @@ export const HELP: readonly ShortcutHelp[] = [
 	{ keys: ['/'], action: 'search', label: 'Search mail', group: 'Navigate' },
 	{ keys: ['g', 'i'], action: 'goInbox', label: 'Go to Inbox', group: 'Navigate' },
 	{ keys: ['g', 'l'], action: 'goLabel', label: 'Go to label', group: 'Navigate' },
+	{ keys: ['g', 'c'], action: 'goContacts', label: 'Go to contacts', group: 'Navigate' },
 	{ keys: ['?'], action: 'help', label: 'Keyboard shortcuts', group: 'Navigate' },
 	{ keys: ['x'], action: 'select', label: 'Select conversation', group: 'Act' },
 	{ keys: ['e'], action: 'archive', label: 'Archive', group: 'Act' },
