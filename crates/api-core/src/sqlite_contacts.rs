@@ -6,10 +6,8 @@ use std::collections::{HashMap, HashSet};
 use tagmail_store::contacts::{self, ContactData, ContactField, ContactRow};
 use tagmail_store::rusqlite::Connection;
 
-use crate::contact_dto::{
-    ContactDto, ContactFieldDto, ContactImportResultDto, ContactLookupResultDto, ContactMatchDto,
-};
-use crate::contacts::{ContactInput, Correspondent, by_fold, contact_name};
+use crate::contact_dto::{ContactDto, ContactFieldDto, ContactImportResultDto};
+use crate::contacts::{ContactInput, Correspondent, contact_name};
 use crate::dto::AddressDto;
 
 fn store_fields(fields: Vec<ContactFieldDto>) -> Vec<ContactField> {
@@ -144,40 +142,6 @@ pub(crate) fn import(
         }
     }
     Ok((result, written))
-}
-
-pub(crate) fn lookup(
-    conn: &Connection,
-    emails: Vec<String>,
-) -> tagmail_store::Result<ContactLookupResultDto> {
-    let mut names: HashMap<i64, String> = HashMap::new();
-    let mut out = ContactLookupResultDto::default();
-    for (fold, spellings) in by_fold(emails) {
-        let Some(id) = contacts::id_by_email(conn, &fold)? else {
-            continue;
-        };
-        let name = match names.get(&id) {
-            Some(name) => name.clone(),
-            None => {
-                let Some(row) = contacts::get(conn, id)? else {
-                    continue;
-                };
-                let name = contact_dto(row).name;
-                names.insert(id, name.clone());
-                name
-            }
-        };
-        for email in spellings {
-            out.0.insert(
-                email,
-                ContactMatchDto {
-                    contact_id: id,
-                    display_name: name.clone(),
-                },
-            );
-        }
-    }
-    Ok(out)
 }
 
 /// The owner's addresses, lower case: identities and account emails.

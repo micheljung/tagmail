@@ -1,7 +1,7 @@
 //! The address book: validation of `/api/contacts` requests, list search
 //! and sorting, recipient suggestions, and vCard import and export.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tagmail_core::vcard::{self, Card, Typed};
@@ -9,8 +9,8 @@ use tagmail_core::vcard::{self, Card, Typed};
 use crate::api::{Api, Response, bad_request, invalid, query_param};
 use crate::compose::{parse_row_id, valid_address};
 use crate::contact_dto::{
-    ContactDto, ContactFieldDto, ContactImportDto, ContactLookupDto, ContactPatchDto,
-    ContactSourceDto, ContactSuggestionDto, ContactSuggestionsDto, ContactsDto, NewContactDto,
+    ContactDto, ContactFieldDto, ContactImportDto, ContactPatchDto, ContactSourceDto,
+    ContactSuggestionDto, ContactSuggestionsDto, ContactsDto, NewContactDto,
 };
 use crate::routes::RouteId;
 use crate::store::{FeatureDisabled, Store, StoreError};
@@ -28,7 +28,6 @@ const MAX_QUERY_LEN: usize = 200;
 /// Largest `.vcf` import; `tagmail-server` raises its body limit to match.
 pub const MAX_CONTACT_IMPORT: usize = 4 * 1024 * 1024;
 const MAX_IMPORTED_CARDS: usize = 10_000;
-const MAX_LOOKUP_EMAILS: usize = 500;
 pub const DEFAULT_SUGGESTIONS: usize = 10;
 pub const MAX_SUGGESTIONS: usize = 50;
 /// Newest cached messages whose addresses feed suggestions: bounded so a
@@ -492,7 +491,6 @@ impl<S: Store> Api<S> {
             RouteId::UpdateContact => self.update_contact(params[0], body).await,
             RouteId::DeleteContact => self.delete_contact(params[0]).await,
             RouteId::SuggestContacts => self.suggest_contacts(query).await,
-            RouteId::LookupContacts => self.lookup_contacts(body).await,
             RouteId::ImportContacts => self.import_contacts(body).await,
             RouteId::ExportContacts => self.export_contacts().await,
             _ => unreachable!("not a contact route: {route:?}"),
@@ -591,30 +589,6 @@ impl<S: Store> Api<S> {
         Ok(Response::json(200, &ContactSuggestionsDto { suggestions }))
     }
 
-    async fn lookup_contacts(&self, body: &[u8]) -> Served {
-        let lookup: ContactLookupDto = match parse(body) {
-            Ok(lookup) => lookup,
-            Err(resp) => return Ok(resp),
-        };
-        if lookup.emails.len() > MAX_LOOKUP_EMAILS {
-            return Ok(invalid(
-                "emails",
-                format!("at most {MAX_LOOKUP_EMAILS} emails"),
-            ));
-        }
-        let emails: Vec<String> = lookup
-            .emails
-            .into_iter()
-            .filter(|e| valid_address(e.trim()))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        Ok(Response::json(
-            200,
-            &self.store.lookup_contacts(emails).await?,
-        ))
-    }
-
     async fn import_contacts(&self, body: &[u8]) -> Served {
         if body.len() > MAX_CONTACT_IMPORT {
             return Ok(Response::error(
@@ -665,18 +639,6 @@ impl<S: Store> Api<S> {
         ));
         Ok(resp)
     }
-}
-
-/// Groups `emails` by their lower-case form, keeping each spelling: the
-/// lookup answers every spelling the client sent.
-pub fn by_fold(emails: Vec<String>) -> BTreeMap<String, Vec<String>> {
-    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for email in emails {
-        out.entry(email.trim().to_lowercase())
-            .or_default()
-            .push(email);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1046,12 +1008,5 @@ mod tests {
         let keeps = contacts.next().unwrap().unwrap();
         assert_eq!(keeps.display_name.as_deref(), Some("Keeps"));
         assert_eq!(keeps.emails, [field("ok@example.com")]);
-    }
-
-    #[test]
-    fn lookup_groups_spellings() {
-        let grouped = by_fold(vec!["A@x.example".to_owned(), "a@x.example".to_owned()]);
-        assert_eq!(grouped.len(), 1);
-        assert_eq!(grouped["a@x.example"].len(), 2);
     }
 }

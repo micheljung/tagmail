@@ -194,7 +194,6 @@ fn the_route_table_covers_every_api_area() {
         "GET /api/contacts",
         "POST /api/contacts",
         "GET /api/contacts/suggest",
-        "POST /api/contacts/lookup",
         "POST /api/contacts/import",
         "GET /api/contacts/export",
         "GET /api/contacts/{id}",

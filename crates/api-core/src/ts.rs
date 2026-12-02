@@ -212,9 +212,6 @@ pub fn bindings() -> Result<BTreeMap<String, String>, ExportError> {
     file::<ContactFieldDto>(&cfg, &mut files)?;
     file::<ContactImportDto>(&cfg, &mut files)?;
     file::<ContactImportResultDto>(&cfg, &mut files)?;
-    file::<ContactLookupDto>(&cfg, &mut files)?;
-    file::<ContactLookupResultDto>(&cfg, &mut files)?;
-    file::<ContactMatchDto>(&cfg, &mut files)?;
     file::<ContactPatchDto>(&cfg, &mut files)?;
     file::<ContactSourceDto>(&cfg, &mut files)?;
     file::<ContactSuggestionDto>(&cfg, &mut files)?;

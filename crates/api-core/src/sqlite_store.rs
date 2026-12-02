@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::calendar_dto::{CalEventDto, CaldavSettingsDto, CalendarDto};
-use crate::contact_dto::{ContactDto, ContactImportResultDto, ContactLookupResultDto};
+use crate::contact_dto::{ContactDto, ContactImportResultDto};
 use crate::contacts::{ContactInput, Correspondent};
 use crate::dto::{
     AccountDto, AccountStateDto, AddressDto, ArchiveModeDto, AuthMethod, ChangeDto, ChangeOpDto,
@@ -1568,13 +1568,6 @@ impl Store for SqliteStore {
             .collect::<StoreResult<Vec<_>>>()?;
         self.emit_all(changes).await?;
         Ok(result)
-    }
-
-    async fn lookup_contacts(&self, emails: Vec<String>) -> StoreResult<ContactLookupResultDto> {
-        Ok(self
-            .config
-            .read(move |conn| sqlite_contacts::lookup(conn, emails))
-            .await?)
     }
 
     async fn recent_correspondents(&self, window: usize) -> StoreResult<Vec<Correspondent>> {

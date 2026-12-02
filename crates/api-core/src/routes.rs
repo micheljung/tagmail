@@ -70,7 +70,6 @@ pub enum RouteId {
     Contacts,
     CreateContact,
     SuggestContacts,
-    LookupContacts,
     ImportContacts,
     ExportContacts,
     Contact,
@@ -216,11 +215,6 @@ pub const ROUTES: &[Route] = &[
         Method::Get,
         "/api/contacts/suggest",
         RouteId::SuggestContacts,
-    ),
-    route(
-        Method::Post,
-        "/api/contacts/lookup",
-        RouteId::LookupContacts,
     ),
     route(
         Method::Post,
