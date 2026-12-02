@@ -87,6 +87,31 @@ describe('ContactsStore', () => {
 		expect(contacts.contacts).toEqual([]);
 	});
 
+	it('keeps a contact deleted while a change to it is still answered', async () => {
+		const contacts = store({ contacts: [contact(1, 'Ben')] });
+		await contacts.ensure();
+		const saving = contacts.update(1, { favorite: true });
+		await contacts.remove(1);
+		await saving;
+		expect(contacts.contacts).toEqual([]);
+	});
+
+	it('names an address after its contact', async () => {
+		const contacts = store({
+			contacts: [contact(1, 'Ben B.', { emails: [{ value: 'ben@x.ch' }] })]
+		});
+		await contacts.ensure();
+		expect(contacts.named({ name: 'ben', email: 'BEN@x.ch' })).toEqual({
+			name: 'Ben B.',
+			email: 'BEN@x.ch'
+		});
+		expect(contacts.named({ name: null, email: 'cy@x.ch' })).toEqual({
+			name: null,
+			email: 'cy@x.ch'
+		});
+		expect(contacts.named(null)).toBeNull();
+	});
+
 	it('applies contact changes from the feed', async () => {
 		const contacts = store({ contacts: [contact(1, 'Ben'), contact(2, 'Cy')] });
 		await contacts.ensure();

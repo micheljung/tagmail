@@ -2,6 +2,7 @@
 	import type { ThreadRowDto } from '@tagmail/api-types';
 	import { displayName, labelHue, listDate, senderLine } from '../format';
 	import { swipe as swipeAction, type SwipeAllowed, type SwipeDirection } from '../list/swipe';
+	import { contacts } from '../stores';
 	import AccountMarker from './AccountMarker.svelte';
 	import Icon from './Icon.svelte';
 	import LabelChip from './LabelChip.svelte';
@@ -41,7 +42,9 @@
 	const unread = $derived((row?.unreadCount ?? 0) > 0);
 	const labels = $derived(row ? row.labels.filter((l) => l !== hiddenLabel) : []);
 
-	const avatarName = $derived(row?.senders[0] ? displayName(row.senders[0]) : '');
+	/** Senders under their contact names where the address book knows them. */
+	const senders = $derived(row ? row.senders.map((a) => contacts.named(a)) : []);
+	const avatarName = $derived(senders[0] ? displayName(senders[0]) : '');
 	const avatarHue = $derived(labelHue(row?.senders[0]?.email ?? avatarName));
 	const avatarLetter = $derived(Array.from(avatarName.trim())[0]?.toUpperCase() ?? '?');
 
@@ -124,7 +127,7 @@
 		</button>
 		<span class="from">
 			{#if accountName}<AccountMarker id={row.accountId} name={accountName} size={16} />{/if}
-			<span class="who">{senderLine(row.senders)}</span>
+			<span class="who">{senderLine(senders)}</span>
 			{#if row.messageCount > 1}<span class="count">{row.messageCount}</span>{/if}
 		</span>
 		<span class="body">
