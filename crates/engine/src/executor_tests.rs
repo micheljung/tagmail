@@ -1177,7 +1177,7 @@ async fn label_changes(f: &Fixture, from: ChangeCursor) -> Vec<(&'static str, St
     let tagmail_store::Changes::Page { changes, .. } = f
         .stores
         .cache
-        .changes_since(from, 1000, tagmail_core::ChangeFilter::WithCalendar)
+        .changes_since(from, 1000, tagmail_core::ChangeFilter::WITH_CALENDAR)
         .await
         .unwrap()
     else {
@@ -1668,7 +1668,7 @@ async fn folder_convert_runs_on_the_worker_and_registers_the_label() {
     let tagmail_store::Changes::Page { changes, .. } = f
         .stores
         .cache
-        .changes_since(from, 1000, tagmail_core::ChangeFilter::WithCalendar)
+        .changes_since(from, 1000, tagmail_core::ChangeFilter::WITH_CALENDAR)
         .await
         .unwrap()
     else {

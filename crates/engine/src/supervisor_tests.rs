@@ -626,7 +626,7 @@ async fn removing_an_account_purges_its_rows_and_reports_them() {
     let Changes::Page { changes, .. } = f
         .stores
         .cache
-        .changes_since(head, 1000, tagmail_core::ChangeFilter::WithCalendar)
+        .changes_since(head, 1000, tagmail_core::ChangeFilter::WITH_CALENDAR)
         .await
         .unwrap()
     else {
@@ -986,7 +986,7 @@ async fn label_added_in_another_account_is_registered_there() {
         let Changes::Page { changes, .. } = f
             .stores
             .cache
-            .changes_since(head, 1000, tagmail_core::ChangeFilter::WithCalendar)
+            .changes_since(head, 1000, tagmail_core::ChangeFilter::WITH_CALENDAR)
             .await
             .unwrap()
         else {

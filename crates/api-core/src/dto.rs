@@ -138,6 +138,9 @@ pub enum EntityDto {
     CalOp,
     /// A due reminder; only with `include=calendar`.
     Reminder,
+    /// A contact: `upsert` carries a `ContactDto`, `delete` none. Only with
+    /// `include=contacts`.
+    Contact,
     /// An entity this client does not know; skipped.
     #[serde(other)]
     Unknown,

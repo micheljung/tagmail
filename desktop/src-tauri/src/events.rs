@@ -76,25 +76,21 @@ pub async fn run<B: Backend>(backend: Arc<B>, mut starts: Starts, emit: impl Emi
         let Some((store, source)) = backend.events() else {
             continue;
         };
-        let mut session = match EventSession::open(
-            store,
-            &*source,
-            start.since,
-            ChangeFilter::WithCalendar,
-        )
-        .await
-        {
-            Ok(Ok(session)) => session,
-            Ok(Err(OpenError::Gone)) => {
-                emit.emit(RESET, reset_payload(&gone_error()));
-                continue;
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "opening the event session failed");
-                emit.emit(RESET, reset_payload(&internal_error()));
-                continue;
-            }
-        };
+        let mut session =
+            match EventSession::open(store, &*source, start.since, ChangeFilter::WITH_CALENDAR)
+                .await
+            {
+                Ok(Ok(session)) => session,
+                Ok(Err(OpenError::Gone)) => {
+                    emit.emit(RESET, reset_payload(&gone_error()));
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "opening the event session failed");
+                    emit.emit(RESET, reset_payload(&internal_error()));
+                    continue;
+                }
+            };
         loop {
             tokio::select! {
                 event = session.next() => match event {

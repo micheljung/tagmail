@@ -12,7 +12,7 @@ fn thread(id: i64, op: ChangeOp) -> NewChange {
     }
 }
 
-const MAIL: ChangeFilter = ChangeFilter::Mail;
+const MAIL: ChangeFilter = ChangeFilter::MAIL;
 
 fn event(id: i64) -> NewChange {
     NewChange {
@@ -230,7 +230,7 @@ async fn changes_filter_applies_before_limit() {
     assert!(more);
     assert_eq!(next.seq, 5);
 
-    let all = ChangeFilter::WithCalendar;
+    let all = ChangeFilter::WITH_CALENDAR;
     let (with_cal, next, more) = page(db.changes_since(start, 2, all).await.unwrap());
     assert_eq!(with_cal.iter().map(|c| c.seq).collect::<Vec<_>>(), [1, 2]);
     assert!(more);
@@ -289,4 +289,34 @@ async fn trim_after_calendar_only_churn_does_not_gone_a_mail_only_cursor() {
         db.changes_since(cursor, 10, MAIL).await.unwrap(),
         Changes::Page { .. }
     ));
+}
+
+#[tokio::test]
+async fn contacts_need_their_own_include() {
+    let dir = TempDir::new().unwrap();
+    let db = CacheDb::open(&dir.path().join("cache.db")).unwrap();
+    let start = db.head().await.unwrap();
+    let contact = NewChange {
+        entity: Entity::Contact,
+        ..thread(7, ChangeOp::Upsert)
+    };
+    db.write(move |tx| {
+        append(tx, &thread(1, ChangeOp::Upsert))?;
+        append(tx, &contact)?;
+        append(tx, &event(2))
+    })
+    .await
+    .unwrap();
+
+    let seqs = |filter| {
+        let db = &db;
+        async move {
+            let (changes, _, _) = page(db.changes_since(start, 10, filter).await.unwrap());
+            changes.iter().map(|c| c.seq).collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(seqs(MAIL).await, [1]);
+    assert_eq!(seqs(ChangeFilter::WITH_CALENDAR).await, [1, 3]);
+    assert_eq!(seqs(ChangeFilter::new(false, true)).await, [1, 2]);
+    assert_eq!(seqs(ChangeFilter::ALL).await, [1, 2, 3]);
 }

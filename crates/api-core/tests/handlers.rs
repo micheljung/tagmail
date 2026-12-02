@@ -997,7 +997,7 @@ async fn event_session_resumes_coalesces_and_resets() {
         epoch: EPOCH,
         seq: 1,
     };
-    let mut session = EventSession::open(store.clone(), &feed, Some(resume), ChangeFilter::Mail)
+    let mut session = EventSession::open(store.clone(), &feed, Some(resume), ChangeFilter::MAIL)
         .await
         .unwrap()
         .unwrap();
@@ -1046,7 +1046,7 @@ async fn event_session_rejects_stale_resume() {
         epoch: CacheEpoch(7),
         seq: 0,
     };
-    let opened = EventSession::open(store, &feed, Some(stale), ChangeFilter::Mail)
+    let opened = EventSession::open(store, &feed, Some(stale), ChangeFilter::MAIL)
         .await
         .unwrap();
     assert_eq!(opened.err(), Some(OpenError::Gone));
@@ -1056,7 +1056,7 @@ async fn event_session_rejects_stale_resume() {
 async fn empty_filtered_page_advances_session_cursor() {
     let store = Arc::new(MemStore::default());
     let feed = ChangeFeed::new(store.cursor());
-    let mut session = EventSession::open(store.clone(), &feed, None, ChangeFilter::Mail)
+    let mut session = EventSession::open(store.clone(), &feed, None, ChangeFilter::MAIL)
         .await
         .unwrap()
         .unwrap();

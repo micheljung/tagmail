@@ -37,10 +37,12 @@ pub enum Entity {
     CalOp,
     /// A due reminder.
     Reminder,
+    /// A `config.db` contact (`contact.id`).
+    Contact,
 }
 
 impl Entity {
-    const ALL: [Entity; 14] = [
+    const ALL: [Entity; 15] = [
         Entity::Account,
         Entity::Mailbox,
         Entity::Thread,
@@ -55,9 +57,11 @@ impl Entity {
         Entity::Event,
         Entity::CalOp,
         Entity::Reminder,
+        Entity::Contact,
     ];
 
-    /// Entities only readers with [`ChangeFilter::WithCalendar`] see.
+    /// Entities only readers whose filter includes calendars see; contacts
+    /// need their own include.
     pub const CALENDAR: [Entity; 4] = [
         Entity::Calendar,
         Entity::Event,
@@ -81,6 +85,7 @@ impl Entity {
             Entity::Event => "event",
             Entity::CalOp => "cal_op",
             Entity::Reminder => "reminder",
+            Entity::Contact => "contact",
         }
     }
 }
@@ -257,11 +262,22 @@ pub fn changes_since(
     let [a, b, c, d] = Entity::CALENDAR.map(Entity::as_str);
     let mut stmt = conn.prepare_cached(
         "SELECT seq, entity, entity_id, op, payload FROM change_log \
-         WHERE seq > ?1 AND (?3 OR entity NOT IN (?4, ?5, ?6, ?7)) ORDER BY seq LIMIT ?2",
+         WHERE seq > ?1 AND (?3 OR entity NOT IN (?4, ?5, ?6, ?7)) \
+         AND (?8 OR entity != ?9) ORDER BY seq LIMIT ?2",
     )?;
     let mut changes = stmt
         .query_map(
-            params![since.seq, fetch, filter.calendar(), a, b, c, d],
+            params![
+                since.seq,
+                fetch,
+                filter.calendar(),
+                a,
+                b,
+                c,
+                d,
+                filter.contacts(),
+                Entity::Contact.as_str()
+            ],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)?,

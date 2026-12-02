@@ -243,7 +243,7 @@ async fn bulk_windows_carry_the_uid_range_they_added() {
     let tagmail_store::Changes::Page { changes, .. } = t
         .ctx
         .cache
-        .changes_since(head, 10_000, tagmail_core::ChangeFilter::WithCalendar)
+        .changes_since(head, 10_000, tagmail_core::ChangeFilter::WITH_CALENDAR)
         .await
         .unwrap()
     else {
@@ -383,7 +383,7 @@ async fn external_changes_are_applied_per_capability_path() {
         let changes = t
             .ctx
             .cache
-            .changes_since(head, 1000, tagmail_core::ChangeFilter::WithCalendar)
+            .changes_since(head, 1000, tagmail_core::ChangeFilter::WITH_CALENDAR)
             .await
             .unwrap();
         let tagmail_store::Changes::Page { changes, .. } = changes else {
@@ -1025,7 +1025,7 @@ async fn list_records_a_changed_personal_namespace() {
         let cache = ctx.cache.clone();
         async move {
             let tagmail_store::Changes::Page { changes, .. } = cache
-                .changes_since(since, 1000, tagmail_core::ChangeFilter::WithCalendar)
+                .changes_since(since, 1000, tagmail_core::ChangeFilter::WITH_CALENDAR)
                 .await
                 .unwrap()
             else {
