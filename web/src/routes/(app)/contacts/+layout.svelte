@@ -71,82 +71,92 @@
 	}
 </script>
 
-<div class="contacts" class:detail>
-	<section class="list-pane" aria-label="Contacts">
-		<header>
-			<div class="title">
-				<h1>{favoritesOnly ? 'Favorites' : 'Contacts'}</h1>
-				{#if contacts.loaded}<span class="count">{contacts.contacts.length}</span>{/if}
-				<span class="spacer"></span>
-				<TransferMenu bind:this={transfer} />
-			</div>
-			{#if !empty}
-				<label class="search">
-					<Icon name="search" size={18} />
-					<input
-						bind:this={search}
-						bind:value={query}
-						type="search"
-						placeholder="Search contacts"
-						aria-label="Search contacts"
-						autocomplete="off"
-						spellcheck="false"
-						onkeydown={onsearchkey}
-					/>
-				</label>
-			{/if}
-		</header>
-		{#if contacts.loaded && empty}
-			<div class="empty">
-				<span class="mark" aria-hidden="true"><Icon name="contacts" size={40} /></span>
-				<h2>Your address book is empty</h2>
-				<p>Add the people you write to, or bring them over from another app as a vCard file.</p>
-				<div class="cta">
-					<a class="btn primary" href="/contacts/new">
-						<Icon name="personAdd" size={18} />New contact
-					</a>
-					<button class="btn" onclick={() => transfer?.chooseImport()}>
-						<Icon name="upload" size={18} />Import vCard…
+<div class="host">
+	<div class="contacts" class:detail>
+		<section class="list-pane" aria-label="Contacts">
+			<header>
+				<div class="title">
+					<h1>{favoritesOnly ? 'Favorites' : 'Contacts'}</h1>
+					{#if contacts.loaded}<span class="count">{contacts.contacts.length}</span>{/if}
+					<span class="spacer"></span>
+					<TransferMenu bind:this={transfer} />
+				</div>
+				{#if !empty}
+					<label class="search">
+						<Icon name="search" size={18} />
+						<input
+							bind:this={search}
+							bind:value={query}
+							type="search"
+							placeholder="Search contacts"
+							aria-label="Search contacts"
+							autocomplete="off"
+							spellcheck="false"
+							onkeydown={onsearchkey}
+						/>
+					</label>
+				{/if}
+			</header>
+			{#if contacts.loaded && empty}
+				<div class="empty">
+					<span class="mark" aria-hidden="true"><Icon name="contacts" size={40} /></span>
+					<h2>Your address book is empty</h2>
+					<p>Add the people you write to, or bring them over from another app as a vCard file.</p>
+					<div class="cta">
+						<a class="btn primary" href="/contacts/new">
+							<Icon name="personAdd" size={18} />New contact
+						</a>
+						<button class="btn" onclick={() => transfer?.chooseImport()}>
+							<Icon name="upload" size={18} />Import vCard…
+						</button>
+					</div>
+				</div>
+			{:else if contacts.loaded}
+				<ContactList
+					bind:this={listView}
+					bind:query
+					contacts={contacts.contacts}
+					{current}
+					{favoritesOnly}
+				/>
+			{:else if contacts.error}
+				<div class="empty" role="alert">
+					<p>Contacts couldn't load: {errorText(contacts.error)}</p>
+					<button class="btn" onclick={() => void contacts.load().catch(() => undefined)}>
+						Try again
 					</button>
 				</div>
-			</div>
-		{:else if contacts.loaded}
-			<ContactList
-				bind:this={listView}
-				bind:query
-				contacts={contacts.contacts}
-				{current}
-				{favoritesOnly}
-			/>
-		{:else if contacts.error}
-			<div class="empty" role="alert">
-				<p>Contacts couldn't load: {errorText(contacts.error)}</p>
-				<button class="btn" onclick={() => void contacts.load().catch(() => undefined)}>
-					Try again
-				</button>
-			</div>
-		{:else}
-			<ul class="skeleton" aria-label="Loading contacts">
-				{#each [0, 1, 2, 3, 4, 5] as i (i)}<li></li>{/each}
-			</ul>
-		{/if}
-		{#if !detail}
-			<a class="fab" href="/contacts/new" aria-label="New contact">
-				<Icon name="personAdd" size={22} />
-			</a>
-		{/if}
-	</section>
-	<section class="detail-pane">
-		{@render children()}
-	</section>
+			{:else}
+				<ul class="skeleton" aria-label="Loading contacts">
+					{#each [0, 1, 2, 3, 4, 5] as i (i)}<li></li>{/each}
+				</ul>
+			{/if}
+			{#if !detail}
+				<a class="fab" href="/contacts/new" aria-label="New contact">
+					<Icon name="personAdd" size={22} />
+				</a>
+			{/if}
+		</section>
+		<section class="detail-pane">
+			{@render children()}
+		</section>
+	</div>
 </div>
 
 <style>
-	.contacts {
-		display: grid;
-		grid-template-columns: minmax(300px, 380px) minmax(0, 1fr);
+	.host {
+		display: flex;
 		min-height: 0;
 		container-type: inline-size;
+	}
+
+	.contacts {
+		display: grid;
+		flex: 1;
+		grid-template-columns: minmax(300px, 380px) minmax(0, 1fr);
+		grid-template-rows: minmax(0, 1fr);
+		min-width: 0;
+		min-height: 0;
 	}
 
 	.list-pane,

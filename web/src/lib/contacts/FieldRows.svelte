@@ -196,6 +196,10 @@
 			height: 44px;
 		}
 
+		.remove {
+			width: 44px;
+		}
+
 		input,
 		textarea {
 			min-height: 44px;
