@@ -186,7 +186,8 @@ fn bulk_uids(payload: Option<&serde_json::Value>) -> Option<[u32; 2]> {
     serde_json::from_value(payload?.get("uids")?.clone()).ok()
 }
 
-/// `op`, `outbox`, `cal_op` and label jobs are not replica rows.
+/// `op`, `outbox`, `cal_op`, label jobs and contacts (server-only) are not
+/// replica rows.
 fn local_entity(entity: EntityDto) -> Option<Entity> {
     Some(match entity {
         EntityDto::Account => Entity::Account,
@@ -203,6 +204,7 @@ fn local_entity(entity: EntityDto) -> Option<Entity> {
         | EntityDto::FolderJob
         | EntityDto::CalOp
         | EntityDto::Reminder
+        | EntityDto::Contact
         | EntityDto::Unknown => return None,
     })
 }

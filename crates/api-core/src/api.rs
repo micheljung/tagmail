@@ -692,17 +692,19 @@ pub(crate) fn query_param(query: &str, name: &str) -> Option<String> {
         .map(|(_, v)| v.into_owned())
 }
 
-/// The change filter an `include=` query asks for, e.g. `include=calendar`;
-/// clients that send none never see calendar entities.
+/// The change filter an `include=` query asks for, e.g.
+/// `include=calendar,contacts`; clients that send none never see calendar
+/// or contact entities.
 pub fn change_filter(query: &str) -> ChangeFilter {
-    let calendar = form_urlencoded::parse(query.as_bytes())
-        .filter(|(k, _)| k == "include")
-        .any(|(_, v)| v.split(',').any(|i| i == ChangeFilter::INCLUDE_CALENDAR));
-    if calendar {
-        ChangeFilter::WithCalendar
-    } else {
-        ChangeFilter::Mail
-    }
+    let includes = |name: &str| {
+        form_urlencoded::parse(query.as_bytes())
+            .filter(|(k, _)| k == "include")
+            .any(|(_, v)| v.split(',').any(|i| i == name))
+    };
+    ChangeFilter::new(
+        includes(ChangeFilter::INCLUDE_CALENDAR),
+        includes(ChangeFilter::INCLUDE_CONTACTS),
+    )
 }
 
 pub(crate) fn valid_host(host: &str) -> bool {
@@ -988,14 +990,31 @@ mod tests {
 
     #[test]
     fn include_calendar_selects_the_calendar_filter() {
-        assert_eq!(change_filter("since=x"), ChangeFilter::Mail);
-        assert_eq!(change_filter("include=mail"), ChangeFilter::Mail);
+        assert_eq!(change_filter("since=x"), ChangeFilter::MAIL);
+        assert_eq!(change_filter("include=mail"), ChangeFilter::MAIL);
         for q in [
             "include=calendar",
             "since=x&include=mail,calendar",
             "include=x&include=calendar",
         ] {
-            assert_eq!(change_filter(q), ChangeFilter::WithCalendar, "{q}");
+            assert_eq!(change_filter(q), ChangeFilter::WITH_CALENDAR, "{q}");
         }
+    }
+
+    #[test]
+    fn include_contacts_adds_contacts() {
+        assert_eq!(
+            change_filter("include=contacts"),
+            ChangeFilter::new(false, true)
+        );
+        assert_eq!(
+            change_filter("include=calendar,contacts"),
+            ChangeFilter::ALL
+        );
+        assert_eq!(
+            change_filter("include=contacts&include=calendar"),
+            ChangeFilter::ALL
+        );
+        assert!(!change_filter("include=contact").contacts());
     }
 }

@@ -157,20 +157,45 @@ impl FromStr for ChangeCursor {
 }
 
 /// Which change-log entities a reader sees: clients that never asked for
-/// calendar data never receive its entities (appointments plan Decision e).
+/// calendar data (appointments plan Decision e) or contacts never receive
+/// their entities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum ChangeFilter {
-    #[default]
-    Mail,
-    WithCalendar,
+pub struct ChangeFilter {
+    calendar: bool,
+    contacts: bool,
 }
 
 impl ChangeFilter {
-    /// The `include` query value that selects [`ChangeFilter::WithCalendar`].
+    /// Mail entities only.
+    pub const MAIL: ChangeFilter = ChangeFilter {
+        calendar: false,
+        contacts: false,
+    };
+    /// Mail and calendar entities.
+    pub const WITH_CALENDAR: ChangeFilter = ChangeFilter {
+        calendar: true,
+        contacts: false,
+    };
+    /// Every entity.
+    pub const ALL: ChangeFilter = ChangeFilter {
+        calendar: true,
+        contacts: true,
+    };
+    /// The `include` query value that adds calendar entities.
     pub const INCLUDE_CALENDAR: &'static str = "calendar";
+    /// The `include` query value that adds contact entities.
+    pub const INCLUDE_CONTACTS: &'static str = "contacts";
+
+    pub fn new(calendar: bool, contacts: bool) -> ChangeFilter {
+        ChangeFilter { calendar, contacts }
+    }
 
     pub fn calendar(self) -> bool {
-        self == ChangeFilter::WithCalendar
+        self.calendar
+    }
+
+    pub fn contacts(self) -> bool {
+        self.contacts
     }
 }
 

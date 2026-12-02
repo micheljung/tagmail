@@ -370,6 +370,7 @@ fn entity_dto(e: Entity) -> EntityDto {
         Entity::Event => EntityDto::Event,
         Entity::CalOp => EntityDto::CalOp,
         Entity::Reminder => EntityDto::Reminder,
+        Entity::Contact => EntityDto::Contact,
     }
 }
 

@@ -320,7 +320,7 @@ async fn identity_changes_are_published() {
         .cache
         .ctx
         .cache
-        .changes_since(since, 100, tagmail_core::ChangeFilter::WithCalendar)
+        .changes_since(since, 100, tagmail_core::ChangeFilter::WITH_CALENDAR)
         .await
         .unwrap();
     let Changes::Page { changes, .. } = page else {
