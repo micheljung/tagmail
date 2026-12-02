@@ -111,13 +111,15 @@ test('a contact is created, edited, starred, deleted and brought back', async ({
 		'href',
 		'tel:+81312345678'
 	);
-	const saved = (await stored(page)).contacts.find((c) => c.id === 5)!;
-	expect(saved).toMatchObject({
-		org: 'Watanabe Design',
-		birthday: '--02-29',
-		emails: [{ value: 'kenji@watanabe.jp', label: 'work' }],
-		phones: [{ value: '+81 3 1234 5678', label: null }]
-	});
+	// The server writes it to the address book a moment later.
+	await expect
+		.poll(async () => (await stored(page)).contacts.find((c) => c.id === 5))
+		.toMatchObject({
+			org: 'Watanabe Design',
+			birthday: '--02-29',
+			emails: [{ value: 'kenji@watanabe.jp', label: 'work' }],
+			phones: [{ value: '+81 3 1234 5678', label: null }]
+		});
 
 	await detail.getByRole('button', { name: 'Edit' }).click();
 	await page.getByRole('form', { name: 'Edit contact' }).getByLabel('Company').fill('Changed');
@@ -141,10 +143,9 @@ test('a contact is created, edited, starred, deleted and brought back', async ({
 	);
 	await expect(page).toHaveURL(/\/contacts\/5$/);
 	// The delete waited for the undo time, so the contact never left the server.
-	expect((await stored(page)).contacts.find((c) => c.id === 5)).toMatchObject({
-		uid: 'mock-contact-5',
-		favorite: true
-	});
+	await expect
+		.poll(async () => (await stored(page)).contacts.find((c) => c.id === 5))
+		.toMatchObject({ uid: 'mock-contact-5', favorite: true });
 });
 
 test('a contact shows recent conversations and upcoming events with them', async ({ page }) => {
@@ -208,7 +209,9 @@ test('vCards import into the address book and export from it', async ({ page }) 
 		mimeType: 'text/vcard',
 		buffer: Buffer.from(vcf)
 	});
-	await expect(toast(page, 'Imported contacts: 1 new, 1 updated, 1 skipped')).toBeVisible();
+	await expect(
+		toast(page, 'Imported contacts: 1 new, 1 updated, 1 skipped — saving 2 to Personal')
+	).toBeVisible();
 	await expect(contactList(page).getByRole('link', { name: /Ana Sousa/ })).toBeVisible();
 	await contactList(page)
 		.getByRole('link', { name: /Priya Raman/ })

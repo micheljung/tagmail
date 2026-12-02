@@ -194,6 +194,26 @@ test('a contact opens full screen and its back button returns to the list', asyn
 	await expectTouchSize(form.getByRole('button', { name: 'Save' }));
 });
 
+test('a contact made on the phone shows as saving until the server has it', async ({ page }) => {
+	await signIn(page);
+	await page.request.post('/__mock/contact-ops', { data: { outcome: 'hold' } });
+	await page.goto('/contacts');
+	await page.getByRole('main').getByRole('link', { name: 'New contact' }).tap();
+	const form = page.getByRole('form', { name: 'New contact' });
+	await form.getByLabel('First name', { exact: true }).fill('Ana');
+	await form.getByRole('button', { name: 'Save' }).tap();
+	const detail = page.getByRole('article', { name: 'Ana' });
+	await expect(detail.getByRole('status')).toHaveText('Saving to Personal…');
+	await expect(detail).toBeInViewport();
+	await page.request.post('/__mock/contact-ops', { data: { release: true } });
+	await expect(page).toHaveURL(/\/contacts\/5$/);
+	await expect(detail.getByRole('status')).toHaveCount(0);
+	await detail.getByRole('link', { name: 'Back to contacts' }).tap();
+	await expect(
+		page.getByRole('navigation', { name: 'Contact list' }).getByRole('link', { name: /Ana/ })
+	).toHaveAttribute('href', '/contacts/5');
+});
+
 test('touch targets are at least 44 px', async ({ page }) => {
 	await openInbox(page);
 	await expectTouchSize(page.getByRole('button', { name: 'Menu', exact: true }));

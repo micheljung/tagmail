@@ -18,6 +18,13 @@ import type {
 	SendStatusDto
 } from '../../../packages/api-types/src/index.ts';
 import { calOp, calOpList, discardCalOp, hasCalOp, retryCalOp, resetCalOps } from './calOps.ts';
+import {
+	contactOp,
+	contactOpList,
+	discardContactOp,
+	hasContactOp,
+	retryContactOp
+} from './contacts.ts';
 import { accountState, currentIdentities, isInboxNs, isMulti, replyIdentity } from './accounts.ts';
 import { ACCOUNT_B, LABELS, bPositionOf, messageById, type Address, type Row } from './fixture.ts';
 import { quotedBody } from './render.ts';
@@ -469,6 +476,7 @@ export async function writeApi(
 		const seen = ops.get(b.opId);
 		if (seen) return ok(200, seen.dto);
 		if (hasCalOp(b.opId)) return fail(409, 'conflict', 'the op id belongs to a calendar op');
+		if (hasContactOp(b.opId)) return fail(409, 'conflict', 'the op id belongs to a contact op');
 		if (opsMode === 'reject') return fail(503, 'unavailable', 'the account is offline');
 		const accountIds = new Set(b.threadIds.map(accountOf));
 		if (accountIds.size > 1) return fail(409, 'conflict', 'send one op per account');
@@ -488,7 +496,8 @@ export async function writeApi(
 				mailboxId: b.mailboxId ?? null,
 				createdAt: Math.floor(Date.now() / 1000),
 				domain: 'mail',
-				calendar: null
+				calendar: null,
+				contact: null
 			},
 			before: new Map()
 		};
@@ -503,11 +512,26 @@ export async function writeApi(
 				...[...ops.values()]
 					.map((o) => o.dto)
 					.filter((o) => o.status !== 'done' && (!status || o.status === status)),
-				...calOpList(status)
+				...calOpList(status),
+				...contactOpList(status)
 			]
 		});
 	}
 	let m = /^\/api\/ops\/([^/]+)(\/retry)?$/.exec(path);
+	if (m && hasContactOp(decodeURIComponent(m[1]))) {
+		const opId = decodeURIComponent(m[1]);
+		const status = contactOp(opId)!.status;
+		if (m[2] && method === 'POST') {
+			if (status !== 'failed') return fail(409, 'conflict', 'only failed ops can be retried');
+			return ok(202, retryContactOp(ctx, opId));
+		}
+		if (!m[2] && method === 'DELETE') {
+			if (status === 'done') return fail(404, 'not_found', 'no such op');
+			discardContactOp(ctx, opId);
+			return ok(204, '');
+		}
+		return ok(200, contactOp(opId));
+	}
 	if (m && hasCalOp(decodeURIComponent(m[1]))) {
 		const opId = decodeURIComponent(m[1]);
 		const status = calOp(opId)!.status;

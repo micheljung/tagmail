@@ -87,15 +87,19 @@ test('a sender is added to contacts in one click and then opens there', async ({
 	const add = page.getByRole('button', { name: 'Add to contacts' });
 	await add.click();
 	await expect(toast(page, 'Added Kenji Watanabe to contacts')).toBeVisible();
-	expect((await stored(page)).find((c) => c.name === 'Kenji Watanabe')).toMatchObject({
-		given: 'Kenji',
-		family: 'Watanabe',
-		emails: [{ value: 'kenji@watanabe.jp' }]
-	});
+	// It shows as a contact at once, while the server still writes it.
 	const view = page.getByRole('link', { name: 'View contact' });
 	await expect(view).toBeVisible();
+	await expect
+		.poll(async () => (await stored(page)).find((c) => c.name === 'Kenji Watanabe'))
+		.toMatchObject({
+			given: 'Kenji',
+			family: 'Watanabe',
+			emails: [{ value: 'kenji@watanabe.jp' }]
+		});
 	await view.click();
 	await expect(page.getByRole('heading', { name: 'Kenji Watanabe', level: 1 })).toBeVisible();
+	await expect(page).toHaveURL(/\/contacts\/5$/);
 });
 
 test('mail shows contact names for known addresses', async ({ page }) => {
