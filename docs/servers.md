@@ -175,7 +175,7 @@ unless you pick another.
 |--------|--------|
 | Radicale | Tested: integration tests run against it |
 | Stalwart | Tested: integration tests run against it |
-| Hetzner webmail (Horde) | Expected to work; discovery and sync tested against recorded responses |
+| Hetzner webmail (Horde) | Discovery and sync tested against responses recorded from a live account (2026-12-02) |
 | Fastmail, iCloud, other CardDAV servers | Expected to work; not tested |
 | Google | Not supported |
 
@@ -197,23 +197,31 @@ password to use. Contacts of a Gmail account are not available.
 
 ## Probe results
 
-| | Dovecot 2.4.5 | Stalwart v0.15.3 | Gmail | Fastmail |
-|---|---|---|---|---|
-| Probed | 2026-11-23, `test/compose.yml` | 2026-11-23, `test/compose.yml` | not yet probed | not yet probed |
-| `PERMANENTFLAGS` has `\*` | yes | yes | not yet probed | not yet probed |
-| Keyword visible in the same session | yes | yes | not yet probed | not yet probed |
-| Keyword persists across sessions | yes | yes | not yet probed | not yet probed |
-| Distinct keywords on one message (bound: 128) | all 128 stored | 98 stored, then silently dropped (no `NO`) | not yet probed | not yet probed |
-| `OBJECTID` (EMAILID) | not advertised | advertised | not yet probed | not yet probed |
-| `EMAILID` equal after `COPY` | n/a | yes | not yet probed | not yet probed |
-| `RFC822.SIZE` differs after `COPY` | no (248 / 248) | no (248 / 248) | not yet probed | not yet probed |
-| `COPYUID` reported | yes | yes | not yet probed | not yet probed |
-| `CONDSTORE` / `QRESYNC` | yes / yes | yes / yes | not yet probed | not yet probed |
-| `MOVE`, `UIDPLUS`, `IDLE` | yes | yes | not yet probed | not yet probed |
-| Special-use mailboxes | `\Junk`, `\Drafts`, `\Sent`, `\Archive`, `\Trash` | `\Trash` ("Deleted Items"), `\Drafts`, `\Junk` ("Junk Mail"), `\Sent` ("Sent Items"); no `\Archive` | not yet probed | not yet probed |
-| Sent saved by the server on SMTP submission | manual, see below | manual, see below | not yet probed | not yet probed |
+| | Dovecot 2.4.5 | Hetzner (Dovecot) | Stalwart v0.15.3 | Gmail | Fastmail |
+|---|---|---|---|---|---|
+| Probed | 2026-11-23, `test/compose.yml` | 2026-12-02, live account (`test/capture-hetzner.sh`) | 2026-11-23, `test/compose.yml` | not yet probed | not yet probed |
+| `PERMANENTFLAGS` has `\*` | yes | not probed | yes | not yet probed | not yet probed |
+| Keyword visible in the same session | yes | not probed | yes | not yet probed | not yet probed |
+| Keyword persists across sessions | yes | not probed | yes | not yet probed | not yet probed |
+| Distinct keywords on one message (bound: 128) | all 128 stored | not probed | 98 stored, then silently dropped (no `NO`) | not yet probed | not yet probed |
+| `OBJECTID` (EMAILID) | not advertised | not advertised | advertised | not yet probed | not yet probed |
+| `EMAILID` equal after `COPY` | n/a | not probed | yes | not yet probed | not yet probed |
+| `RFC822.SIZE` differs after `COPY` | no (248 / 248) | not probed | no (248 / 248) | not yet probed | not yet probed |
+| `COPYUID` reported | yes | not probed | yes | not yet probed | not yet probed |
+| `CONDSTORE` / `QRESYNC` | yes / yes | yes / yes | yes / yes | not yet probed | not yet probed |
+| `MOVE`, `UIDPLUS`, `IDLE` | yes | yes | yes | not yet probed | not yet probed |
+| Special-use mailboxes | `\Junk`, `\Drafts`, `\Sent`, `\Archive`, `\Trash` | `\Trash`, `\Sent`, `\Drafts`, `\Junk` (`INBOX.spambucket`); no `\Archive` | `\Trash` ("Deleted Items"), `\Drafts`, `\Junk` ("Junk Mail"), `\Sent` ("Sent Items"); no `\Archive` | not yet probed | not yet probed |
+| Sent saved by the server on SMTP submission | manual, see below | not probed | manual, see below | not yet probed | not yet probed |
 
 Consequences for Tagmail:
+
+- Hetzner puts every folder under the `INBOX.` namespace (delimiter `.`)
+  and tags the standard ones with special-use attributes. The junk folder
+  is called `INBOX.spambucket`, so Tagmail must use the `\Junk` attribute,
+  not a name guess. There is no `\Archive` mailbox (like Stalwart), and
+  `INBOX.Templates` carries no attribute. The recorded layout is the
+  `hetzner_server()` fake in `crates/engine/src/executor_tests.rs`; the raw
+  session is `crates/dav/tests/fixtures/hetzner/imap_session.txt`.
 
 - `RFC822.SIZE` is stable across copies on both servers, so a size-including
   hash identity is stable there. The probe is how a server where it is not
