@@ -9,7 +9,7 @@ use time::{Date, Duration, Month};
 
 use crate::seed::Rng;
 
-pub const CAL_USER_COUNT: u32 = 48;
+pub const CAL_USER_COUNT: u32 = 50;
 const CAL_USER_PREFIX: &str = "cal";
 const CAL_PASSWORD: &str = "engine";
 const PROPS_FILE: &str = ".Radicale.props";
