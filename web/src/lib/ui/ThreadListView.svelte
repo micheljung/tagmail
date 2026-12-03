@@ -483,7 +483,7 @@
 						{@const row = id === undefined ? undefined : ops.project(list.rows.get(id))}
 						<ThreadRow
 							{row}
-							{active}
+							active={active && !prefs.phone}
 							checked={id !== undefined && list.checked.has(id)}
 							labelName={(key) => nav.labelName(key)}
 							labelColor={(key) => nav.labelColor(key)}
