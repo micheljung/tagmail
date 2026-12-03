@@ -590,8 +590,8 @@ async fn gmail_mode_archives_by_leaving_inbox_for_all() {
     f.engine.shutdown().await;
 }
 
-/// Dovecot with an `INBOX.` personal namespace and no SPECIAL-USE, like
-/// Hetzner: every folder lives under INBOX, delimited by `.`.
+/// Dovecot with an `INBOX.` personal namespace and no SPECIAL-USE
+/// attributes: every folder lives under INBOX, delimited by `.`.
 fn inbox_namespace_server() -> Shared {
     let srv = server(CAPS);
     {
@@ -602,6 +602,65 @@ fn inbox_namespace_server() -> Shared {
         s.add_mailbox("INBOX.Drafts", None, 300);
     }
     srv
+}
+
+/// A Hetzner mailbox as recorded on 2026-12-02 (`docs/servers.md`):
+/// `INBOX.` namespace, special-use attributes on the standard folders,
+/// junk named `spambucket`, no Archive.
+fn hetzner_server() -> Shared {
+    let srv = inbox_namespace_server();
+    {
+        let mut s = lock(&srv);
+        s.mailboxes.retain(|m| m.name == "INBOX");
+        s.namespace = Some("INBOX.".into());
+        s.add_mailbox("INBOX.Trash", Some(SpecialUse::Trash), 200);
+        s.add_mailbox("INBOX.Sent", Some(SpecialUse::Sent), 300);
+        s.add_mailbox("INBOX.Drafts", Some(SpecialUse::Drafts), 400);
+        s.add_mailbox("INBOX.Templates", None, 500);
+        s.add_mailbox("INBOX.spambucket", Some(SpecialUse::Junk), 600);
+    }
+    srv
+}
+
+/// Junk is the server's `\Junk` folder, not a second `INBOX.Junk`.
+#[tokio::test]
+async fn spam_uses_the_hetzner_spambucket() {
+    let srv = hetzner_server();
+    lock(&srv).append("INBOX", msg("spam@x", "Spam me", 1_790_000_000));
+    lock(&srv).append("INBOX", msg("bin@x", "Bin me", 1_790_000_100));
+    let f = fixture(&srv).await;
+    f.engine.start_all().await.unwrap();
+    eventually("initial sync", || f.all_live()).await;
+    let (spam, bin) = (f.thread_of("spam@x").await, f.thread_of("bin@x").await);
+
+    created(
+        f.engine
+            .queue_op(op("spam-hz", OpKind::Spam, spam))
+            .await
+            .unwrap(),
+    );
+    created(
+        f.engine
+            .queue_op(op("trash-hz", OpKind::Trash, bin))
+            .await
+            .unwrap(),
+    );
+    eventually("done", || async {
+        f.status("spam-hz").await == OpStatusDto::Done
+            && f.status("trash-hz").await == OpStatusDto::Done
+    })
+    .await;
+    {
+        let mut s = lock(&srv);
+        assert!(s.uid_of("INBOX.spambucket", "spam@x").is_some());
+        assert!(s.uid_of("INBOX.Trash", "bin@x").is_some());
+        assert!(s.uid_of("INBOX", "spam@x").is_none());
+        assert!(
+            s.mailboxes.iter().all(|m| m.name != "INBOX.Junk"),
+            "no second junk folder"
+        );
+    }
+    f.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -669,7 +728,7 @@ async fn trash_and_junk_are_created_under_the_inbox_namespace() {
     f.engine.shutdown().await;
 }
 
-/// A new Hetzner account: only INBOX, so no other folder shows where the
+/// A fresh account with only INBOX, so no other folder shows where the
 /// namespace is; only NAMESPACE does.
 #[tokio::test]
 async fn trash_is_created_in_the_personal_namespace() {
