@@ -35,6 +35,8 @@ function detail(organizer: string | null, guests: string[]): EventDetailDto {
 		organizedByMe: false,
 		recurring: false,
 		fixedAllDay: false,
+		ruleHidden: false,
+		masterStart: '',
 		fields: {
 			summary: null,
 			location: null,
@@ -44,7 +46,8 @@ function detail(organizer: string | null, guests: string[]): EventDetailDto {
 			allDay: false,
 			tzid: null,
 			attendees: guests.map((email) => ({ email })),
-			alarms: []
+			alarms: [],
+			recurrence: null
 		}
 	};
 }

@@ -3,6 +3,7 @@ import type { FrequencyDto } from "./FrequencyDto";
 import type { WeekdayNumDto } from "./WeekdayNumDto";
 
 /**
- * An RRULE with its EXDATEs; times as in [`InvitationEventDto`].
+ * An RRULE with its EXDATEs; times as in [`InvitationEventDto`]. As
+ * input `exdates` is ignored.
  */
 export type RecurrenceDto = { frequency: FrequencyDto, interval: number, count: number | null, until: string | null, byDay: Array<WeekdayNumDto>, byMonthDay: Array<number>, byMonth: Array<number>, exdates: Array<string>, };

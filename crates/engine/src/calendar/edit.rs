@@ -11,11 +11,13 @@ use tagmail_api_core::compose::{ComposeError, ComposeResult};
 use tagmail_api_core::compose_dto::IdentityDto;
 use tagmail_api_core::dto::AddressDto;
 use tagmail_api_core::{Submitted, WriteError, WriteResult, event_fields};
-use tagmail_calendar::{EditOrganizer, Method};
+use tagmail_calendar::{
+    EditOrganizer, EventFields, EventTime, Frequency, LocalTime, MAX_COUNT, Method, Recurrence,
+};
 use tagmail_core::AccountId;
 use tagmail_store::calendar::{self, Scheduling};
 use tagmail_store::rusqlite::{OptionalExtension, params};
-use time::OffsetDateTime;
+use time::{OffsetDateTime, PrimitiveDateTime};
 
 use super::executor::{self, CalOp, CalOpKind, FOLLOWING_SUFFIX};
 use super::invite::record;
@@ -44,6 +46,72 @@ fn new_uid() -> String {
 
 fn invalid(field: &str, message: impl Into<String>) -> WriteError {
     WriteError::invalid(field, message)
+}
+
+/// The most times a changed rule may skip between occurrences.
+const MAX_INTERVAL: u16 = 999;
+/// The most weeks a monthly or yearly BYDAY ordinal counts.
+const MAX_ORDINAL: i16 = 5;
+/// The most days a BYMONTHDAY counts.
+const MAX_MONTH_DAY: u8 = 31;
+
+/// Whether `until` ends before `start`. A UTC `until` of a zoned start
+/// is compared by date with a day of slack, as the zone may differ.
+fn ends_before(until: &EventTime, start: &LocalTime) -> bool {
+    let (wall, zone) = match start {
+        LocalTime::Date(d) => (d.midnight(), None),
+        LocalTime::DateTime { local, zone } => (*local, zone.as_deref()),
+    };
+    let at = PrimitiveDateTime::new(until.instant.date(), until.instant.time());
+    if until.all_day {
+        at.date() < wall.date()
+    } else if until.floating || zone == Some("UTC") || start.is_date() {
+        at < wall
+    } else {
+        at.date().next_day().is_some_and(|d| d < wall.date())
+    }
+}
+
+/// The checks a rule the editor changed must pass; a stored rule sent
+/// back unchanged is never checked.
+fn check_rule(rule: &Recurrence, start: &LocalTime) -> Result<(), WriteError> {
+    let bad = |why: String| Err(invalid("recurrence", why));
+    let ordinals = match rule.frequency {
+        Frequency::Daily | Frequency::Weekly => false,
+        Frequency::Monthly | Frequency::Yearly => true,
+        _ => return bad("repeat daily, weekly, monthly or yearly".to_owned()),
+    };
+    if !(1..=MAX_INTERVAL).contains(&rule.interval) {
+        return bad(format!("repeat every 1 to {MAX_INTERVAL}"));
+    }
+    if rule
+        .count
+        .is_some_and(|c| c == 0 || usize::try_from(c).map_or(true, |c| c > MAX_COUNT))
+    {
+        return bad(format!("end after 1 to {MAX_COUNT} occurrences"));
+    }
+    if rule.count.is_some() && rule.until.is_some() {
+        return bad("end on a date or after a number of occurrences, not both".to_owned());
+    }
+    if rule.until.as_ref().is_some_and(|u| ends_before(u, start)) {
+        return bad("the end date is before the start".to_owned());
+    }
+    if rule
+        .by_month_day
+        .iter()
+        .any(|d| *d == 0 || d.unsigned_abs() > MAX_MONTH_DAY)
+    {
+        return bad(format!("days of the month are 1 to {MAX_MONTH_DAY}"));
+    }
+    if rule.by_day.iter().any(|d| {
+        d.ordinal
+            .is_some_and(|o| !ordinals || o == 0 || o.abs() > MAX_ORDINAL)
+    }) {
+        return bad(format!(
+            "a weekday of the month is its 1st to {MAX_ORDINAL}th or last ones"
+        ));
+    }
+    Ok(())
 }
 
 fn unreadable(e: impl ToString) -> WriteError {
@@ -300,6 +368,30 @@ impl<F: ConnectorFactory> Engine<F> {
                     held_zone.as_deref() == Some(z) || tagmail_calendar::is_known_zone(z)
                 })
                 .map_err(|(field, why)| invalid(field, why))?;
+                let held_master = before.as_ref().and_then(tagmail_calendar::fields);
+                let rule_changed = !tagmail_calendar::rule_eq(
+                    fields.recurrence.as_ref(),
+                    held_master.as_ref().and_then(|h| h.recurrence.as_ref()),
+                );
+                if rule_changed {
+                    if matches!(&occurrence, Some((_, CalScopeDto::This))) {
+                        return Err(invalid(
+                            "recurrence",
+                            "one occurrence cannot repeat; change this and following or all",
+                        ));
+                    }
+                    if dto.replace_rule != Some(true)
+                        && before.as_ref().is_some_and(tagmail_calendar::rule_hidden)
+                    {
+                        return Err(invalid(
+                            "recurrence",
+                            "this rule has parts the editor cannot show; confirm replacing it",
+                        ));
+                    }
+                    if let Some(rule) = &fields.recurrence {
+                        check_rule(rule, &fields.start)?;
+                    }
+                }
                 let held = before.as_ref().and_then(|c| match &occurrence {
                     Some((rid, _)) => tagmail_calendar::fields_at(c, rid),
                     None => tagmail_calendar::fields(c),
@@ -336,7 +428,6 @@ impl<F: ConnectorFactory> Engine<F> {
                     ),
                     None => Some(fields.clone()),
                 };
-                let held_master = before.as_ref().and_then(tagmail_calendar::fields);
                 let toggled = match (&held_master, &series_fields) {
                     (Some(h), Some(f)) => {
                         h.start.is_date() != f.start.is_date() || h.start.zone() != f.start.zone()
@@ -424,10 +515,27 @@ impl<F: ConnectorFactory> Engine<F> {
                             ics, rid, &next_uid, &addresses, organized, now,
                         )
                         .map_err(|e| invalid("recurrenceId", e.to_string()))?;
+                        // An unchanged rule is the rest's own, so the COUNT
+                        // `split` lowered stays; a changed one counts from here.
+                        let kept;
+                        let rest_fields = if rule_changed {
+                            &fields
+                        } else {
+                            let own = tagmail_calendar::parse(rest.as_bytes())
+                                .ok()
+                                .as_ref()
+                                .and_then(tagmail_calendar::fields)
+                                .ok_or_else(|| unreadable("the new series cannot be read"))?;
+                            kept = EventFields {
+                                recurrence: own.recurrence,
+                                ..fields.clone()
+                            };
+                            &kept
+                        };
                         let next = tagmail_calendar::edit_all(
                             rest.as_bytes(),
                             rid,
-                            &fields,
+                            rest_fields,
                             adds_organizer,
                             agent,
                             false,
@@ -446,6 +554,21 @@ impl<F: ConnectorFactory> Engine<F> {
                                 let request = tagmail_calendar::request(ics.as_bytes())
                                     .map_err(unreadable)?;
                                 messages.push((suffix, to.clone(), request, Method::Request));
+                            }
+                            if !next.dropped.is_empty() {
+                                let cancel = tagmail_calendar::cancel(
+                                    next.ics.as_bytes(),
+                                    Some(&next.dropped),
+                                    next.sequence,
+                                    now,
+                                )
+                                .map_err(unreadable)?;
+                                messages.push((
+                                    format!("{FOLLOWING_SUFFIX}{CANCEL_SUFFIX}"),
+                                    next.dropped.clone(),
+                                    cancel,
+                                    Method::Cancel,
+                                ));
                             }
                         }
                         let mut then = CalOp::new(
@@ -480,6 +603,15 @@ impl<F: ConnectorFactory> Engine<F> {
                             ),
                         }
                         .map_err(unreadable)?;
+                        if rule_changed
+                            && !tagmail_calendar::parse(edited.ics.as_bytes())
+                                .is_ok_and(|c| tagmail_calendar::starts_on_rule(&c))
+                        {
+                            return Err(invalid(
+                                "recurrence",
+                                "the series start is not on this rule",
+                            ));
+                        }
                         if schedules && edited.significant {
                             let request = tagmail_calendar::request(edited.ics.as_bytes())
                                 .map_err(unreadable)?;

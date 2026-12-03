@@ -66,17 +66,15 @@ pub(crate) mod card {
     use std::collections::HashMap;
 
     use mail_parser::html_to_text;
-    use tagmail_calendar::{
-        Event, EventStatus, EventTime, Frequency, Method, ParticipationStatus, Recurrence,
-    };
-    use time::{Duration, OffsetDateTime, UtcOffset, Weekday};
+    use tagmail_calendar::{Event, EventStatus, EventTime, Method, ParticipationStatus};
+    use time::{Duration, OffsetDateTime};
 
     use crate::api::Response;
     use crate::calendar_dto::{
-        AutoApplyDto, EventStatusDto, FrequencyDto, InvitationAttendeeDto, InvitationDto,
-        InvitationEventDto, InvitationMethodDto, InvitationOrganizerDto, PartstatDto,
-        RecurrenceDto, SenderAuthDto, WeekdayDto, WeekdayNumDto,
+        AutoApplyDto, EventStatusDto, InvitationAttendeeDto, InvitationDto, InvitationEventDto,
+        InvitationMethodDto, InvitationOrganizerDto, PartstatDto, SenderAuthDto,
     };
+    use crate::event_fields::{recurrence_dto, time_text};
     use crate::itip_auth::{self, IncomingVersion, StoredVersion};
     use crate::mime::reduce::CalendarParts;
     use crate::store::{InvitationContext, StoredCopy};
@@ -429,26 +427,6 @@ pub(crate) mod card {
         }
     }
 
-    fn wall_clock(t: OffsetDateTime) -> String {
-        format!(
-            "{}T{:02}:{:02}:{:02}",
-            t.date(),
-            t.hour(),
-            t.minute(),
-            t.second()
-        )
-    }
-
-    fn time_text(t: &EventTime) -> String {
-        if t.all_day {
-            t.instant.date().to_string()
-        } else if t.floating {
-            wall_clock(t.instant)
-        } else {
-            format!("{}Z", wall_clock(t.instant.to_offset(UtcOffset::UTC)))
-        }
-    }
-
     /// RFC 5545 §3.6.1: without DTEND or DURATION an all-day event lasts
     /// one day and a timed one ends when it starts.
     fn end_text(event: &Event) -> String {
@@ -470,50 +448,6 @@ pub(crate) mod card {
             ParticipationStatus::Tentative => PartstatDto::Tentative,
             ParticipationStatus::Delegated => PartstatDto::Delegated,
             ParticipationStatus::Other(_) => PartstatDto::Other,
-        }
-    }
-
-    fn weekday_dto(weekday: Weekday) -> WeekdayDto {
-        match weekday {
-            Weekday::Monday => WeekdayDto::Mo,
-            Weekday::Tuesday => WeekdayDto::Tu,
-            Weekday::Wednesday => WeekdayDto::We,
-            Weekday::Thursday => WeekdayDto::Th,
-            Weekday::Friday => WeekdayDto::Fr,
-            Weekday::Saturday => WeekdayDto::Sa,
-            Weekday::Sunday => WeekdayDto::Su,
-        }
-    }
-
-    fn frequency_dto(frequency: Frequency) -> FrequencyDto {
-        match frequency {
-            Frequency::Secondly => FrequencyDto::Secondly,
-            Frequency::Minutely => FrequencyDto::Minutely,
-            Frequency::Hourly => FrequencyDto::Hourly,
-            Frequency::Daily => FrequencyDto::Daily,
-            Frequency::Weekly => FrequencyDto::Weekly,
-            Frequency::Monthly => FrequencyDto::Monthly,
-            Frequency::Yearly => FrequencyDto::Yearly,
-        }
-    }
-
-    fn recurrence_dto(r: &Recurrence) -> RecurrenceDto {
-        RecurrenceDto {
-            frequency: frequency_dto(r.frequency),
-            interval: r.interval,
-            count: r.count,
-            until: r.until.as_ref().map(time_text),
-            by_day: r
-                .by_day
-                .iter()
-                .map(|d| WeekdayNumDto {
-                    ordinal: d.ordinal,
-                    weekday: weekday_dto(d.weekday),
-                })
-                .collect(),
-            by_month_day: r.by_month_day.clone(),
-            by_month: r.by_month.clone(),
-            exdates: r.exdates.iter().map(time_text).collect(),
         }
     }
 

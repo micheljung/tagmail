@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tagmail_api_core::calendar_dto::{
-    CalEditDto, CalEditKindDto, CalScopeDto, EventAttendeeDto, EventFieldsDto, RsvpPartstatDto,
+    CalEditDto, CalEditKindDto, CalScopeDto, EventAttendeeDto, EventFieldsDto, FrequencyDto,
+    RecurrenceDto, RsvpPartstatDto,
 };
 use tagmail_api_core::compose::Compose;
 use tagmail_api_core::mime::reduce::{CalendarParts, calendar_parts};
@@ -908,6 +909,7 @@ fn fields(summary: &str, start: &str, attendees: &[&str]) -> EventFieldsDto {
             })
             .collect(),
         alarms: vec![15],
+        recurrence: None,
     }
 }
 
@@ -924,6 +926,7 @@ fn edit(op_id: &str, kind: CalEditKindDto, href: Option<&str>) -> CalEditDto {
         send_decline: None,
         recurrence_id: None,
         scope: None,
+        replace_rule: None,
     }
 }
 
@@ -2051,4 +2054,509 @@ async fn applying_an_older_reply_by_hand_is_refused() {
         matches!(&refused, WriteError::Invalid { message, .. } if message.contains("newer reply")),
         "{refused}"
     );
+}
+
+/// An event of mine with `guests` at 12:00 Zurich from 2099-12-01 (a
+/// Tuesday), made a series by the master `lines` and `overrides` of its
+/// uid, as another client would store it.
+async fn my_series(
+    f: &Fixture,
+    op_id: &str,
+    guests: &[&str],
+    lines: &str,
+    overrides: impl FnOnce(&str) -> String,
+) -> String {
+    let href = f
+        .put(
+            &format!("{op_id}-0"),
+            None,
+            fields("Plan", "12:00:00", guests),
+        )
+        .await;
+    let (_, stored) = f.connector.dav.resource(&href).unwrap();
+    let uid = stored
+        .lines()
+        .find_map(|l| l.strip_prefix("UID:"))
+        .unwrap()
+        .to_owned();
+    let series = stored
+        .replacen("END:VEVENT", &format!("{lines}\r\nEND:VEVENT"), 1)
+        .replace(
+            "END:VCALENDAR",
+            &format!("{}END:VCALENDAR", overrides(&uid)),
+        );
+    f.connector
+        .dav
+        .put(href.rsplit('/').next().unwrap(), "\"r2\"", &series);
+    f.engine.settings_changed(ACCOUNT);
+    while cached_fields(f, &href).await.1.as_deref() != Some("\"r2\"") {
+        tokio::time::sleep(POLL_STEP).await;
+    }
+    href
+}
+
+/// An override of day `day` of [`my_series`] moved to 14:00, with `guest`
+/// alone.
+fn moved_with(uid: &str, day: u8, guest: &str) -> String {
+    format!(
+        "BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTAMP:20261101T120000Z\r\n\
+         RECURRENCE-ID;TZID=Europe/Zurich:209912{day:02}T120000\r\n\
+         DTSTART;TZID=Europe/Zurich:209912{day:02}T140000\r\n\
+         DTEND;TZID=Europe/Zurich:209912{day:02}T150000\r\nSUMMARY:Plan\r\n\
+         ORGANIZER:mailto:{ME}\r\nATTENDEE:mailto:{guest}\r\nEND:VEVENT\r\n"
+    )
+}
+
+fn day_of(day: u8) -> String {
+    format!("TZID=Europe/Zurich:209912{day:02}T120000")
+}
+
+/// The editor's fields of the occurrence `rid` of the cached `href`.
+async fn occurrence_fields(f: &Fixture, href: &str, rid: &str) -> EventFieldsDto {
+    let href = href.to_owned();
+    let ics = f
+        .stores
+        .cache
+        .read(move |c| {
+            let id: i64 = c.query_row("SELECT id FROM cal_event WHERE href = ?1", [href], |r| {
+                r.get(0)
+            })?;
+            Ok(calendar::event_ics(c, id)?.unwrap())
+        })
+        .await
+        .unwrap();
+    let parsed = tagmail_calendar::parse(&ics).unwrap();
+    tagmail_api_core::event_fields::fields_dto(&tagmail_calendar::fields_at(&parsed, rid).unwrap())
+}
+
+fn rule(frequency: FrequencyDto, count: Option<u32>) -> RecurrenceDto {
+    RecurrenceDto {
+        frequency,
+        interval: 1,
+        count,
+        until: None,
+        by_day: Vec::new(),
+        by_month_day: Vec::new(),
+        by_month: Vec::new(),
+        exdates: Vec::new(),
+    }
+}
+
+fn scoped(
+    op_id: &str,
+    href: &str,
+    rid: Option<String>,
+    scope: CalScopeDto,
+    event: EventFieldsDto,
+) -> CalEditDto {
+    CalEditDto {
+        event: Some(event),
+        recurrence_id: rid,
+        scope: Some(scope),
+        ..edit(op_id, CalEditKindDto::Put, Some(href))
+    }
+}
+
+fn refused_with(refused: &WriteError, wanted: &str) -> bool {
+    matches!(refused, WriteError::Invalid { field, message }
+        if field == "recurrence" && message.contains(wanted))
+}
+
+/// The queued mails: op id, envelope recipients and the message.
+async fn outbox_mails(f: &Fixture) -> Vec<(String, String, String)> {
+    let rows: Vec<(String, String, String)> = f
+        .stores
+        .config
+        .read(|c| {
+            let mut stmt =
+                c.prepare("SELECT op_id, recipients, mime_file FROM outbox ORDER BY id")?;
+            Ok(stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<tagmail_store::rusqlite::Result<_>>()?)
+        })
+        .await
+        .unwrap();
+    rows.into_iter()
+        .map(|(id, to, file)| {
+            let mail = std::fs::read_to_string(f.stores.outbox.join(file)).unwrap();
+            (id, to, mail)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn one_occurrence_cannot_change_the_rule() {
+    let f = fixture(Scheduling::default()).await;
+    let href = my_series(
+        &f,
+        "t-1",
+        &[],
+        "RRULE:FREQ=DAILY;COUNT=5\r\nEXDATE;TZID=Europe/Zurich:20991202T120000",
+        |_| String::new(),
+    )
+    .await;
+    let mut event = occurrence_fields(&f, &href, &day_of(3)).await;
+    assert_eq!(event.recurrence.as_ref().unwrap().exdates.len(), 1);
+    event.summary = Some("Alone".into());
+    let mut changed = event.clone();
+    changed.recurrence.as_mut().unwrap().count = Some(3);
+    let refused = f
+        .engine
+        .edit(scoped(
+            "t-2",
+            &href,
+            Some(day_of(3)),
+            CalScopeDto::This,
+            changed,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        refused_with(&refused, "one occurrence cannot repeat"),
+        "{refused}"
+    );
+
+    f.edited(scoped(
+        "t-3",
+        &href,
+        Some(day_of(3)),
+        CalScopeDto::This,
+        event,
+    ))
+    .await;
+    let stored = f.connector.dav.resource(&href).unwrap().1;
+    for line in [
+        "RRULE:FREQ=DAILY;COUNT=5",
+        "EXDATE;TZID=Europe/Zurich:20991202T120000",
+        "RECURRENCE-ID;TZID=Europe/Zurich:20991203T120000",
+        "SUMMARY:Alone",
+    ] {
+        assert!(stored.contains(line), "{line} in {stored}");
+    }
+    f.engine.shutdown().await;
+}
+
+/// The series `op_id` split at day 4 with `change` applied to the fields
+/// sent, both writes done; the original and the rest.
+async fn split_at_four(
+    f: &Fixture,
+    op_id: &str,
+    href: &str,
+    change: impl FnOnce(&mut EventFieldsDto),
+) -> (String, String) {
+    let mut event = occurrence_fields(f, href, &day_of(4)).await;
+    change(&mut event);
+    f.edited(scoped(
+        op_id,
+        href,
+        Some(day_of(4)),
+        CalScopeDto::Following,
+        event,
+    ))
+    .await;
+    let then = format!("{op_id}#following");
+    assert_eq!(f.settled(&then).await.status, OpStatusDto::Done);
+    let rest = f.href_of(&then).await;
+    (
+        f.connector.dav.resource(href).unwrap().1,
+        f.connector.dav.resource(&rest).unwrap().1,
+    )
+}
+
+#[tokio::test]
+async fn following_with_a_new_rule_ends_the_original_and_repeats_the_rest() {
+    let f = fixture(Scheduling::default()).await;
+    let href = my_series(&f, "u-1", &[], "RRULE:FREQ=DAILY;COUNT=10", |_| {
+        String::new()
+    })
+    .await;
+    let (original, rest) = split_at_four(&f, "u-2", &href, |e| {
+        e.recurrence = Some(rule(FrequencyDto::Weekly, Some(3)));
+    })
+    .await;
+    assert!(original.contains("RRULE:FREQ=DAILY;UNTIL="), "{original}");
+    assert!(!original.contains("COUNT="), "{original}");
+    assert!(rest.contains("RRULE:FREQ=WEEKLY;COUNT=3"), "{rest}");
+    assert!(
+        rest.contains("DTSTART;TZID=Europe/Zurich:20991204T120000"),
+        "{rest}"
+    );
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_rename_from_the_fourth_keeps_the_remaining_count() {
+    let f = fixture(Scheduling::default()).await;
+    let href = my_series(&f, "c-1", &[], "RRULE:FREQ=DAILY;COUNT=10", |_| {
+        String::new()
+    })
+    .await;
+    let (_, rest) = split_at_four(&f, "c-2", &href, |e| e.summary = Some("Later".into())).await;
+    assert!(rest.contains("RRULE:FREQ=DAILY;COUNT=7"), "{rest}");
+    assert!(rest.contains("SUMMARY:Later"), "{rest}");
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_rule_with_hidden_parts_is_replaced_only_when_confirmed() {
+    let f = fixture(Scheduling::default()).await;
+    let href = my_series(
+        &f,
+        "b-1",
+        &[],
+        "RRULE:FREQ=MONTHLY;BYDAY=TU;BYSETPOS=1",
+        |_| String::new(),
+    )
+    .await;
+    let (mut event, _) = cached_fields(&f, &href).await;
+    event.recurrence = Some(rule(FrequencyDto::Weekly, None));
+    let refused = f
+        .engine
+        .edit(scoped("b-2", &href, None, CalScopeDto::All, event.clone()))
+        .await
+        .unwrap_err();
+    assert!(refused_with(&refused, "confirm replacing it"), "{refused}");
+    assert!(
+        f.connector
+            .dav
+            .resource(&href)
+            .unwrap()
+            .1
+            .contains("BYSETPOS=1")
+    );
+
+    f.edited(CalEditDto {
+        replace_rule: Some(true),
+        ..scoped("b-3", &href, None, CalScopeDto::All, event)
+    })
+    .await;
+    let stored = f.connector.dav.resource(&href).unwrap().1;
+    assert!(
+        stored.contains("RRULE:FREQ=WEEKLY\r\n") && !stored.contains("BYSETPOS"),
+        "{stored}"
+    );
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_hourly_rule_is_kept_but_not_made() {
+    let f = fixture(Scheduling::default()).await;
+    let href = my_series(&f, "y-1", &[], "RRULE:FREQ=HOURLY;COUNT=3", |_| {
+        String::new()
+    })
+    .await;
+    let (mut event, _) = cached_fields(&f, &href).await;
+    event.summary = Some("Hourly".into());
+    f.edited(scoped("y-2", &href, None, CalScopeDto::All, event.clone()))
+        .await;
+    let stored = f.connector.dav.resource(&href).unwrap().1;
+    assert!(
+        stored.contains("RRULE:FREQ=HOURLY;COUNT=3") && stored.contains("SUMMARY:Hourly"),
+        "{stored}"
+    );
+
+    event.recurrence.as_mut().unwrap().count = Some(4);
+    let refused = f
+        .engine
+        .edit(scoped("y-3", &href, None, CalScopeDto::All, event))
+        .await
+        .unwrap_err();
+    assert!(
+        refused_with(&refused, "repeat daily, weekly, monthly or yearly"),
+        "{refused}"
+    );
+    let mut new = fields("Plan", "12:00:00", &[]);
+    new.recurrence = Some(rule(FrequencyDto::Hourly, None));
+    let refused = f
+        .engine
+        .edit(CalEditDto {
+            event: Some(new),
+            ..edit("y-4", CalEditKindDto::Put, None)
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        refused_with(&refused, "repeat daily, weekly, monthly or yearly"),
+        "{refused}"
+    );
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stored_rule_past_the_bounds_is_kept_but_not_made() {
+    let f = fixture(Scheduling::default()).await;
+    let href = my_series(&f, "k-1", &[], "RRULE:FREQ=DAILY;COUNT=5000", |_| {
+        String::new()
+    })
+    .await;
+    let (mut event, _) = cached_fields(&f, &href).await;
+    event.summary = Some("Many".into());
+    f.edited(scoped("k-2", &href, None, CalScopeDto::All, event.clone()))
+        .await;
+    let stored = f.connector.dav.resource(&href).unwrap().1;
+    assert!(
+        stored.contains("\r\nRRULE:FREQ=DAILY;COUNT=5000\r\n") && stored.contains("SUMMARY:Many"),
+        "{stored}"
+    );
+
+    for (op_id, count, interval) in [("k-3", 5001, 1), ("k-4", 5000, 1000)] {
+        let mut changed = event.clone();
+        let rule = changed.recurrence.as_mut().unwrap();
+        rule.count = Some(count);
+        rule.interval = interval;
+        let refused = f
+            .engine
+            .edit(scoped(op_id, &href, None, CalScopeDto::All, changed))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, WriteError::Invalid { field, .. } if field == "recurrence"),
+            "{refused}"
+        );
+    }
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_rule_for_all_is_anchored_to_the_series_start() {
+    let f = fixture(Scheduling::default()).await;
+    let monthly = |day: i8| RecurrenceDto {
+        by_month_day: vec![day],
+        ..rule(FrequencyDto::Monthly, None)
+    };
+    let href = my_series(&f, "a-1", &[], "RRULE:FREQ=WEEKLY;BYDAY=TU", |_| {
+        String::new()
+    })
+    .await;
+    let mut event = occurrence_fields(&f, &href, &day_of(15)).await;
+    event.recurrence = Some(monthly(15));
+    let refused = f
+        .engine
+        .edit(scoped(
+            "a-2",
+            &href,
+            Some(day_of(15)),
+            CalScopeDto::All,
+            event.clone(),
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        refused_with(&refused, "the series start is not on this rule"),
+        "{refused}"
+    );
+    event.recurrence = Some(monthly(1));
+    f.edited(scoped(
+        "a-3",
+        &href,
+        Some(day_of(15)),
+        CalScopeDto::All,
+        event,
+    ))
+    .await;
+    let stored = f.connector.dav.resource(&href).unwrap().1;
+    assert!(
+        stored.contains("RRULE:FREQ=MONTHLY;BYMONTHDAY=1\r\n")
+            && stored.contains("DTSTART;TZID=Europe/Zurich:20991201T120000"),
+        "{stored}"
+    );
+
+    let href = my_series(&f, "a-4", &[], "RRULE:FREQ=WEEKLY;BYDAY=TU", |_| {
+        String::new()
+    })
+    .await;
+    let mut event = occurrence_fields(&f, &href, &day_of(15)).await;
+    event.recurrence.as_mut().unwrap().count = Some(5);
+    f.edited(scoped(
+        "a-5",
+        &href,
+        Some(day_of(15)),
+        CalScopeDto::All,
+        event,
+    ))
+    .await;
+    let stored = f.connector.dav.resource(&href).unwrap().1;
+    let made = tagmail_calendar::parse(stored.as_bytes()).unwrap().expand(
+        time::macros::datetime!(2099-11-01 0:00 UTC)..time::macros::datetime!(2100-06-01 0:00 UTC),
+    );
+    assert_eq!(
+        made.recurrence_ids,
+        [1, 8, 15, 22, 29].map(|d| Some(day_of(d))),
+        "{stored}"
+    );
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn following_with_a_new_rule_cancels_guests_of_dropped_overrides() {
+    let f = fixture(Scheduling::default()).await;
+    let ann = "ann@example.com";
+    let href = my_series(
+        &f,
+        "g-1",
+        &[ann, "carol@example.com"],
+        "RRULE:FREQ=DAILY;COUNT=10",
+        |uid| moved_with(uid, 6, "bob@example.com"),
+    )
+    .await;
+    let before = outbox_mails(&f).await.len();
+    split_at_four(&f, "g-2", &href, |e| {
+        e.recurrence = Some(rule(FrequencyDto::Weekly, Some(3)));
+        e.attendees.retain(|a| a.email == ann);
+    })
+    .await;
+    let cancels: Vec<_> = outbox_mails(&f)
+        .await
+        .into_iter()
+        .skip(before)
+        .filter(|(_, _, mail)| mail.contains("METHOD:CANCEL"))
+        .collect();
+    assert_eq!(cancels.len(), 1, "{cancels:?}");
+    let (id, to, _) = &cancels[0];
+    assert_eq!(id, "g-2#following#cancel");
+    assert!(
+        to.contains("bob@example.com") && !to.contains("carol") && !to.contains(ann),
+        "{to}"
+    );
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn no_longer_repeating_keeps_the_start_and_cancels_override_guests() {
+    let f = fixture(Scheduling::default()).await;
+    let href = my_series(
+        &f,
+        "n-1",
+        &["ann@example.com"],
+        "RRULE:FREQ=DAILY;COUNT=10",
+        |uid| moved_with(uid, 6, "bob@example.com"),
+    )
+    .await;
+    let mut event = occurrence_fields(&f, &href, &day_of(4)).await;
+    event.recurrence = None;
+    f.edited(scoped(
+        "n-2",
+        &href,
+        Some(day_of(4)),
+        CalScopeDto::All,
+        event,
+    ))
+    .await;
+    let stored = f.connector.dav.resource(&href).unwrap().1;
+    assert_eq!(stored.matches("BEGIN:VEVENT").count(), 1, "{stored}");
+    assert!(
+        stored.contains("DTSTART;TZID=Europe/Zurich:20991201T120000")
+            && !stored.contains("RRULE")
+            && !stored.contains("RECURRENCE-ID"),
+        "{stored}"
+    );
+    let cancels: Vec<_> = outbox_mails(&f)
+        .await
+        .into_iter()
+        .filter(|(_, _, mail)| mail.contains("METHOD:CANCEL"))
+        .collect();
+    assert_eq!(cancels.len(), 1, "{cancels:?}");
+    assert_eq!(cancels[0].0, "n-2#cancel");
+    assert!(cancels[0].1.contains("bob@example.com"), "{cancels:?}");
+    f.engine.shutdown().await;
 }

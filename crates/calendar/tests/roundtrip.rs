@@ -108,6 +108,7 @@ fn new_all_day_event_with_attendees_names_the_organizer() {
             partstat: tagmail_calendar::ParticipationStatus::NeedsAction,
         }],
         alarms: vec![0],
+        recurrence: None,
     };
     let organizer = tagmail_calendar::EditOrganizer {
         address: "me@example.org".into(),
@@ -152,6 +153,7 @@ fn a_new_zone_gets_its_vtimezone_and_floating_stays_floating() {
         end: at(Some("America/New_York"), 10),
         attendees: Vec::new(),
         alarms: Vec::new(),
+        recurrence: None,
     };
     let now = datetime!(2026-11-28 12:00 UTC);
     let zoned = edit(None, "z-1", &base, None, None, true, now).unwrap();

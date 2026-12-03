@@ -23,4 +23,13 @@ recurring: boolean,
  * It repeats with exceptions (EXDATE, UNTIL, overrides), so only one
  * occurrence can switch to or from all day.
  */
-fixedAllDay: boolean, fields: EventFieldsDto, };
+fixedAllDay: boolean, 
+/**
+ * The master's rule has parts `RecurrenceDto` cannot show; it is kept
+ * unless the edit sets `replaceRule`.
+ */
+ruleHidden: boolean, 
+/**
+ * The master's DTSTART in the form of `fields.start`.
+ */
+masterStart: string, fields: EventFieldsDto, };

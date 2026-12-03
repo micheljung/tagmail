@@ -820,4 +820,24 @@ mod tests {
             IntentState::Done
         );
     }
+
+    #[test]
+    fn an_edit_without_recurrence_does_not_validate() {
+        let body = |recurrence: &str| {
+            format!(
+                r#"{{"opId":"o","kind":"put","accountId":1,"calendarHref":"/c/","event":{{
+                "summary":"S","location":null,"description":null,
+                "start":"2026-12-01T09:00:00","end":"2026-12-01T10:00:00","allDay":false,
+                "tzid":null,"attendees":[],"alarms":[]{recurrence}}}}}"#
+            )
+        };
+        let err = CalKind::Edit.validate(body("").as_bytes()).unwrap_err();
+        assert!(
+            err.to_string().contains("missing field `recurrence`"),
+            "{err}"
+        );
+        CalKind::Edit
+            .validate(body(r#","recurrence":null"#).as_bytes())
+            .unwrap();
+    }
 }

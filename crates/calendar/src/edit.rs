@@ -18,8 +18,10 @@ use crate::itip::{
     SCHEDULING_PARAMETERS, add_missing_timezones, copy_tree, dtstamp, index, new_calendar,
     partstat_value, push, root_entries, set_param, set_property,
 };
-use crate::model::{Calendar, ParticipationStatus};
+use crate::model::{Calendar, ParticipationStatus, Recurrence};
 use crate::parse::{attendee, parse};
+use crate::series::{clear_rule, drop_overrides, rule_eq, write_rule};
+use crate::tz::Zones;
 
 const PRODID: &str = "-//tagmail//tagmail//EN";
 const VERSION: &str = "2.0";
@@ -59,6 +61,8 @@ pub struct EventFields {
     pub attendees: Vec<EditAttendee>,
     /// Minutes before the start of each reminder relative to it.
     pub alarms: Vec<i64>,
+    /// The series' rule; `None` when it does not repeat.
+    pub recurrence: Option<Recurrence>,
 }
 
 /// The organizer a new invitation names.
@@ -77,6 +81,8 @@ pub struct Edited {
     pub sequence: u32,
     /// Attendees the edit removed, for their CANCEL.
     pub removed: Vec<String>,
+    /// Guests only on overrides a rule change deleted; also in `removed`.
+    pub dropped: Vec<String>,
 }
 
 impl LocalTime {
@@ -273,6 +279,7 @@ pub(crate) fn fields_of(calendar: &Calendar, id: u32) -> Option<EventFields> {
         alarms: alarms_of(&calendar.raw, component)
             .filter_map(|(_, m)| m)
             .collect(),
+        recurrence: event.recurrence.clone(),
     })
 }
 
@@ -623,22 +630,64 @@ pub(crate) fn edit_parsed(
             }
         }
     }
+    let is_master = calendar.is_none_or(|c| {
+        c.components
+            .iter()
+            .position(|x| *x == id)
+            .is_some_and(|i| c.events[i].recurrence_id.is_none())
+    });
+    let rule_written = is_master
+        && !rule_eq(
+            before.as_ref().and_then(|b| b.recurrence.as_ref()),
+            edit.recurrence.as_ref(),
+        );
+    let mut dropped = Vec::new();
+    if rule_written {
+        significant = true;
+        match &edit.recurrence {
+            Some(rule) => {
+                let zones = Zones::new(&raw);
+                write_rule(&mut raw.components[index(id)], rule, &edit.start, &zones);
+            }
+            None => {
+                clear_rule(&mut raw.components[index(id)]);
+                dropped = drop_overrides(&mut raw, id, true, &edit.attendees);
+            }
+        }
+    }
+    if let (Some(calendar), Some(before)) = (calendar, &before)
+        && before.start != edit.start
+    {
+        crate::series::shift(
+            &mut raw,
+            calendar,
+            id,
+            &before.start,
+            &edit.start,
+            skip,
+            rule_written,
+        );
+    }
+    if rule_written && edit.recurrence.is_some() {
+        dropped = drop_overrides(&mut raw, id, false, &edit.attendees);
+    }
+    for d in &dropped {
+        if !removed.iter().any(|r| r.eq_ignore_ascii_case(d)) {
+            removed.push(d.clone());
+        }
+    }
     let sequence = if significant && w.bump {
         bump(&mut raw, id, calendar.is_some(), w.now)
     } else {
         sequence_of(&raw.components[index(id)])
     };
     raw.add_missing_timezones();
-    if let (Some(calendar), Some(before)) = (calendar, &before)
-        && before.start != edit.start
-    {
-        crate::series::shift(&mut raw, calendar, id, &before.start, &edit.start, skip);
-    }
     Ok(Edited {
         ics: raw.to_string(),
         significant,
         sequence,
         removed,
+        dropped,
     })
 }
 

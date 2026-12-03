@@ -6,6 +6,7 @@
 	import { api } from '../transport';
 	import { errorText } from '../ui/errors';
 	import Icon from '../ui/Icon.svelte';
+	import RepeatPicker from './RepeatPicker.svelte';
 	import {
 		REMINDERS,
 		addresses,
@@ -14,6 +15,8 @@
 		newDraft,
 		problem,
 		reminderLabel,
+		ruleAnchor,
+		ruleChanged as repeatChanged,
 		withStart,
 		zones,
 		type Draft,
@@ -57,6 +60,18 @@
 	const moving = $derived(
 		detail !== null && chosen !== undefined && chosen.href !== detail.calendarHref
 	);
+	const ruleChanged = $derived(
+		detail !== null && draft !== null && repeatChanged(draft, detail.fields, detail.ruleHidden)
+	);
+	/** Where an All-scope rule change from an occurrence repeats from. */
+	const masterDay = $derived(
+		detail && draft
+			? new Date(`${ruleAnchor(draft, shown(detail), 'all')}T00:00:00`).toLocaleDateString(
+					undefined,
+					{ dateStyle: 'medium' }
+				)
+			: ''
+	);
 	const zoneList = $derived(zones(draft?.tzid ?? null));
 
 	$effect(() => {
@@ -91,7 +106,7 @@
 				.calendarEvent(target.accountId, target.href, target.recurrenceId, signal)
 				.then((found) => {
 					detail = found;
-					draft = draftOf(found.fields);
+					draft = draftOf(found.fields, found.ruleHidden);
 					calendarKey = key({ accountId: found.accountId, href: found.calendarHref });
 				})
 				.catch((e: unknown) => {
@@ -192,9 +207,11 @@
 				);
 				return;
 			}
-			const fields = fieldsOf(wanted, detail.fields);
+			const anchor = ruleAnchor(wanted, shown(detail), occurrence ? scope : undefined);
+			const fields = fieldsOf(wanted, detail.fields, anchor);
+			const stored = draftOf(detail.fields, detail.ruleHidden);
 			const changed =
-				JSON.stringify(fields) !== JSON.stringify(fieldsOf(draftOf(detail.fields), detail.fields));
+				JSON.stringify(fields) !== JSON.stringify(fieldsOf(stored, detail.fields, anchor));
 			const base = {
 				accountId: detail.accountId,
 				calendarHref: detail.calendarHref,
@@ -209,7 +226,8 @@
 						opId: ops.newOpId(),
 						kind: 'put',
 						etag,
-						event: fields
+						event: fields,
+						...(wanted.replaceRule ? { replaceRule: true } : {})
 					})
 				);
 			}
@@ -225,6 +243,10 @@
 				);
 			}
 		});
+	}
+
+	function shown(d: EventDetailDto): { start: string; masterStart: string } {
+		return { start: d.fields.start, masterStart: d.masterStart };
 	}
 
 	function scoped(scope?: CalScopeDto): Pick<CalEditDto, 'recurrenceId' | 'scope'> {
@@ -351,6 +373,13 @@
 						</select>
 					</label>
 				{/if}
+				{#if !invited}
+					<RepeatPicker
+						bind:repeat={draft.repeat}
+						bind:replaceRule={draft.replaceRule}
+						startDate={draft.startDate}
+					/>
+				{/if}
 				<label class="field">
 					<span>Calendar</span>
 					<select bind:value={calendarKey}>
@@ -476,7 +505,7 @@
 							class="btn"
 							class:danger={asking === 'delete'}
 							onclick={() => choose('this')}
-							disabled={busy || (asking === 'save' && moving)}
+							disabled={busy || (asking === 'save' && (moving || ruleChanged))}
 						>
 							This event
 						</button>
@@ -487,7 +516,9 @@
 							onclick={() => choose('following')}
 							disabled={busy || (asking === 'save' && (allDayFixed || moving || invited))}
 						>
-							This and following
+							This and following{asking === 'save' && ruleChanged
+								? ' (repeats from this event)'
+								: ''}
 						</button>
 						<button
 							type="button"
@@ -496,7 +527,7 @@
 							onclick={() => choose('all')}
 							disabled={busy || (asking === 'save' && allDayFixed)}
 						>
-							All events
+							All events{asking === 'save' && ruleChanged ? ` (repeats from ${masterDay})` : ''}
 						</button>
 						<button type="button" class="btn" onclick={() => (asking = null)}>Back</button>
 					</div>

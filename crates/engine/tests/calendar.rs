@@ -986,6 +986,7 @@ fn event_fields(summary: &str, start: &str, end: &str, attendees: &[&str]) -> se
         "tzid": "Europe/Zurich",
         "attendees": attendees.iter().map(|a| json!({ "email": a })).collect::<Vec<_>>(),
         "alarms": [15],
+        "recurrence": null,
     })
 }
 
@@ -1137,6 +1138,92 @@ async fn invite_client_mode_sends_request_from_account_identity() {
         "{request}"
     );
     assert_eq!(account.outbox_ops().await, ["i-1#request"]);
+    account.stop().await;
+}
+
+/// [`event_fields`] repeating by `recurrence`.
+fn repeating(
+    summary: &str,
+    attendees: &[&str],
+    recurrence: serde_json::Value,
+) -> serde_json::Value {
+    let mut event = event_fields(
+        summary,
+        "2099-12-01T09:00:00",
+        "2099-12-01T10:00:00",
+        attendees,
+    );
+    event["recurrence"] = recurrence;
+    event
+}
+
+fn rule_json(frequency: &str, count: u32) -> serde_json::Value {
+    json!({
+        "frequency": frequency,
+        "interval": 1,
+        "count": count,
+        "until": null,
+        "byDay": [],
+        "byMonthDay": [],
+        "byMonth": [],
+    })
+}
+
+#[tokio::test]
+async fn invite_recurring_sends_rrule() {
+    let test = "invite_recurring_sends_rrule";
+    let cal = CalFixture::for_test(test).await;
+    let account = CalAccount::start(cal.user, None).await;
+    let guest = organizer(test);
+    let event = repeating("Weekly", &[&guest], rule_json("weekly", 3));
+    account
+        .edit(put_body("r-1", cal.user, None, None, event))
+        .await;
+    let (_, uid) = account.written("r-1").await;
+    let request = common::cal_flow::exactly(&guest, &uid, "REQUEST", 1)
+        .await
+        .remove(0);
+    assert!(request.contains("RRULE:FREQ=WEEKLY;COUNT=3"), "{request}");
+    assert_eq!(account.outbox_ops().await, ["r-1#request"]);
+    account.stop().await;
+}
+
+#[tokio::test]
+async fn rule_change_all_requests_new_rule() {
+    let test = "rule_change_all_requests_new_rule";
+    let cal = CalFixture::for_test(test).await;
+    let account = CalAccount::start(cal.user, None).await;
+    let guest = organizer(test);
+    let event = repeating("Weekly", &[&guest], rule_json("weekly", 3));
+    account
+        .edit(put_body("q-1", cal.user, None, None, event))
+        .await;
+    let (href, uid) = account.written("q-1").await;
+    let first = common::cal_flow::exactly(&guest, &uid, "REQUEST", 1)
+        .await
+        .remove(0);
+    assert!(first.contains("SEQUENCE:0"), "{first}");
+    let detail = account.detail(&href, None).await;
+    let mut fields = detail["fields"].clone();
+    fields["recurrence"] = rule_json("daily", 5);
+    account
+        .edit(put_body(
+            "q-2",
+            cal.user,
+            Some(&href),
+            Some(&detail["etag"]),
+            fields,
+        ))
+        .await;
+    let requests = common::cal_flow::exactly(&guest, &uid, "REQUEST", 2).await;
+    let updated = requests
+        .iter()
+        .find(|r| r.contains("RRULE:FREQ=DAILY;COUNT=5"))
+        .expect("a REQUEST with the new rule");
+    assert!(
+        updated.contains("SEQUENCE:1") && !updated.contains("FREQ=WEEKLY"),
+        "{updated}"
+    );
     account.stop().await;
 }
 

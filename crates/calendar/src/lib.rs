@@ -27,8 +27,8 @@ pub use model::{
 };
 pub use parse::parse;
 pub use series::{
-    Mine, delete_following, delete_this, edit_all, edit_this, fields_at, instance, rebase, split,
-    starts_series,
+    MAX_COUNT, Mine, delete_following, delete_this, edit_all, edit_this, fields_at, instance,
+    rebase, rule_eq, rule_hidden, split, starts_on_rule, starts_series,
 };
 pub use window::{Instance, Summary, WINDOW_DAYS, Window};
 

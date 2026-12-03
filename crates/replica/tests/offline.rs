@@ -540,6 +540,7 @@ async fn calendar_edit_offline_is_queued_and_flushed_once() {
             "tzid": "Europe/Zurich",
             "attendees": [{ "email": "ann@example.com" }],
             "alarms": [15],
+            "recurrence": null,
         },
     });
     let queued = post(&router, "/api/calendar/ops", edit.clone()).await;

@@ -4,9 +4,10 @@
 
 use calcard::common::PartialDateTime;
 use calcard::icalendar::{
-    ICalendar, ICalendarComponent, ICalendarComponentType, ICalendarEntry, ICalendarParameterName,
-    ICalendarParameterValue, ICalendarParticipationStatus, ICalendarPeriod, ICalendarProperty,
-    ICalendarScheduleAgentValue, ICalendarValue,
+    ICalendar, ICalendarComponent, ICalendarComponentType, ICalendarDay, ICalendarEntry,
+    ICalendarFrequency, ICalendarMonth, ICalendarParameterName, ICalendarParameterValue,
+    ICalendarParticipationStatus, ICalendarPeriod, ICalendarProperty, ICalendarRecurrenceRule,
+    ICalendarScheduleAgentValue, ICalendarValue, ICalendarWeekday,
 };
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
 
@@ -17,13 +18,13 @@ use crate::edit::{
 };
 use crate::error::{ItipError, ParseError};
 use crate::itip::{dtstamp, index, push, set_param, set_property};
-use crate::model::{Calendar, EventTime, ParticipationStatus};
+use crate::model::{Calendar, EventTime, Frequency, ParticipationStatus, Recurrence};
 use crate::parse::{attendee, event_time, parse};
 use crate::tz::Zones;
 
 const SECONDS_PER_DAY: i64 = 86_400;
 /// The expansion's cap per event: a COUNT past it cannot be split.
-const MAX_COUNTED: usize = 1000;
+pub const MAX_COUNT: usize = 1000;
 const DATES: [ICalendarProperty; 2] = [ICalendarProperty::Exdate, ICalendarProperty::Rdate];
 
 /// An occurrence of a series.
@@ -156,7 +157,10 @@ fn slot(calendar: &Calendar, at: &At) -> Option<(LocalTime, LocalTime)> {
 pub fn fields_at(calendar: &Calendar, recurrence_id: &str) -> Option<EventFields> {
     let at = locate(calendar, recurrence_id).ok()?;
     if let Some(own) = at.own {
-        return fields_of(calendar, own);
+        return Some(EventFields {
+            recurrence: fields_of(calendar, at.master)?.recurrence,
+            ..fields_of(calendar, own)?
+        });
     }
     let (start, end) = slot(calendar, &at)?;
     Some(EventFields {
@@ -218,6 +222,56 @@ pub fn rebase(calendar: &Calendar, recurrence_id: &str, edit: &EventFields) -> O
         } else {
             edit.alarms.clone()
         },
+        recurrence: if rule_eq(edit.recurrence.as_ref(), shown.recurrence.as_ref()) {
+            master.recurrence.clone()
+        } else {
+            edit.recurrence.clone()
+        },
+    })
+}
+
+/// Whether two rules make the same occurrences as the editor sees them:
+/// every part but `exdates`, and UNTIL by its instant and form (not the
+/// TZID it was read in).
+pub fn rule_eq(a: Option<&Recurrence>, b: Option<&Recurrence>) -> bool {
+    let until = |r: &Recurrence| r.until.as_ref().map(|u| (u.instant, u.all_day, u.floating));
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.frequency == b.frequency
+                && a.interval == b.interval
+                && a.count == b.count
+                && until(a) == until(b)
+                && a.by_day == b.by_day
+                && a.by_month_day == b.by_month_day
+                && a.by_month == b.by_month
+        }
+        _ => false,
+    }
+}
+
+/// Whether the master's first occurrence is its DTSTART, as a rule
+/// anchored to the right day makes it; true when it does not repeat.
+pub fn starts_on_rule(calendar: &Calendar) -> bool {
+    let Some(id) = master(calendar) else {
+        return true;
+    };
+    let Some(event) = calendar
+        .components
+        .iter()
+        .position(|c| *c == id)
+        .map(|i| &calendar.events[i])
+    else {
+        return true;
+    };
+    if event.recurrence.is_none() {
+        return true;
+    }
+    let start = event.start.instant;
+    rule_only(calendar, id).is_some_and(|rule| {
+        rule.occurrences(start..start + time::Duration::SECOND)
+            .first()
+            .is_some_and(|o| o.start == start)
     })
 }
 
@@ -335,6 +389,7 @@ pub fn edit_this(
         significant,
         sequence,
         removed,
+        dropped: Vec::new(),
     })
 }
 
@@ -414,6 +469,7 @@ pub fn delete_this(
         significant: true,
         sequence: sequence.max(own),
         removed: Vec::new(),
+        dropped: Vec::new(),
     })
 }
 
@@ -515,6 +571,7 @@ fn truncate(calendar: &Calendar, at: &At, bump: bool, now: OffsetDateTime) -> Ed
         significant: true,
         sequence,
         removed: Vec::new(),
+        dropped: Vec::new(),
     }
 }
 
@@ -535,18 +592,23 @@ pub fn delete_following(
 }
 
 /// The master alone, without RDATEs and EXDATEs: what its RRULE makes.
-fn rule_only(calendar: &Calendar, at: &At) -> Option<Calendar> {
-    let mut raw = calendar.raw.clone();
+fn rule_only(calendar: &Calendar, master: u32) -> Option<Calendar> {
+    master_only(&calendar.raw, master, &DATES)
+}
+
+/// The master `id` of `raw` alone with its time zones, without `drop`.
+fn master_only(raw: &ICalendar, id: u32, drop: &[ICalendarProperty]) -> Option<Calendar> {
+    let mut raw = raw.clone();
     let zones: Vec<u32> = raw.components[ROOT]
         .component_ids
         .iter()
         .copied()
         .filter(|c| raw.components[index(*c)].component_type == ICalendarComponentType::VTimezone)
         .collect();
-    detach(&mut raw, |c| c == at.master || zones.contains(&c));
-    raw.components[index(at.master)]
+    detach(&mut raw, |c| c == id || zones.contains(&c));
+    raw.components[index(id)]
         .entries
-        .retain(|e| !DATES.contains(&e.name));
+        .retain(|e| !drop.contains(&e.name));
     parse(raw.to_string().as_bytes()).ok()
 }
 
@@ -567,7 +629,7 @@ pub fn split(
     let calendar = parse(stored)?;
     let at = locate(&calendar, recurrence_id)?;
     let refuse = |why: &str| Err(ItipError::from(ParseError::Malformed(why.to_owned())));
-    let Some(rule) = rule_only(&calendar, &at) else {
+    let Some(rule) = rule_only(&calendar, at.master) else {
         return refuse("the series cannot be read");
     };
     let first = rule.events.first().map(|e| e.start.instant);
@@ -586,7 +648,7 @@ pub fn split(
         .events
         .iter()
         .any(|e| e.recurrence.as_ref().is_some_and(|r| r.count.is_some()));
-    if counted && (made.truncated || made.occurrences.len() >= MAX_COUNTED) {
+    if counted && (made.truncated || made.occurrences.len() >= MAX_COUNT) {
         return refuse("too many occurrences before the split");
     }
     let original = truncate(&calendar, &at, bump, now);
@@ -856,9 +918,10 @@ fn shift_entries(
 }
 
 /// After the master `id` of `calendar` moved from `from` to `to` in `raw`:
-/// UNTIL, EXDATEs, RDATEs and the overrides' RECURRENCE-IDs move as much
-/// wall clock in the master's zone (UTC values too), and so do overrides
-/// that kept their instance's time, but `keep`'s.
+/// UNTIL (but one just written, `rule_written`), EXDATEs, RDATEs and the
+/// overrides' RECURRENCE-IDs move as much wall clock in the master's zone
+/// (UTC values too), and so do overrides that kept their instance's time,
+/// but `keep`'s.
 pub(crate) fn shift(
     raw: &mut ICalendar,
     calendar: &Calendar,
@@ -866,6 +929,7 @@ pub(crate) fn shift(
     from: &LocalTime,
     to: &LocalTime,
     keep: Option<u32>,
+    rule_written: bool,
 ) {
     if from.is_date() != to.is_date() {
         return;
@@ -884,7 +948,7 @@ pub(crate) fn shift(
     };
     let component = &mut raw.components[index(id)];
     shift_entries(component, &DATES, wall, &utc);
-    for rule in rules(component) {
+    for rule in rules(component).filter(|_| !rule_written) {
         if let Some(until) = &rule.until {
             rule.until = Some(shifted(until, wall, &utc));
         }
@@ -905,6 +969,183 @@ pub(crate) fn shift(
         };
         shift_entries(&mut raw.components[index(own)], names, wall, &utc);
     }
+}
+
+const LAST_SECOND_OF_DAY: i64 = SECONDS_PER_DAY - 1;
+
+/// `until` as UNTIL in the form `start` (the DTSTART) needs, as
+/// [`truncate`] writes it: a DATE for all day, a floating time for
+/// floating, else UTC. A date ends at its last second.
+fn until_value(until: &EventTime, start: &LocalTime, zones: &Zones) -> PartialDateTime {
+    let at = until.instant.unix_timestamp();
+    let wall = if until.all_day && !start.is_date() {
+        at + LAST_SECOND_OF_DAY
+    } else {
+        at
+    };
+    match start.zone() {
+        _ if start.is_date() => PartialDateTime::from_date_timestamp(at),
+        None => PartialDateTime::from_naive_timestamp(wall),
+        Some(_) if !until.floating => PartialDateTime::from_utc_timestamp(at),
+        Some(zone) => PartialDateTime::from_utc_timestamp(
+            naive(wall)
+                .and_then(|w| zones.to_utc(zone, w))
+                .map_or(wall, |u| u.and_utc().timestamp()),
+        ),
+    }
+}
+
+fn ical_weekday(day: time::Weekday) -> ICalendarWeekday {
+    match day {
+        time::Weekday::Monday => ICalendarWeekday::Monday,
+        time::Weekday::Tuesday => ICalendarWeekday::Tuesday,
+        time::Weekday::Wednesday => ICalendarWeekday::Wednesday,
+        time::Weekday::Thursday => ICalendarWeekday::Thursday,
+        time::Weekday::Friday => ICalendarWeekday::Friday,
+        time::Weekday::Saturday => ICalendarWeekday::Saturday,
+        time::Weekday::Sunday => ICalendarWeekday::Sunday,
+    }
+}
+
+/// Writes `rule` as the RRULE of the master `component` starting at
+/// `start`, replacing the ones it had; RDATEs and EXDATEs stay.
+pub(crate) fn write_rule(
+    component: &mut ICalendarComponent,
+    rule: &Recurrence,
+    start: &LocalTime,
+    zones: &Zones,
+) {
+    let value = ICalendarRecurrenceRule {
+        freq: match rule.frequency {
+            Frequency::Secondly => ICalendarFrequency::Secondly,
+            Frequency::Minutely => ICalendarFrequency::Minutely,
+            Frequency::Hourly => ICalendarFrequency::Hourly,
+            Frequency::Daily => ICalendarFrequency::Daily,
+            Frequency::Weekly => ICalendarFrequency::Weekly,
+            Frequency::Monthly => ICalendarFrequency::Monthly,
+            Frequency::Yearly => ICalendarFrequency::Yearly,
+        },
+        until: rule.until.as_ref().map(|u| until_value(u, start, zones)),
+        count: rule.count,
+        interval: (rule.interval > 1).then_some(rule.interval),
+        byday: rule
+            .by_day
+            .iter()
+            .map(|d| ICalendarDay {
+                ordwk: d.ordinal,
+                weekday: ical_weekday(d.weekday),
+            })
+            .collect(),
+        bymonthday: rule.by_month_day.clone(),
+        bymonth: rule
+            .by_month
+            .iter()
+            .map(|m| ICalendarMonth::new(*m, false))
+            .collect(),
+        ..ICalendarRecurrenceRule::default()
+    };
+    set_property(
+        component,
+        ICalendarEntry::new(ICalendarProperty::Rrule)
+            .with_value(ICalendarValue::RecurrenceRule(Box::new(value))),
+    );
+}
+
+/// Takes the rule off the master `component`: RRULE, RDATE and EXDATE.
+pub(crate) fn clear_rule(component: &mut ICalendarComponent) {
+    component
+        .entries
+        .retain(|e| e.name != ICalendarProperty::Rrule && !DATES.contains(&e.name));
+}
+
+/// Deletes the overrides in `raw` of the master `id`: all of them with
+/// `all`, else those whose RECURRENCE-ID its rule no longer makes. The
+/// guests only they had (not in `keep`), once each.
+pub(crate) fn drop_overrides(
+    raw: &mut ICalendar,
+    id: u32,
+    all: bool,
+    keep: &[EditAttendee],
+) -> Vec<String> {
+    let zones = Zones::new(raw);
+    let alone = if all {
+        None
+    } else {
+        master_only(raw, id, &[ICalendarProperty::Exdate])
+    };
+    let made = |instant: OffsetDateTime| {
+        alone.as_ref().is_none_or(|c| {
+            let expansion = c.expand(instant..instant + time::Duration::SECOND);
+            expansion.truncated || expansion.occurrences.iter().any(|o| o.start == instant)
+        })
+    };
+    let gone: Vec<u32> = raw.components[ROOT]
+        .component_ids
+        .iter()
+        .copied()
+        .filter(|&c| {
+            let component = &raw.components[index(c)];
+            if c == id || component.component_type != ICalendarComponentType::VEvent {
+                return false;
+            }
+            let Some(entry) = component.property(&ICalendarProperty::RecurrenceId) else {
+                return false;
+            };
+            all || entry
+                .values
+                .first()
+                .and_then(ICalendarValue::as_partial_date_time)
+                .and_then(|v| event_time(v, entry.tz_id(), &zones))
+                .is_some_and(|t| !made(t.instant))
+        })
+        .collect();
+    let mut dropped: Vec<String> = Vec::new();
+    for &c in &gone {
+        for a in raw.components[index(c)]
+            .properties(&ICalendarProperty::Attendee)
+            .filter_map(attendee)
+        {
+            if a.address_is_email
+                && !keep.iter().any(|k| a.is_address(&k.address))
+                && !dropped.iter().any(|d| d.eq_ignore_ascii_case(&a.address))
+            {
+                dropped.push(a.address);
+            }
+        }
+    }
+    detach(raw, |c| !gone.contains(&c));
+    dropped
+}
+
+/// Whether the master's rule has parts [`crate::Recurrence`] cannot carry:
+/// BYSETPOS, WKST, BYHOUR/BYMINUTE/BYSECOND, BYWEEKNO, BYYEARDAY, RSCALE,
+/// SKIP, more than one RRULE, or any RDATE.
+pub fn rule_hidden(calendar: &Calendar) -> bool {
+    let Some(id) = master(calendar) else {
+        return false;
+    };
+    let component = &calendar.raw.components[index(id)];
+    let rules: Vec<_> = component
+        .properties(&ICalendarProperty::Rrule)
+        .flat_map(|e| &e.values)
+        .filter_map(|v| match v {
+            ICalendarValue::RecurrenceRule(rule) => Some(rule),
+            _ => None,
+        })
+        .collect();
+    component.has_property(&ICalendarProperty::Rdate)
+        || rules.len() > 1
+        || rules.iter().any(|r| {
+            !r.bysetpos.is_empty()
+                || r.wkst.is_some()
+                || !r.byhour.is_empty()
+                || !r.byminute.is_empty()
+                || !r.bysecond.is_empty()
+                || !r.byweekno.is_empty()
+                || !r.byyearday.is_empty()
+                || r.rscale.is_some()
+                || r.skip.is_some()
+        })
 }
 
 #[cfg(test)]
@@ -944,6 +1185,26 @@ mod tests {
             .iter()
             .map(|o| o.start)
             .collect()
+    }
+
+    #[test]
+    fn rule_hidden_finds_parts_the_model_cannot_carry() {
+        let hidden = |ics: &str| rule_hidden(&parse(ics.as_bytes()).unwrap());
+        assert!(!hidden(&series(";INTERVAL=2;COUNT=5", "")));
+        assert!(!hidden(
+            &series("", "").replace("FREQ=DAILY", "FREQ=WEEKLY;BYDAY=MO,WE")
+        ));
+        assert!(hidden(
+            &series("", "").replace("FREQ=DAILY", "FREQ=MONTHLY;BYDAY=TU;BYSETPOS=2")
+        ));
+        assert!(hidden(
+            &series("", "").replace("FREQ=DAILY", "FREQ=WEEKLY;WKST=SU;BYDAY=MO")
+        ));
+        assert!(hidden(&series("", "").replace(
+            "SUMMARY:Sync\r\n",
+            "SUMMARY:Sync\r\nRDATE;TZID=Europe/Zurich:20261224T090000\r\n"
+        )));
+        assert!(hidden(&series(";BYHOUR=9,15", "")));
     }
 
     #[test]
@@ -1248,6 +1509,8 @@ mod tests {
         let mut wanted = fields_at(&parse(stored.as_bytes()).unwrap(), rid).unwrap();
         wanted.summary = Some("Later".into());
         let (_, rest) = split(stored.as_bytes(), rid, "n", &[], true, NOW).unwrap();
+        // An unchanged rule is sent as the rest has it, so its COUNT stays.
+        wanted.recurrence = fields(&parse(rest.as_bytes()).unwrap()).unwrap().recurrence;
         let next = edit_all(rest.as_bytes(), rid, &wanted, None, None, false, NOW).unwrap();
         let ics = &next.ics;
         assert!(
@@ -1467,5 +1730,413 @@ mod tests {
             rest.contains("PARTSTAT=DELEGATED:mailto:bo@example.com"),
             "{rest}"
         );
+    }
+
+    fn rule(frequency: Frequency) -> Recurrence {
+        Recurrence {
+            frequency,
+            interval: 1,
+            count: None,
+            until: None,
+            by_day: Vec::new(),
+            by_month_day: Vec::new(),
+            by_month: Vec::new(),
+            exdates: Vec::new(),
+        }
+    }
+
+    fn on(days: &[(Option<i16>, time::Weekday)]) -> Vec<crate::WeekdayNum> {
+        days.iter()
+            .map(|&(ordinal, weekday)| crate::WeekdayNum { ordinal, weekday })
+            .collect()
+    }
+
+    fn until(instant: OffsetDateTime, all_day: bool, floating: bool) -> Option<EventTime> {
+        Some(EventTime {
+            instant,
+            tzid: None,
+            all_day,
+            floating,
+        })
+    }
+
+    /// The VEVENTs of `ics`, without the VTIMEZONEs before them.
+    fn events(ics: &str) -> &str {
+        ics.find("BEGIN:VEVENT").map_or(ics, |at| &ics[at..])
+    }
+
+    /// The unfolded RRULE lines of the VEVENTs of `ics`.
+    fn rrule(ics: &str) -> String {
+        events(ics)
+            .replace("\r\n ", "")
+            .lines()
+            .filter(|l| l.starts_with("RRULE"))
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    fn edited(stored: &str, wanted: &EventFields) -> Edited {
+        crate::edit(Some(stored.as_bytes()), "s", wanted, None, None, true, NOW).unwrap()
+    }
+
+    fn new_with(recurrence: Recurrence) -> String {
+        let start = LocalTime::DateTime {
+            local: datetime!(2026-12-01 9:00),
+            zone: Some("Europe/Zurich".into()),
+        };
+        let fields = EventFields {
+            summary: Some("Sync".into()),
+            location: None,
+            description: None,
+            end: start.plus(3600),
+            start,
+            attendees: Vec::new(),
+            alarms: Vec::new(),
+            recurrence: Some(recurrence),
+        };
+        crate::edit(None, "n", &fields, None, None, true, NOW)
+            .unwrap()
+            .ics
+    }
+
+    #[test]
+    fn presets_and_custom_rules_are_written_as_given() {
+        use time::Weekday::{Monday, Tuesday, Wednesday};
+        for (frequency, text) in [
+            (Frequency::Daily, "RRULE:FREQ=DAILY"),
+            (Frequency::Weekly, "RRULE:FREQ=WEEKLY"),
+            (Frequency::Monthly, "RRULE:FREQ=MONTHLY"),
+            (Frequency::Yearly, "RRULE:FREQ=YEARLY"),
+        ] {
+            assert_eq!(rrule(&new_with(rule(frequency))), text);
+        }
+        let custom = [
+            (
+                Recurrence {
+                    interval: 2,
+                    by_day: on(&[(None, Monday), (None, Wednesday)]),
+                    ..rule(Frequency::Weekly)
+                },
+                "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE",
+            ),
+            (
+                Recurrence {
+                    by_month_day: vec![1],
+                    count: Some(3),
+                    ..rule(Frequency::Monthly)
+                },
+                "RRULE:FREQ=MONTHLY;COUNT=3;BYMONTHDAY=1",
+            ),
+            (
+                Recurrence {
+                    by_day: on(&[(Some(2), Tuesday)]),
+                    ..rule(Frequency::Monthly)
+                },
+                "RRULE:FREQ=MONTHLY;BYDAY=2TU",
+            ),
+        ];
+        for (recurrence, text) in custom {
+            assert_eq!(rrule(&new_with(recurrence)), text);
+        }
+    }
+
+    #[test]
+    fn until_takes_the_form_of_the_start() {
+        let last_day = until(datetime!(2027-01-31 0:00 UTC), true, true);
+        let weekly = |until| Recurrence {
+            until,
+            ..rule(Frequency::Weekly)
+        };
+        let all_day = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:s\r\n\
+                       DTSTAMP:20261101T120000Z\r\nDTSTART;VALUE=DATE:20261201\r\n\
+                       DTEND;VALUE=DATE:20261202\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let floating = all_day
+            .replace(";VALUE=DATE:20261201", ":20261201T090000")
+            .replace(";VALUE=DATE:20261202", ":20261201T100000");
+        let zoned = series("", "").replace("RRULE:FREQ=DAILY\r\n", "");
+        let write = |stored: &str, until| {
+            let mut wanted = fields(&parse(stored.as_bytes()).unwrap()).unwrap();
+            wanted.recurrence = Some(weekly(until));
+            rrule(&edited(stored, &wanted).ics)
+        };
+        assert_eq!(
+            write(all_day, last_day.clone()),
+            "RRULE:FREQ=WEEKLY;UNTIL=20270131"
+        );
+        assert_eq!(
+            write(&floating, last_day.clone()),
+            "RRULE:FREQ=WEEKLY;UNTIL=20270131T235959"
+        );
+        assert_eq!(
+            write(
+                &floating,
+                until(datetime!(2027-01-31 9:00 UTC), false, true)
+            ),
+            "RRULE:FREQ=WEEKLY;UNTIL=20270131T090000"
+        );
+        assert_eq!(
+            write(&zoned, last_day),
+            "RRULE:FREQ=WEEKLY;UNTIL=20270131T225959Z",
+            "the last day ends in the event's zone"
+        );
+        assert_eq!(
+            write(&zoned, until(datetime!(2027-01-31 8:00 UTC), false, false)),
+            "RRULE:FREQ=WEEKLY;UNTIL=20270131T080000Z"
+        );
+        assert_eq!(
+            write(&zoned, until(datetime!(2027-01-31 9:00 UTC), false, true)),
+            "RRULE:FREQ=WEEKLY;UNTIL=20270131T080000Z",
+            "a wall clock is the event's zone"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_rule_stays_byte_identical() {
+        let stored = series("", "")
+            .replace("FREQ=DAILY", "FREQ=MONTHLY;INTERVAL=1;BYDAY=TU;BYSETPOS=2")
+            .replace(
+                "RRULE",
+                "EXDATE;TZID=Europe/Zurich:20261208T090000,20270112T090000\r\nRRULE",
+            );
+        let line = |ics: &str, name: &str| {
+            events(ics)
+                .lines()
+                .find(|l| l.starts_with(name))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let mut wanted = fields(&parse(stored.as_bytes()).unwrap()).unwrap();
+        wanted.summary = Some("Renamed".into());
+        let mut dto_like = wanted.clone();
+        if let Some(r) = &mut dto_like.recurrence {
+            r.exdates.clear();
+        }
+        for wanted in [wanted, dto_like] {
+            let out = edited(&stored, &wanted);
+            for name in ["RRULE", "EXDATE"] {
+                assert_eq!(line(&out.ics, name), line(&stored, name), "{}", out.ics);
+            }
+            assert!(out.dropped.is_empty());
+        }
+    }
+
+    #[test]
+    fn rule_eq_ignores_exdates_and_the_until_zone() {
+        let stored = series(";UNTIL=20261231T090000", "").replace(
+            "RRULE",
+            "EXDATE;TZID=Europe/Zurich:20261208T090000\r\nRRULE",
+        );
+        let held = fields(&parse(stored.as_bytes()).unwrap())
+            .unwrap()
+            .recurrence
+            .unwrap();
+        assert!(!held.exdates.is_empty() && held.until.as_ref().unwrap().tzid.is_some());
+        let sent = Recurrence {
+            exdates: Vec::new(),
+            until: until(datetime!(2026-12-31 8:00 UTC), false, false),
+            ..held.clone()
+        };
+        assert!(rule_eq(Some(&held), Some(&sent)));
+        assert!(rule_eq(None, None));
+        assert!(!rule_eq(Some(&held), None));
+        let counted = Recurrence {
+            count: Some(3),
+            ..sent
+        };
+        assert!(!rule_eq(Some(&held), Some(&counted)));
+    }
+
+    fn override_with(day: u8, guests: &[&str]) -> String {
+        let mut text = moved_override(day);
+        for g in guests {
+            text = text.replace(
+                "SUMMARY:Sync\r\n",
+                &format!("SUMMARY:Sync\r\nATTENDEE:mailto:{g}\r\n"),
+            );
+        }
+        text
+    }
+
+    #[test]
+    fn removing_the_rule_drops_exceptions_and_cancels_override_guests() {
+        let stored = series(
+            ";COUNT=10",
+            &format!(
+                "{}{}",
+                override_with(2, &["ann@example.com", "only@example.com"]),
+                override_with(3, &["ONLY@example.com"])
+            ),
+        )
+        .replace(
+            "SUMMARY:Sync\r\nRRULE",
+            "SUMMARY:Sync\r\nATTENDEE:mailto:ann@example.com\r\n\
+             EXDATE;TZID=Europe/Zurich:20261205T090000\r\n\
+             RDATE;TZID=Europe/Zurich:20261224T090000\r\nRRULE",
+        );
+        let mut wanted = fields(&parse(stored.as_bytes()).unwrap()).unwrap();
+        wanted.recurrence = None;
+        let out = edited(&stored, &wanted);
+        for gone in ["RRULE", "EXDATE", "RDATE", "RECURRENCE-ID"] {
+            assert!(!events(&out.ics).contains(gone), "{gone}: {}", out.ics);
+        }
+        assert!(
+            out.ics
+                .contains("DTSTART;TZID=Europe/Zurich:20261201T090000")
+        );
+        assert_eq!(out.dropped, ["only@example.com"]);
+        assert_eq!(out.removed, ["only@example.com"]);
+        assert_eq!((out.significant, out.sequence), (true, 3));
+    }
+
+    #[test]
+    fn a_rule_change_alone_bumps_sequence_once() {
+        let stored = series(
+            "",
+            &override_with(3, &[]).replace("SEQUENCE:2", "SEQUENCE:5"),
+        );
+        let mut wanted = fields(&parse(stored.as_bytes()).unwrap()).unwrap();
+        wanted.recurrence = Some(Recurrence {
+            interval: 2,
+            ..rule(Frequency::Daily)
+        });
+        let out = edited(&stored, &wanted);
+        assert_eq!((out.significant, out.sequence), (true, 3));
+        assert_eq!(rrule(&out.ics), "RRULE:FREQ=DAILY;INTERVAL=2");
+        assert!(
+            out.ics.contains("SEQUENCE:3\r\n") && out.ics.contains("SEQUENCE:5\r\n"),
+            "the master once, its kept override not: {}",
+            out.ics
+        );
+        assert!(out.dropped.is_empty() && out.removed.is_empty());
+    }
+
+    #[test]
+    fn an_all_rule_change_drops_only_orphaned_overrides() {
+        use time::Weekday::{Tuesday, Wednesday};
+        // 2026-12-01 is a Tuesday: the 2nd is a Wednesday, the 3rd a Thursday.
+        let stored = series(
+            "",
+            &format!(
+                "{}{}",
+                override_with(2, &["kept@example.com"]),
+                override_with(3, &["ann@example.com", "gone@example.com"])
+            ),
+        )
+        .replace(
+            "SUMMARY:Sync\r\nRRULE",
+            "SUMMARY:Sync\r\nATTENDEE:mailto:ann@example.com\r\nRRULE",
+        );
+        let rid = "TZID=Europe/Zurich:20261208T090000";
+        let mut wanted = fields_at(&parse(stored.as_bytes()).unwrap(), rid).unwrap();
+        wanted.recurrence = Some(Recurrence {
+            by_day: on(&[(None, Tuesday), (None, Wednesday)]),
+            ..rule(Frequency::Weekly)
+        });
+        let out = edit_all(stored.as_bytes(), rid, &wanted, None, None, true, NOW).unwrap();
+        assert_eq!(rrule(&out.ics), "RRULE:FREQ=WEEKLY;BYDAY=TU,WE");
+        assert!(
+            out.ics
+                .contains("RECURRENCE-ID;TZID=Europe/Zurich:20261202T090000")
+        );
+        assert!(!out.ics.contains("20261203T"), "{}", out.ics);
+        assert_eq!(out.dropped, ["gone@example.com"]);
+        assert_eq!(out.removed, ["gone@example.com"]);
+        assert!(
+            out.ics
+                .contains("DTSTART;TZID=Europe/Zurich:20261201T090000")
+        );
+    }
+
+    #[test]
+    fn a_start_and_rule_change_compares_shifted_overrides_with_the_new_rule() {
+        use time::Weekday::{Thursday, Tuesday};
+        // 2026-12-07 is a Monday; the series makes Mondays and Fridays.
+        let stored = series(";BYDAY=MO,FR;UNTIL=20261231T230000Z", "")
+            .replace("FREQ=DAILY", "FREQ=WEEKLY")
+            .replace("20261201T", "20261207T")
+            .replace(
+                "END:VEVENT\r\nEND:VCALENDAR",
+                &format!(
+                    "END:VEVENT\r\n{}{}END:VCALENDAR",
+                    override_with(14, &["mon@example.com"]),
+                    override_with(11, &["fri@example.com"])
+                ),
+            );
+        let mut wanted = fields(&parse(stored.as_bytes()).unwrap()).unwrap();
+        wanted.start = wanted.start.plus(SECONDS_PER_DAY);
+        wanted.end = wanted.end.plus(SECONDS_PER_DAY);
+        wanted.recurrence = Some(Recurrence {
+            by_day: on(&[(None, Tuesday), (None, Thursday)]),
+            until: until(datetime!(2027-01-15 22:59:59 UTC), false, false),
+            ..rule(Frequency::Weekly)
+        });
+        let out = edited(&stored, &wanted);
+        assert_eq!(
+            rrule(&out.ics),
+            "RRULE:FREQ=WEEKLY;UNTIL=20270115T225959Z;BYDAY=TU,TH",
+            "the new UNTIL is not moved"
+        );
+        assert!(
+            out.ics
+                .contains("RECURRENCE-ID;TZID=Europe/Zurich:20261215T090000"),
+            "the 2nd Monday, now a Tuesday, stays: {}",
+            out.ics
+        );
+        assert!(
+            !out.ics.contains("20261212T") && !out.ics.contains("20261211T"),
+            "the Friday, now a Saturday, goes: {}",
+            out.ics
+        );
+        assert_eq!(out.dropped, ["fri@example.com"]);
+        assert_eq!(out.sequence, 3);
+    }
+
+    #[test]
+    fn removing_the_rule_from_a_later_occurrence_keeps_the_series_start() {
+        let stored = series(";COUNT=10", &override_with(2, &[]));
+        let rid = "TZID=Europe/Zurich:20261204T090000";
+        let calendar = parse(stored.as_bytes()).unwrap();
+        let mut wanted = fields_at(&calendar, rid).unwrap();
+        assert!(wanted.recurrence.is_some());
+        wanted.recurrence = None;
+        let series = rebase(&calendar, rid, &wanted).unwrap();
+        assert_eq!(series.recurrence, None);
+        let out = edit_all(stored.as_bytes(), rid, &wanted, None, None, true, NOW).unwrap();
+        assert!(
+            out.ics
+                .contains("DTSTART;TZID=Europe/Zurich:20261201T090000"),
+            "{}",
+            out.ics
+        );
+        assert!(!events(&out.ics).contains("RRULE") && !out.ics.contains("RECURRENCE-ID"));
+    }
+
+    #[test]
+    fn an_override_shows_the_series_rule_and_rebase_keeps_it() {
+        let stored = series(";COUNT=10", &override_with(2, &[]));
+        let calendar = parse(stored.as_bytes()).unwrap();
+        let rid = "TZID=Europe/Zurich:20261202T090000";
+        let shown = fields_at(&calendar, rid).unwrap();
+        let held = fields(&calendar).unwrap().recurrence;
+        assert_eq!(shown.recurrence, held);
+        let mut sent = shown.clone();
+        sent.summary = Some("Renamed".into());
+        assert_eq!(rebase(&calendar, rid, &sent).unwrap().recurrence, held);
+    }
+
+    #[test]
+    fn starts_on_rule_checks_the_first_occurrence() {
+        let starts = |ics: &str| starts_on_rule(&parse(ics.as_bytes()).unwrap());
+        // 2026-12-01 is a Tuesday.
+        assert!(starts(&series(";BYDAY=TU", "").replace("DAILY", "WEEKLY")));
+        assert!(!starts(&series(";BYDAY=MO", "").replace("DAILY", "WEEKLY")));
+        assert!(!starts(
+            &series(";BYMONTHDAY=15", "").replace("DAILY", "MONTHLY")
+        ));
+        assert!(starts(&series("", "").replace("RRULE:FREQ=DAILY\r\n", "")));
+        assert!(starts(&series("", "").replace(
+            "RRULE",
+            "EXDATE;TZID=Europe/Zurich:20261201T090000\r\nRRULE"
+        )));
     }
 }
