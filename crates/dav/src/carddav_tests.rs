@@ -104,6 +104,62 @@ async fn hetzner_horde_discovery_follows_the_well_known_redirect() {
     );
 }
 
+/// The answers a live Hetzner mailbox gave on 2026-12-02, unedited apart
+/// from the address: the book is `contacts~…`, named in German, and the
+/// home collection is listed beside it without being an address book.
+#[tokio::test]
+async fn hetzner_live_capture_discovery() {
+    const PRINCIPAL: &str = "/rpc/principals/user@example.com/";
+    const HOME: &str = "/rpc/addressbooks/user@example.com/";
+    const BOOK: &str = "/rpc/addressbooks/user@example.com/contacts~fZt9A0CljstCVk37yxkx5MH/";
+    let rules = vec![
+        Rule::redirect(
+            "PROPFIND",
+            HORDE_IMAP,
+            "/.well-known/carddav",
+            "http://webmail.your-server.de/rpc/",
+        ),
+        Rule::new("PROPFIND", HORDE_HOST, "/rpc/")
+            .challenge(fixture!("hetzner/unauthenticated.xml"))
+            .body(fixture!("hetzner/root_principal.xml")),
+        Rule::new("PROPFIND", HORDE_HOST, PRINCIPAL)
+            .when_body("addressbook-home-set")
+            .body(fixture!("hetzner/principal.xml")),
+        Rule::new("OPTIONS", HORDE_HOST, HOME).status(200).header(
+            "dav",
+            "1, 3, extended-mkcol, calendar-access, calendar-proxy, addressbook, 2, access-control, calendarserver-principal-property-search",
+        ),
+        Rule::new("PROPFIND", HORDE_HOST, HOME)
+            .body(fixture!("hetzner/addressbooks_depth1.xml")),
+    ];
+    let mock = Mock::start(rules).await;
+    let env = well_known(
+        mock.env(&[HORDE_HOST, HORDE_IMAP, "example.com", "your-server.de"]),
+        &["example.com", HORDE_IMAP, "your-server.de"],
+    );
+    let target = DiscoveryTarget {
+        email: "user@example.com",
+        imap_host: HORDE_IMAP,
+        manual_url: None,
+        confirmed_host: None,
+    };
+    let found = discover_carddav(target, &options(), &env).await.unwrap();
+    let Discovery::Found(account) = found else {
+        panic!("expected Found, got {found:?}");
+    };
+    assert_eq!(account.principal.path(), PRINCIPAL);
+    assert_eq!(account.home.path(), HOME);
+    assert_eq!(account.addressbooks.len(), 1, "{:?}", account.addressbooks);
+    let book = &account.addressbooks[0];
+    assert_eq!(book.href.path(), BOOK);
+    assert_eq!(
+        book.display_name.as_deref(),
+        Some("Adressbuch von user@example.com")
+    );
+    assert_eq!(book.ctag, None);
+    assert_eq!(book.sync_token, None);
+}
+
 #[tokio::test]
 async fn hetzner_horde_needs_confirmation_from_another_mail_domain() {
     // A mail domain hosted elsewhere whose well-known points at Hetzner:
