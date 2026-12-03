@@ -2,12 +2,15 @@
 //! calendar crate, shared by `GET /api/calendar/events/{accountId}/{href}`
 //! and the engine's edit ops.
 
-use tagmail_calendar::{EditAttendee, EventFields, LocalTime, ParticipationStatus};
-use time::{Date, Month, PrimitiveDateTime, Time};
+use tagmail_calendar::{
+    EditAttendee, EventFields, EventTime, Frequency, LocalTime, ParticipationStatus, Recurrence,
+    WeekdayNum,
+};
+use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset, Weekday};
 
 use crate::calendar_dto::{
-    CalEventDto, EventAttendeeDto, EventDetailDto, EventFieldsDto, InvitationOrganizerDto,
-    PartstatDto,
+    CalEventDto, EventAttendeeDto, EventDetailDto, EventFieldsDto, FrequencyDto,
+    InvitationOrganizerDto, PartstatDto, RecurrenceDto, WeekdayDto, WeekdayNumDto,
 };
 
 const MAX_TEXT: usize = 8 * 1024;
@@ -51,6 +54,71 @@ fn partstat_dto(p: &ParticipationStatus) -> PartstatDto {
     }
 }
 
+fn wall_clock(t: OffsetDateTime) -> String {
+    format!(
+        "{}T{:02}:{:02}:{:02}",
+        t.date(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    )
+}
+
+/// `YYYY-MM-DD` all day, a wall clock when floating, else UTC with `Z`.
+pub(crate) fn time_text(t: &EventTime) -> String {
+    if t.all_day {
+        t.instant.date().to_string()
+    } else if t.floating {
+        wall_clock(t.instant)
+    } else {
+        format!("{}Z", wall_clock(t.instant.to_offset(UtcOffset::UTC)))
+    }
+}
+
+pub(crate) fn weekday_dto(weekday: Weekday) -> WeekdayDto {
+    match weekday {
+        Weekday::Monday => WeekdayDto::Mo,
+        Weekday::Tuesday => WeekdayDto::Tu,
+        Weekday::Wednesday => WeekdayDto::We,
+        Weekday::Thursday => WeekdayDto::Th,
+        Weekday::Friday => WeekdayDto::Fr,
+        Weekday::Saturday => WeekdayDto::Sa,
+        Weekday::Sunday => WeekdayDto::Su,
+    }
+}
+
+pub(crate) fn frequency_dto(frequency: Frequency) -> FrequencyDto {
+    match frequency {
+        Frequency::Secondly => FrequencyDto::Secondly,
+        Frequency::Minutely => FrequencyDto::Minutely,
+        Frequency::Hourly => FrequencyDto::Hourly,
+        Frequency::Daily => FrequencyDto::Daily,
+        Frequency::Weekly => FrequencyDto::Weekly,
+        Frequency::Monthly => FrequencyDto::Monthly,
+        Frequency::Yearly => FrequencyDto::Yearly,
+    }
+}
+
+pub(crate) fn recurrence_dto(r: &Recurrence) -> RecurrenceDto {
+    RecurrenceDto {
+        frequency: frequency_dto(r.frequency),
+        interval: r.interval,
+        count: r.count,
+        until: r.until.as_ref().map(time_text),
+        by_day: r
+            .by_day
+            .iter()
+            .map(|d| WeekdayNumDto {
+                ordinal: d.ordinal,
+                weekday: weekday_dto(d.weekday),
+            })
+            .collect(),
+        by_month_day: r.by_month_day.clone(),
+        by_month: r.by_month.clone(),
+        exdates: r.exdates.iter().map(time_text).collect(),
+    }
+}
+
 pub fn fields_dto(f: &EventFields) -> EventFieldsDto {
     let tzid = match &f.start {
         LocalTime::Date(_) => None,
@@ -74,6 +142,7 @@ pub fn fields_dto(f: &EventFields) -> EventFieldsDto {
             })
             .collect(),
         alarms: f.alarms.clone(),
+        recurrence: f.recurrence.as_ref().map(recurrence_dto),
     }
 }
 
@@ -90,9 +159,10 @@ pub fn detail(
     recurrence_id: Option<&str>,
 ) -> Option<EventDetailDto> {
     let calendar = tagmail_calendar::parse(event.ics.as_bytes()).ok()?;
+    let master = tagmail_calendar::fields(&calendar)?;
     let fields = match recurrence_id {
         Some(rid) => tagmail_calendar::fields_at(&calendar, rid)?,
-        None => tagmail_calendar::fields(&calendar)?,
+        None => master.clone(),
     };
     let main = calendar
         .events
@@ -118,6 +188,8 @@ pub fn detail(
         recurring: main.recurrence.is_some(),
         fixed_all_day: tagmail_calendar::has_exceptions(&calendar)
             || tagmail_calendar::has_until(&calendar),
+        rule_hidden: tagmail_calendar::rule_hidden(&calendar),
+        master_start: local_text(&master.start),
         fields: fields_dto(&fields),
     })
 }
@@ -217,6 +289,77 @@ fn address(value: &str) -> Result<String, Invalid> {
         .ok_or(("attendees", format!("{value:?} is not a mail address")))
 }
 
+fn weekday(w: WeekdayDto) -> Weekday {
+    match w {
+        WeekdayDto::Mo => Weekday::Monday,
+        WeekdayDto::Tu => Weekday::Tuesday,
+        WeekdayDto::We => Weekday::Wednesday,
+        WeekdayDto::Th => Weekday::Thursday,
+        WeekdayDto::Fr => Weekday::Friday,
+        WeekdayDto::Sa => Weekday::Saturday,
+        WeekdayDto::Su => Weekday::Sunday,
+    }
+}
+
+/// `UNTIL` in a form [`time_text`] writes: a date (the inclusive last day),
+/// a floating wall clock or UTC with `Z`.
+fn until(value: &str) -> Result<EventTime, Invalid> {
+    let bad = || {
+        (
+            "recurrence",
+            "until is not YYYY-MM-DD, YYYY-MM-DDTHH:MM:SS or YYYY-MM-DDTHH:MM:SSZ".to_owned(),
+        )
+    };
+    let (clock, utc) = match value.strip_suffix('Z') {
+        Some(v) => (v, true),
+        None => (value, false),
+    };
+    let all_day = !clock.contains('T');
+    if all_day && utc {
+        return Err(bad());
+    }
+    let instant = match local("recurrence", clock, all_day, &None).map_err(|_| bad())? {
+        LocalTime::Date(d) => d.midnight().assume_utc(),
+        LocalTime::DateTime { local, .. } => local.assume_utc(),
+    };
+    Ok(EventTime {
+        instant,
+        tzid: None,
+        all_day,
+        floating: !utc,
+    })
+}
+
+/// The calendar's rule of `dto`, without its ignored `exdates`. No value
+/// is bounded: a rule another client stored must come back unchanged.
+pub fn recurrence_of(dto: &RecurrenceDto) -> Result<Recurrence, Invalid> {
+    Ok(Recurrence {
+        frequency: match dto.frequency {
+            FrequencyDto::Secondly => Frequency::Secondly,
+            FrequencyDto::Minutely => Frequency::Minutely,
+            FrequencyDto::Hourly => Frequency::Hourly,
+            FrequencyDto::Daily => Frequency::Daily,
+            FrequencyDto::Weekly => Frequency::Weekly,
+            FrequencyDto::Monthly => Frequency::Monthly,
+            FrequencyDto::Yearly => Frequency::Yearly,
+        },
+        interval: dto.interval,
+        count: dto.count,
+        until: dto.until.as_deref().map(until).transpose()?,
+        by_day: dto
+            .by_day
+            .iter()
+            .map(|d| WeekdayNum {
+                ordinal: d.ordinal,
+                weekday: weekday(d.weekday),
+            })
+            .collect(),
+        by_month_day: dto.by_month_day.clone(),
+        by_month: dto.by_month.clone(),
+        exdates: Vec::new(),
+    })
+}
+
 /// Checks an edit's fields. `known_zone` says whether a TZID can be
 /// written; the stored event's own TZID is always kept.
 pub fn fields_of(
@@ -268,6 +411,7 @@ pub fn fields_of(
             format!("at most {MAX_ALARMS}, each 0 to {MAX_ALARM_MINUTES} minutes before"),
         ));
     }
+    let recurrence = dto.recurrence.as_ref().map(recurrence_of).transpose()?;
     Ok(EventFields {
         summary: text("summary", &dto.summary, MAX_TEXT)?,
         location: text("location", &dto.location, MAX_TEXT)?,
@@ -276,6 +420,7 @@ pub fn fields_of(
         end,
         attendees,
         alarms: dto.alarms.clone(),
+        recurrence,
     })
 }
 
@@ -305,7 +450,103 @@ mod tests {
                 },
             ],
             alarms: vec![10],
+            recurrence: None,
         }
+    }
+
+    fn rule(frequency: FrequencyDto) -> RecurrenceDto {
+        RecurrenceDto {
+            frequency,
+            interval: 1,
+            count: None,
+            until: None,
+            by_day: vec![],
+            by_month_day: vec![],
+            by_month: vec![],
+            exdates: vec![],
+        }
+    }
+
+    #[test]
+    fn preset_rules_are_accepted() {
+        for frequency in [
+            FrequencyDto::Daily,
+            FrequencyDto::Weekly,
+            FrequencyDto::Monthly,
+            FrequencyDto::Yearly,
+        ] {
+            let mut d = dto();
+            d.recurrence = Some(rule(frequency));
+            fields_of(&d, |_| true).unwrap();
+            let r = recurrence_of(&rule(frequency)).unwrap();
+            assert_eq!(frequency_dto(r.frequency), frequency);
+            assert_eq!((r.interval, r.count, r.until), (1, None, None));
+        }
+    }
+
+    #[test]
+    fn bad_until_is_rejected() {
+        for bad in [
+            "tomorrow",
+            "2026-12-01Z",
+            "20261201",
+            "2026-13-01",
+            "2026-12-01T25:00:00Z",
+        ] {
+            let mut d = dto();
+            d.recurrence = Some(RecurrenceDto {
+                until: Some(bad.into()),
+                ..rule(FrequencyDto::Weekly)
+            });
+            assert_eq!(
+                fields_of(&d, |_| true).unwrap_err().0,
+                "recurrence",
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn rules_round_trip_through_the_calendar_model() {
+        for until in ["2027-01-31", "2027-01-31T09:00:00", "2027-01-31T08:00:00Z"] {
+            let dto = RecurrenceDto {
+                interval: 2,
+                until: Some(until.into()),
+                by_day: vec![
+                    WeekdayNumDto {
+                        ordinal: None,
+                        weekday: WeekdayDto::Mo,
+                    },
+                    WeekdayNumDto {
+                        ordinal: Some(-1),
+                        weekday: WeekdayDto::Fr,
+                    },
+                ],
+                by_month_day: vec![1, -1],
+                by_month: vec![3],
+                ..rule(FrequencyDto::Monthly)
+            };
+            assert_eq!(recurrence_dto(&recurrence_of(&dto).unwrap()), dto);
+        }
+        let counted = RecurrenceDto {
+            count: Some(3),
+            ..rule(FrequencyDto::Weekly)
+        };
+        assert_eq!(recurrence_dto(&recurrence_of(&counted).unwrap()), counted);
+    }
+
+    #[test]
+    fn rule_values_are_not_bounded() {
+        let wide = RecurrenceDto {
+            count: Some(5000),
+            interval: 1500,
+            ..rule(FrequencyDto::Daily)
+        };
+        let r = recurrence_of(&wide).unwrap();
+        assert_eq!((r.count, r.interval), (Some(5000), 1500));
+        let mut d = dto();
+        d.recurrence = Some(wide);
+        fields_of(&d, |_| true).unwrap();
     }
 
     #[test]

@@ -36,4 +36,9 @@ recurrenceId?: string,
 /**
  * With `recurrenceId`; `all` when absent.
  */
-scope?: CalScopeDto, };
+scope?: CalScopeDto, 
+/**
+ * Confirms that a rule with parts `RecurrenceDto` cannot show
+ * (`EventDetailDto::rule_hidden`) may be replaced.
+ */
+replaceRule?: boolean, };

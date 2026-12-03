@@ -5,7 +5,7 @@
 /// `calN+1`.
 pub const STALWART_ORGANIZER_OFFSET: u32 = 1;
 
-pub const MAX_CAL_USER: u32 = 48;
+pub const MAX_CAL_USER: u32 = 50;
 
 /// (test fn, user). Extend with the next free `calN`; Stalwart provisions
 /// `cal1`..`cal6` only.
@@ -94,6 +94,8 @@ pub static CAL_USERS: &[(&str, &str)] = &[
         "cal48",
     ),
     ("no_calendar_still_sends_reply", "cal43"),
+    ("invite_recurring_sends_rrule", "cal49"),
+    ("rule_change_all_requests_new_rule", "cal50"),
 ];
 
 pub fn user_of(test: &str) -> &'static str {

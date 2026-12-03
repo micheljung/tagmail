@@ -3,7 +3,8 @@ import type {
 	CalendarDto,
 	EventDetailDto,
 	EventFieldsDto,
-	EventInstanceDto
+	EventInstanceDto,
+	RecurrenceDto
 } from '../../../packages/api-types/src/index.ts';
 import { ACCOUNT_A } from './accounts.ts';
 import { ME } from './fixture.ts';
@@ -26,7 +27,10 @@ interface MockEvent {
 	end: number;
 	allDay?: boolean;
 	location?: string;
+	/** Shorthand for an endless weekly `recurrence`. */
 	weekly?: boolean;
+	/** The rule as sent; `until` and `exdates` below narrow it further. */
+	recurrence?: RecurrenceDto;
 	status?: EventInstanceDto['status'];
 	/** `null`: floating, its times read as UTC; default UTC. */
 	tzid?: string | null;
@@ -152,14 +156,65 @@ function unstamp(rid: string): number {
 	return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) / 1000 : NaN;
 }
 
-/** The weekly event's starts before `to`, as the server expands them. */
+const WEEKDAY_ORDER = ['mo', 'tu', 'we', 'th', 'fr', 'sa', 'su'];
+
+/** The rule of `e` as `RecurrenceDto` (without EXDATEs), or `null`. */
+function ruleOf(e: MockEvent): RecurrenceDto | null {
+	const rule: RecurrenceDto | null =
+		e.recurrence ??
+		(e.weekly
+			? {
+					frequency: 'weekly',
+					interval: 1,
+					count: null,
+					until: null,
+					byDay: [],
+					byMonthDay: [],
+					byMonth: [],
+					exdates: []
+				}
+			: null);
+	if (!rule) return null;
+	return {
+		...rule,
+		until: e.until === undefined ? rule.until : ruleTime(e.until, e),
+		exdates: []
+	};
+}
+
+const recurs = (e: MockEvent) => ruleOf(e) !== null;
+
+/** The last instant a rule's UNTIL lets an occurrence start at. */
+function untilOf(until: string, e: MockEvent): number {
+	if (until.length === 10) {
+		return fromWall(`${until}T23:59:59`, false, e.allDay || e.tzid === undefined ? 'UTC' : e.tzid);
+	}
+	return Date.parse(until.endsWith('Z') ? until : `${until}Z`) / 1000;
+}
+
+/** The repeating event's starts before `to`, as the server expands them (daily, weekly). */
 function slots(e: MockEvent, to: number): number[] {
-	if (!e.weekly) return [e.start];
-	const last = Math.min(to - 1, e.until ?? Infinity);
-	return Array.from(
-		{ length: Math.max(0, Math.floor((last - e.start) / WEEK) + 1) },
-		(_, i) => e.start + i * WEEK
-	).filter((t) => !e.exdates?.includes(t));
+	const rule = ruleOf(e);
+	if (!rule) return [e.start];
+	const last = Math.min(to - 1, rule.until === null ? Infinity : untilOf(rule.until, e));
+	const step = rule.interval * (rule.frequency === 'daily' ? DAY : WEEK);
+	// Days since the Monday of the start's week.
+	const first = (new Date(`${wallText(e.start, e).slice(0, 10)}Z`).getUTCDay() + 6) % 7;
+	const days =
+		rule.frequency === 'weekly' && rule.byDay.length > 0
+			? WEEKDAY_ORDER.flatMap((w, i) => (rule.byDay.some((d) => d.weekday === w) ? [i] : []))
+			: [first];
+	const out: number[] = [];
+	for (let period = e.start - first * DAY; ; period += step) {
+		for (const i of days) {
+			const t = period + i * DAY;
+			if (t < e.start) continue;
+			if (t > last || (rule.count !== null && out.length >= rule.count)) {
+				return out.filter((s) => !e.exdates?.includes(s));
+			}
+			out.push(t);
+		}
+	}
 }
 
 /** The occurrence `rid` of `e` as an event of its own, or `undefined`. */
@@ -216,6 +271,12 @@ function wallText(t: number, e: Pick<MockEvent, 'allDay' | 'tzid'>): string {
 	return iso(zone === null || zone === 'UTC' ? t : t + offset(zone, t));
 }
 
+/** UNTIL and EXDATE as `RecurrenceDto` writes them: a date, floating, or UTC with `Z`. */
+function ruleTime(t: number, e: Pick<MockEvent, 'allDay' | 'tzid'>): string {
+	if (e.allDay) return iso(t).slice(0, 10);
+	return e.tzid === null ? iso(t) : `${iso(t)}Z`;
+}
+
 /** Unix seconds of a wall clock `text` in `zone` (`null` floating: read as UTC). */
 function fromWall(text: string, allDay: boolean, zone: string | null): number {
 	const wall = Date.parse(`${allDay ? `${text}T00:00:00` : text}Z`) / 1000;
@@ -233,8 +294,9 @@ export function eventDetail(
 	recurrenceId: string | null = null
 ): EventDetailDto | undefined {
 	const series = EVENTS.find((x) => accountId === ACCOUNT_A && hrefOf(x) === href);
-	const e = series && recurrenceId && series.weekly ? occurrenceOf(series, recurrenceId) : series;
+	const e = series && recurrenceId && recurs(series) ? occurrenceOf(series, recurrenceId) : series;
 	if (!e || !series) return undefined;
+	const rule = ruleOf(series);
 	const fields: EventFieldsDto = {
 		summary: e.summary,
 		location: e.location ?? null,
@@ -248,7 +310,11 @@ export function eventDetail(
 			name: null,
 			partstat: 'needs_action'
 		})),
-		alarms: e.alarms ?? []
+		alarms: e.alarms ?? [],
+		recurrence: rule && {
+			...rule,
+			exdates: (series.exdates ?? []).map((t) => ruleTime(t, series))
+		}
 	};
 	return {
 		accountId,
@@ -259,11 +325,13 @@ export function eventDetail(
 		sequence: e.sequence ?? 0,
 		organizer: e.organizer ? { name: null, email: e.organizer, altEmail: null } : null,
 		organizedByMe: organizedByMe(e),
-		recurring: e.weekly ?? false,
+		recurring: recurs(e),
 		fixedAllDay:
 			(e.exdates?.length ?? 0) > 0 ||
 			e.until !== undefined ||
 			Object.keys(e.overrides ?? {}).length > 0,
+		ruleHidden: false,
+		masterStart: wallText(series.start, series),
 		fields
 	};
 }
@@ -286,7 +354,7 @@ export function checkEdit(
 	if (existing && body.etag && body.etag !== `"${existing.etag ?? 0}"`) {
 		return { conflict: 'the event changed since it was opened; open it again' };
 	}
-	const rid = existing?.weekly ? body.recurrenceId : undefined;
+	const rid = existing && recurs(existing) ? body.recurrenceId : undefined;
 	const scope = rid ? (body.scope ?? 'all') : 'all';
 	const at = rid ? occurrenceOf(existing!, rid) : undefined;
 	if (rid && !at) return { field: 'recurrenceId', message: 'no such occurrence' };
@@ -329,6 +397,24 @@ export function checkEdit(
 	if (Number.isNaN(end)) return { field: 'end', message: 'not a date or wall clock time' };
 	if (f.allDay ? end <= start : end < start) {
 		return { field: 'end', message: 'the end must not be before the start' };
+	}
+	const ruleKey = (r: RecurrenceDto | null) =>
+		r &&
+		JSON.stringify([
+			r.frequency,
+			r.interval,
+			r.count,
+			r.until,
+			r.byDay.map((d) => `${d.ordinal ?? ''}${d.weekday}`),
+			r.byMonthDay,
+			r.byMonth
+		]);
+	const ruleChanged = ruleKey(f.recurrence) !== ruleKey(existing ? ruleOf(existing) : null);
+	if (rid && scope === 'this' && ruleChanged) {
+		return {
+			field: 'recurrence',
+			message: 'one occurrence cannot repeat; change this and following or all'
+		};
 	}
 	const guests = f.attendees.map((a) => a.email.toLowerCase()).sort();
 	const held = (existing?.attendees ?? []).map((a) => a.toLowerCase()).sort();
@@ -388,6 +474,11 @@ export function checkEdit(
 		attendees: f.attendees.map((a) => a.email),
 		alarms: f.alarms
 	};
+	if (ruleChanged) {
+		next.weekly = undefined;
+		next.until = undefined;
+		next.recurrence = f.recurrence ? { ...f.recurrence, exdates: [] } : undefined;
+	}
 	if (next.attendees!.length > 0 && !next.organizer) next.organizer = me;
 	const seen = (e: MockEvent) =>
 		JSON.stringify({ ...e, alarms: undefined, etag: undefined, sequence: undefined });
@@ -397,7 +488,7 @@ export function checkEdit(
 		const was = base!.summary;
 		const moved = first - base!.start;
 		next.exdates = existing!.exdates?.filter((t) => t >= from).map((t) => t + moved);
-		next.until = existing!.until === undefined ? undefined : existing!.until + moved;
+		next.until = existing!.until === undefined || ruleChanged ? undefined : existing!.until + moved;
 		next.overrides = Object.fromEntries(
 			Object.entries(existing!.overrides ?? {})
 				.filter(([key]) => unstamp(key) >= from)
@@ -437,7 +528,7 @@ export function checkEdit(
 		uid: next.uid,
 		apply: () => {
 			next.etag = ++etags;
-			if (existing?.weekly) rehome(-Infinity);
+			if (existing && recurs(existing)) rehome(-Infinity);
 			next.sequence = (existing?.sequence ?? 0) + (existing && significant ? 1 : 0);
 			if (existing) Object.assign(existing, next);
 			else EVENTS.push(next);
@@ -459,7 +550,7 @@ export function eventsIn(
 	const out: EventInstanceDto[] = [];
 	for (const e of EVENTS.filter((e) => listed(e.calendarHref))) {
 		for (const slot of slots(e, to)) {
-			const rid = e.weekly ? stamp(slot) : null;
+			const rid = recurs(e) ? stamp(slot) : null;
 			const shown = rid ? occurrenceOf(e, rid)! : e;
 			const end = shown.start + shown.end - shown.start;
 			if (shown.start < to && (end > from || shown.start >= from)) {

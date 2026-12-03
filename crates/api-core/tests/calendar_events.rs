@@ -449,6 +449,9 @@ async fn an_event_opens_with_its_editable_fields() {
     assert_eq!(fields["alarms"], serde_json::json!([10]));
     assert_eq!(fields["attendees"][0]["partstat"], "accepted");
     assert_eq!(detail["recurring"], true);
+    assert_eq!(detail["ruleHidden"], false);
+    assert_eq!(detail["masterStart"], "2026-12-01T12:00:00");
+    assert!(fields["recurrence"]["frequency"].is_string(), "{fields}");
     let (status, second) = open(
         lunch(),
         "recurrenceId=TZID%3DEurope%2FZurich%3A20261208T120000",
@@ -457,6 +460,7 @@ async fn an_event_opens_with_its_editable_fields() {
     assert_eq!(status, 200, "{second}");
     assert_eq!(second["fields"]["start"], "2026-12-08T12:00:00");
     assert_eq!(second["fields"]["end"], "2026-12-08T13:30:00");
+    assert_eq!(second["masterStart"], "2026-12-01T12:00:00");
     let (status, _) = open(
         lunch(),
         "recurrenceId=TZID%3DEurope%2FZurich%3A20261209T120000",

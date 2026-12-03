@@ -319,8 +319,9 @@ pub struct InvitationAttendeeDto {
     pub partstat: PartstatDto,
 }
 
-/// An RRULE with its EXDATEs; times as in [`InvitationEventDto`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+/// An RRULE with its EXDATEs; times as in [`InvitationEventDto`]. As
+/// input `exdates` is ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct RecurrenceDto {
     pub frequency: FrequencyDto,
@@ -330,10 +331,11 @@ pub struct RecurrenceDto {
     pub by_day: Vec<WeekdayNumDto>,
     pub by_month_day: Vec<i8>,
     pub by_month: Vec<u8>,
+    #[serde(default)]
     pub exdates: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum FrequencyDto {
     Secondly,
@@ -346,14 +348,14 @@ pub enum FrequencyDto {
 }
 
 /// A BYDAY entry: `-1FR` is `{ordinal: -1, weekday: "fr"}`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct WeekdayNumDto {
     pub ordinal: Option<i16>,
     pub weekday: WeekdayDto,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum WeekdayDto {
     Mo,
@@ -549,6 +551,10 @@ pub struct EventFieldsDto {
     pub attendees: Vec<EventAttendeeDto>,
     /// Minutes before the start of each reminder.
     pub alarms: Vec<i64>,
+    /// The master's rule; `null`: it does not repeat. Required, so a
+    /// client that does not know it cannot delete a rule by leaving it out.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub recurrence: Option<RecurrenceDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -584,6 +590,11 @@ pub struct EventDetailDto {
     /// It repeats with exceptions (EXDATE, UNTIL, overrides), so only one
     /// occurrence can switch to or from all day.
     pub fixed_all_day: bool,
+    /// The master's rule has parts `RecurrenceDto` cannot show; it is kept
+    /// unless the edit sets `replaceRule`.
+    pub rule_hidden: bool,
+    /// The master's DTSTART in the form of `fields.start`.
+    pub master_start: String,
     pub fields: EventFieldsDto,
 }
 
@@ -642,4 +653,42 @@ pub struct CalEditDto {
     #[serde(default)]
     #[ts(optional)]
     pub scope: Option<CalScopeDto>,
+    /// Confirms that a rule with parts `RecurrenceDto` cannot show
+    /// (`EventDetailDto::rule_hidden`) may be replaced.
+    #[serde(default)]
+    #[ts(optional)]
+    pub replace_rule: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_edit_without_recurrence_is_rejected() {
+        let body = |recurrence: &str| {
+            format!(
+                r#"{{"opId":"o","kind":"put","accountId":1,"calendarHref":"/c/","event":{{
+                "summary":null,"location":null,"description":null,
+                "start":"2026-12-01T09:00:00","end":"2026-12-01T10:00:00","allDay":false,
+                "tzid":null,"attendees":[],"alarms":[]{recurrence}}}}}"#
+            )
+        };
+        let err = serde_json::from_str::<CalEditDto>(&body("")).unwrap_err();
+        assert!(
+            err.to_string().contains("missing field `recurrence`"),
+            "{err}"
+        );
+        let edit: CalEditDto = serde_json::from_str(&body(r#","recurrence":null"#)).unwrap();
+        assert_eq!(edit.event.unwrap().recurrence, None);
+        let edit: CalEditDto = serde_json::from_str(&body(
+            r#","recurrence":{"frequency":"weekly","interval":1,"count":3,"until":null,
+            "byDay":[{"ordinal":null,"weekday":"mo"}],"byMonthDay":[],"byMonth":[]}"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            edit.event.unwrap().recurrence.unwrap().frequency,
+            FrequencyDto::Weekly
+        );
+    }
 }
