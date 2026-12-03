@@ -12,10 +12,10 @@ use crate::{
 
 const HORDE_HOST: &str = "webmail.your-server.de";
 const HORDE_IMAP: &str = "mail.your-server.de";
-const HORDE_MAIL_DOMAIN: &str = "micheljung.ch";
-const HORDE_PRINCIPAL: &str = "/rpc/principals/petition@micheljung.ch/";
-const HORDE_HOME: &str = "/rpc/addressbooks/petition@micheljung.ch/";
-const HORDE_BOOK: &str = "/rpc/addressbooks/petition@micheljung.ch/turba~Hk3qZ8wLs0Pa_b1XcE7d2Mq/";
+const HORDE_MAIL_DOMAIN: &str = "example.com";
+const HORDE_PRINCIPAL: &str = "/rpc/principals/user@example.com/";
+const HORDE_HOME: &str = "/rpc/addressbooks/user@example.com/";
+const HORDE_BOOK: &str = "/rpc/addressbooks/user@example.com/turba~Hk3qZ8wLs0Pa_b1XcE7d2Mq/";
 
 fn horde_rules() -> Vec<Rule> {
     vec![
@@ -54,7 +54,7 @@ fn horde_env(mock: &Mock) -> DiscoveryEnv {
 
 fn horde_target() -> DiscoveryTarget<'static> {
     DiscoveryTarget {
-        email: "petition@micheljung.ch",
+        email: "user@example.com",
         imap_host: HORDE_IMAP,
         manual_url: None,
         confirmed_host: None,
@@ -80,7 +80,7 @@ async fn hetzner_horde_discovery_follows_the_well_known_redirect() {
     assert_eq!(book.href.path(), HORDE_BOOK);
     assert_eq!(
         book.display_name.as_deref(),
-        Some("Address book of petition@micheljung.ch")
+        Some("Address book of user@example.com")
     );
     assert_eq!(book.ctag, None);
     assert_eq!(book.sync_token, None);
@@ -212,7 +212,7 @@ async fn hetzner_horde_etag_poll_and_multiget() {
     assert_eq!(etags.len(), 2, "{etags:?}");
     assert_eq!(
         etags[0].href.path(),
-        format!("{HORDE_BOOK}20261102101500.Ab3dE9f2@micheljung.ch.vcf")
+        format!("{HORDE_BOOK}20261102101500.Ab3dE9f2@example.com.vcf")
     );
     assert_eq!(etags[0].etag.as_deref(), Some("\"c41f5a\""));
     // Horde has no sync-collection: the report is answered 404 and the
@@ -242,7 +242,7 @@ async fn hetzner_horde_etag_poll_and_multiget() {
     assert!(report.body.contains("<card:addressbook-multiget "));
     assert!(report.body.contains("<card:address-data/>"));
     assert!(report.body.contains(
-        "<d:href>/rpc/addressbooks/petition%40micheljung.ch/turba~Hk3qZ8wLs0Pa_b1XcE7d2Mq/20261102101500.Ab3dE9f2%40micheljung.ch.vcf</d:href>"
+        "<d:href>/rpc/addressbooks/user%40example.com/turba~Hk3qZ8wLs0Pa_b1XcE7d2Mq/20261102101500.Ab3dE9f2%40example.com.vcf</d:href>"
     ));
     assert_eq!(report.headers.get("depth").unwrap(), "1");
 }

@@ -5,7 +5,7 @@
   <d:propstat>
    <d:prop>
     <d:current-user-principal>
-     <d:href>/rpc/principals/petition@micheljung.ch/</d:href>
+     <d:href>/rpc/principals/user@example.com/</d:href>
     </d:current-user-principal>
    </d:prop>
    <d:status>HTTP/1.1 200 OK</d:status>
