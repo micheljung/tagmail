@@ -46,6 +46,17 @@ test('search offers operators and shows matching conversations', async ({ page }
 	).toBeVisible();
 });
 
+test('the mail search only shows on mail pages', async ({ page }) => {
+	await openInbox(page);
+	const search = page.getByRole('searchbox', { name: 'Search mail' });
+	await expect(search).toBeVisible();
+	for (const path of ['/calendar', '/contacts', '/settings/labels']) {
+		await page.goto(path);
+		await expect(page.locator('header .brand')).toBeVisible();
+		await expect(search).toHaveCount(0);
+	}
+});
+
 test('new mail from the change feed appears at the top', async ({ page }) => {
 	await openInbox(page);
 	await page.keyboard.press('j');

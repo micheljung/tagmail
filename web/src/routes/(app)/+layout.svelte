@@ -94,9 +94,8 @@
 		prefs.setNavWidth(prefs.navWidth + step);
 	}
 	const onThread = $derived(page.url.pathname.startsWith('/thread/'));
-	const onMailList = $derived(
-		!onThread && !/^\/(settings|calendar|contacts)(\/|$)/.test(page.url.pathname)
-	);
+	const otherApp = $derived(/^\/(settings|calendar|contacts)(\/|$)/.test(page.url.pathname));
+	const onMailList = $derived(!onThread && !otherApp);
 	let unsyncedOpen = $state(false);
 
 	/** A change still on its way after this long gets surfaced; quick ones never flash. */
@@ -194,7 +193,8 @@
 					composer.open();
 					return true;
 				case 'search':
-					search?.focus();
+					if (!search) return false;
+					search.focus();
 					return true;
 				case 'help':
 					helpOpen = !helpOpen;
@@ -317,8 +317,10 @@
 				<Icon name="menu" />
 			</button>
 		{/if}
-		<div class="brand"><Logo /></div>
-		<SearchBar bind:this={search} {query} />
+		<div class="brand" class:solo={otherApp}><Logo /></div>
+		{#if !otherApp}
+			<SearchBar bind:this={search} {query} />
+		{/if}
 		{#if unsynced > 0}
 			<button
 				class="unsynced"
@@ -621,7 +623,7 @@
 	@media (max-width: 720px) {
 		.shell {
 			grid-template-columns: minmax(0, 1fr);
-			grid-template-rows: calc(64px + env(safe-area-inset-top)) minmax(0, 1fr);
+			grid-template-rows: calc(56px + env(safe-area-inset-top)) minmax(0, 1fr);
 			padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left);
 		}
 
@@ -636,15 +638,20 @@
 		/* Gmail's phone header: one rounded bar holding menu, search and settings. */
 		.top {
 			gap: 4px;
-			margin: calc(8px + env(safe-area-inset-top)) 12px 8px;
+			margin: calc(8px + env(safe-area-inset-top)) 12px 0;
 			padding: 0 4px;
 			border-radius: 28px;
 			background: var(--surface);
 			box-shadow: 0 1px 3px rgb(20 23 28 / 0.12);
 		}
 
-		.brand {
+		.brand:not(.solo) {
 			display: none;
+		}
+
+		.brand.solo {
+			flex: 1;
+			width: auto;
 		}
 
 		.resize {
