@@ -187,7 +187,7 @@ async fn answer(rules: &[Rule], log: &Mutex<Vec<Seen>>, req: Request<Body>) -> R
 
 pub fn options() -> ClientOptions {
     ClientOptions {
-        username: "petition@micheljung.ch".to_owned(),
+        username: "user@example.com".to_owned(),
         password: "secret".to_owned().into(),
         tls: rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),

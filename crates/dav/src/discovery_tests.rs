@@ -10,8 +10,8 @@ use crate::{
     registrable_domain,
 };
 
-const PRINCIPAL: &str = "/rpc/principals/petition@micheljung.ch/";
-const HOME: &str = "/rpc/calendars/petition@micheljung.ch/";
+const PRINCIPAL: &str = "/rpc/principals/user@example.com/";
+const HOME: &str = "/rpc/calendars/user@example.com/";
 const OVERRIDE_BASIC: &str = "Basic Y2FsZW5kYXItb25seUB0YWdtYWlsLnRlc3Q6b3RoZXItc2VjcmV0";
 
 /// A SabreDAV account under `host` whose context URL is `context`.
@@ -209,7 +209,7 @@ async fn credential_override() {
     let manual = url(DAV_HOST, "/dav/");
     let target = DiscoveryTarget {
         manual_url: Some(&manual),
-        ..target("petition@micheljung.ch", DAV_HOST)
+        ..target("user@example.com", DAV_HOST)
     };
     let mut opts = options();
     opts.username = "calendar-only@tagmail.test".to_owned();

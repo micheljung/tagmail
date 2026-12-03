@@ -8,9 +8,9 @@ use crate::{
 
 const HORDE_HOST: &str = "webmail.your-server.de";
 const HORDE_IMAP: &str = "mail.your-server.de";
-const HORDE_MAIL_DOMAIN: &str = "micheljung.ch";
-const HORDE_HOME: &str = "/rpc/calendars/petition@micheljung.ch/";
-const HORDE_CAL: &str = "/rpc/calendars/petition@micheljung.ch/calendar~XxTGk_wzksKr_bm2FWE92Mq/";
+const HORDE_MAIL_DOMAIN: &str = "example.com";
+const HORDE_HOME: &str = "/rpc/calendars/user@example.com/";
+const HORDE_CAL: &str = "/rpc/calendars/user@example.com/calendar~XxTGk_wzksKr_bm2FWE92Mq/";
 use crate::mock::DAV_HOST;
 
 fn horde_rules() -> Vec<Rule> {
@@ -24,7 +24,7 @@ fn horde_rules() -> Vec<Rule> {
         Rule::new("PROPFIND", HORDE_HOST, "/rpc/")
             .challenge(fixture!("horde_sabredav18/unauthenticated.xml"))
             .body(fixture!("horde_sabredav18/root_principal.xml")),
-        Rule::new("PROPFIND", HORDE_HOST, "/rpc/principals/petition@micheljung.ch/")
+        Rule::new("PROPFIND", HORDE_HOST, "/rpc/principals/user@example.com/")
             .body(fixture!("horde_sabredav18/principal.xml")),
         Rule::new("OPTIONS", HORDE_HOST, HORDE_HOME).status(200).header(
             "dav",
@@ -47,7 +47,7 @@ fn horde_env(mock: &Mock) -> DiscoveryEnv {
 
 fn horde_target() -> DiscoveryTarget<'static> {
     DiscoveryTarget {
-        email: "petition@micheljung.ch",
+        email: "user@example.com",
         imap_host: HORDE_IMAP,
         manual_url: None,
         confirmed_host: None,
@@ -66,7 +66,7 @@ async fn horde_sabredav18_discovery() {
     assert_eq!(account.host, HORDE_HOST);
     assert_eq!(
         account.principal.path(),
-        "/rpc/principals/petition@micheljung.ch/"
+        "/rpc/principals/user@example.com/"
     );
     assert_eq!(account.home.path(), HORDE_HOME);
     assert_eq!(account.scheduling.inbox, None);
@@ -78,7 +78,7 @@ async fn horde_sabredav18_discovery() {
     assert_eq!(cal.href.path(), HORDE_CAL);
     assert_eq!(
         cal.display_name.as_deref(),
-        Some("Calendar of petition@micheljung.ch")
+        Some("Calendar of user@example.com")
     );
     assert_eq!(cal.color.as_deref(), Some("#0d5c9dff"));
     assert_eq!(cal.ctag, None);
@@ -104,7 +104,7 @@ async fn horde_sabredav18_etag_poll_and_multiget() {
     assert_eq!(etags.len(), 2);
     assert_eq!(
         etags[0].href.path(),
-        format!("{HORDE_CAL}20261201T090000Z-1a2b@micheljung.ch.ics")
+        format!("{HORDE_CAL}20261201T090000Z-1a2b@example.com.ics")
     );
     assert_eq!(etags[0].etag.as_deref(), Some("\"9f1c2e\""));
     assert!(matches!(
@@ -129,7 +129,7 @@ async fn horde_sabredav18_etag_poll_and_multiget() {
         .into_iter()
         .find(|s| s.method == "REPORT" && s.body.contains("multiget"))
         .unwrap();
-    assert!(report.body.contains("<d:href>/rpc/calendars/petition%40micheljung.ch/calendar~XxTGk_wzksKr_bm2FWE92Mq/20261201T090000Z-1a2b%40micheljung.ch.ics</d:href>"));
+    assert!(report.body.contains("<d:href>/rpc/calendars/user%40example.com/calendar~XxTGk_wzksKr_bm2FWE92Mq/20261201T090000Z-1a2b%40example.com.ics</d:href>"));
 }
 
 #[tokio::test]

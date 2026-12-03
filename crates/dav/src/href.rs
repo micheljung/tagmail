@@ -87,10 +87,10 @@ mod tests {
 
     #[test]
     fn at_sign_variants_compare_equal() {
-        let plain = normalize_href(&base(), "/rpc/principals/petition@micheljung.ch/").unwrap();
-        let encoded = normalize_href(&base(), "/rpc/principals/petition%40micheljung.ch/").unwrap();
+        let plain = normalize_href(&base(), "/rpc/principals/user@example.com/").unwrap();
+        let encoded = normalize_href(&base(), "/rpc/principals/user%40example.com/").unwrap();
         assert_eq!(plain, encoded);
-        assert_eq!(plain.path(), "/rpc/principals/petition@micheljung.ch/");
+        assert_eq!(plain.path(), "/rpc/principals/user@example.com/");
     }
 
     #[test]
@@ -138,8 +138,8 @@ mod tests {
     #[test]
     fn strict_path_encodes_reserved_but_not_unreserved() {
         assert_eq!(
-            strict_path("/rpc/calendars/petition@micheljung.ch/calendar~X_y-z.1/a%2Fb c.ics"),
-            "/rpc/calendars/petition%40micheljung.ch/calendar~X_y-z.1/a%2Fb%20c.ics"
+            strict_path("/rpc/calendars/user@example.com/calendar~X_y-z.1/a%2Fb c.ics"),
+            "/rpc/calendars/user%40example.com/calendar~X_y-z.1/a%2Fb%20c.ics"
         );
     }
 
