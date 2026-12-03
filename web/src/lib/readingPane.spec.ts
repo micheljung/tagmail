@@ -110,9 +110,15 @@ describe('scheduleAutoRead', () => {
 		expect(markRead).not.toHaveBeenCalled();
 	});
 
-	it('does nothing without a split or for a read conversation', () => {
+	it('marks at once when the conversation fills the screen', () => {
 		const markRead = vi.fn();
 		scheduleAutoRead({ split: false, isUnread: () => true, markRead });
+		expect(markRead).toHaveBeenCalledOnce();
+	});
+
+	it('does nothing for a read conversation', () => {
+		const markRead = vi.fn();
+		scheduleAutoRead({ split: false, isUnread: () => false, markRead });
 		scheduleAutoRead({ split: true, isUnread: () => false, markRead });
 		vi.advanceTimersByTime(AUTO_READ_MS * 2);
 		expect(markRead).not.toHaveBeenCalled();

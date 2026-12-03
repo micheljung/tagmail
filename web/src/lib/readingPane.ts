@@ -82,14 +82,19 @@ export function focusInListPane(): boolean {
 
 /**
  * Marks an unread conversation read once it has stayed open in the reading
- * pane for `delay` ms; returns the cancel function. `isUnread` is checked
+ * pane for `delay` ms (at once when the conversation fills the screen, as on
+ * a phone); returns the cancel function. `isUnread` is checked
  * again when the timer fires, so a thread read meanwhile is left alone.
  */
 export function scheduleAutoRead(
 	options: { split: boolean; isUnread: () => boolean; markRead: () => void },
 	delay = AUTO_READ_MS
 ): () => void {
-	if (!options.split || !options.isUnread()) return () => {};
+	if (!options.isUnread()) return () => {};
+	if (!options.split) {
+		options.markRead();
+		return () => {};
+	}
 	const timer = setTimeout(() => {
 		if (options.isUnread()) options.markRead();
 	}, delay);
