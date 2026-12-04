@@ -4,6 +4,8 @@ import type {
 	AccountPatchDto,
 	AccountStatusDto,
 	AccountTestDto,
+	DiscoveredAccountDto,
+	DiscoverRequestDto,
 	IdentityDto,
 	IdentityPatchDto,
 	MailboxDto,
@@ -21,6 +23,11 @@ export const IDENTITY_B1 = 11;
 export const IDENTITY_B2 = 12;
 /** Hosts the account test treats as unreachable. */
 export const UNREACHABLE_HOST = 'unreachable.example';
+/** A domain account discovery finds its own servers for. */
+export const DISCOVERABLE_DOMAIN = 'autoconfig.example';
+/** A domain whose discovered servers are elsewhere; every other domain answers 404. */
+export const HOSTED_DOMAIN = 'hosted.example';
+export const HOSTED_SERVER = 'mail.provider.example';
 const TEST_MS = 42;
 const SIGNATURE_MAX = 16 * 1024;
 const MOCK_CAPABILITIES = ['IMAP4rev1', 'IDLE', 'CONDSTORE', 'QRESYNC', 'METADATA'];
@@ -284,6 +291,26 @@ export async function accountsApi(
 		const b = await json<NewAccountDto>();
 		tests.push({ imapHost: b.imapHost, username: b.username });
 		return ok(200, testResult(b.imapHost));
+	}
+	if (path === '/api/accounts/discover' && method === 'POST') {
+		const { email } = await json<DiscoverRequestDto>();
+		if (!ADDRESS.test(email ?? '')) return fail(422, 'invalid', 'not an email address', 'email');
+		const domain = email.slice(email.lastIndexOf('@') + 1).toLowerCase();
+		const own = domain === DISCOVERABLE_DOMAIN;
+		if (!own && domain !== HOSTED_DOMAIN) {
+			return fail(404, 'not_found', `no published mail settings for ${domain}`);
+		}
+		const found: DiscoveredAccountDto = {
+			imapHost: own ? `imap.${domain}` : HOSTED_SERVER,
+			imapPort: 993,
+			imapTls: 'tls',
+			smtpHost: own ? `smtp.${domain}` : HOSTED_SERVER,
+			smtpPort: 587,
+			smtpTls: 'starttls',
+			username: email,
+			source: own ? 'provider' : 'ispdb'
+		};
+		return ok(200, found);
 	}
 	if (path === '/api/accounts' && method === 'POST') {
 		const b = await json<NewAccountDto>();

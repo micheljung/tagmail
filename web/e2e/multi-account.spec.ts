@@ -1,5 +1,12 @@
 import type { Page } from '@playwright/test';
-import { IDENTITY_B1, IDENTITY_B2, UNREACHABLE_HOST } from './mock/accounts.ts';
+import {
+	DISCOVERABLE_DOMAIN,
+	HOSTED_DOMAIN,
+	HOSTED_SERVER,
+	IDENTITY_B1,
+	IDENTITY_B2,
+	UNREACHABLE_HOST
+} from './mock/accounts.ts';
 import { ACCOUNT_B, B_ALIAS, B_THREAD_COUNT, bIdAt, bRowAt } from './mock/fixture.ts';
 import { expect, list, row, signIn, test } from './helpers.ts';
 
@@ -119,6 +126,65 @@ test('a unified label lands in the thread’s own account and shows in its group
 		.poll(async () => (await state(page)).ops.filter((o) => o.kind === 'label.add'))
 		.toEqual([expect.objectContaining({ label: 'shared', accountId: ACCOUNT_B })]);
 	await expect(accountGroup(page, 'Bergmail').getByRole('link', { name: 'Shared' })).toBeVisible();
+});
+
+test('adding an account fills discovered servers but never over edits', async ({ page }) => {
+	await multi(page);
+	await page.goto('/inbox');
+	await page.getByRole('link', { name: 'Accounts', exact: true }).click();
+	await page.getByRole('button', { name: 'Add account' }).click();
+	const username = page.getByLabel('Username');
+	const imapHost = page.getByRole('group', { name: 'Incoming (IMAP)' }).getByLabel('Server');
+	const smtp = page.getByRole('group', { name: 'Outgoing (SMTP)' });
+
+	await username.fill('me@work.example');
+	await username.blur();
+	await expect(page.getByText('No published settings for work.example')).toBeVisible();
+	await expect(imapHost).toHaveValue('');
+
+	const address = `me@${DISCOVERABLE_DOMAIN}`;
+	await username.fill(address);
+	await username.blur();
+	await expect(
+		page.getByText(
+			`Found settings for ${DISCOVERABLE_DOMAIN}: IMAP imap.${DISCOVERABLE_DOMAIN}, SMTP smtp.${DISCOVERABLE_DOMAIN} (published by the provider)`
+		)
+	).toBeVisible();
+	await expect(page.getByText('These servers are not under')).toHaveCount(0);
+	await expect(imapHost).toHaveValue(`imap.${DISCOVERABLE_DOMAIN}`);
+	await expect(smtp.getByLabel('Server')).toHaveValue(`smtp.${DISCOVERABLE_DOMAIN}`);
+	await expect(smtp.getByLabel('Port')).toHaveValue('587');
+	await expect(smtp.getByLabel('SMTP security')).toHaveValue('starttls');
+	await expect(username).toHaveValue(address);
+
+	// Servers discovery filled for the old address go when the new one has none.
+	await username.fill('me@nothing.example');
+	await username.blur();
+	await expect(page.getByText('No published settings for nothing.example')).toBeVisible();
+	await expect(imapHost).toHaveValue('');
+	await expect(smtp.getByLabel('Server')).toHaveValue('');
+	await expect(smtp.getByLabel('Port')).toHaveValue('465');
+	await expect(smtp.getByLabel('SMTP security')).toHaveValue('tls');
+
+	await username.fill(`me@${HOSTED_DOMAIN}`);
+	await username.blur();
+	await expect(page.getByText(`SMTP ${HOSTED_SERVER} (from Mozilla’s ISP database)`)).toBeVisible();
+	await expect(
+		page.getByText(
+			`These servers are not under ${HOSTED_DOMAIN}; check them before entering your password.`
+		)
+	).toBeVisible();
+
+	await username.fill(address);
+	await username.blur();
+	await expect(imapHost).toHaveValue(`imap.${DISCOVERABLE_DOMAIN}`);
+
+	await imapHost.fill('mail.mine.example');
+	await username.fill('other@work.example');
+	await username.blur();
+	await username.fill(address);
+	await username.blur();
+	await expect(imapHost).toHaveValue('mail.mine.example');
 });
 
 test('settings add an account after a connection test and edit a signature', async ({ page }) => {

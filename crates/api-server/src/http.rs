@@ -26,6 +26,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::time::Sleep;
 
 use crate::auth::{self, Auth, Principal};
+use crate::autoconfig::{self, Discovery};
 use crate::oauth::{self, GoogleTokens};
 use crate::push::{self, Push};
 use crate::ratelimit::RateLimiter;
@@ -59,6 +60,8 @@ pub struct AppState {
     pub image_proxy: Arc<RateLimiter>,
     pub replica: Arc<Replica>,
     pub push: Arc<Push>,
+    /// Mail server settings for an address (`POST /api/accounts/discover`).
+    pub discovery: Arc<Discovery>,
     /// The sync engine (or a stand-in), as handed to the API.
     pub registry: Option<Arc<dyn AccountRegistry>>,
     /// Google sign-in: configured with a client and `--public-origin`.
@@ -117,6 +120,7 @@ server_routes! {
     get "/api/oauth/providers" => oauth::providers,
     post "/api/oauth/google/start" => oauth::start,
     post "/api/oauth/google/finish" => oauth::finish,
+    post "/api/accounts/discover" => autoconfig::discover,
 }
 
 /// Every `/api` route as (method, path template): the server's own and

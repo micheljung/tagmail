@@ -118,6 +118,45 @@ Before relying on labels, run the [probe](#running-the-probe) against a
 test account of the provider: it shows whether custom keywords are kept,
 and how many.
 
+### Finding the server settings
+
+When you add an account with a password, Tagmail looks up the servers
+after you enter the email address and fills in the IMAP and SMTP host,
+port and security. It also fills in the username the provider publishes
+when the username field is empty, holds the email address, or still holds
+what an earlier lookup filled in; a different username you typed stays.
+You can still change every field. Once you edit any server field, later
+lookups fill in nothing. If nothing is found, enter the settings by hand
+as before.
+
+The server asks, in this order, and takes the first answer with IMAP and
+SMTP over TLS or STARTTLS and password login (plain-text servers are
+never used):
+
+1. `https://autoconfig.<domain>/mail/config-v1.1.xml`, which also sees
+   the email address
+2. `https://<domain>/.well-known/autoconfig/mail/config-v1.1.xml`
+3. `https://autoconfig.thunderbird.net/v1.1/<domain>`, Mozilla's database
+   of large providers (Gmail, Fastmail, GMX, …)
+
+These are the Mozilla autoconfig files Thunderbird uses. Each request is
+`https` on port 443 only, to public addresses only, without redirects,
+with a 5 second timeout and at most 64 KiB. DNS SRV records (RFC 6186)
+and Microsoft Autodiscover are not used.
+
+Privacy: the third lookup sends the domain of the address (not the
+address) to `autoconfig.thunderbird.net`, run by Mozilla.
+
+Tagmail needs no DNS records of its own for this. Only if you host mail
+on your own domain and want it found, publish one of:
+
+- `autoconfig.<domain>` as an A/AAAA record (or CNAME) of an HTTPS web
+  server that serves `/mail/config-v1.1.xml`, or
+- `https://<domain>/.well-known/autoconfig/mail/config-v1.1.xml`.
+
+`autoconfig.<domain>` (or `<domain>`) needs a publicly trusted HTTPS
+certificate; autoconfig served over plain `http` is not used.
+
 ## Contacts (CardDAV)
 
 Contacts live on the account's CardDAV server; Tagmail keeps a cache of

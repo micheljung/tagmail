@@ -1152,6 +1152,39 @@ async fn caldav_routes_need_the_calendar_feature() {
 }
 
 #[tokio::test]
+async fn discovery_refuses_addresses_without_a_dns_domain() {
+    let dirs = Dirs::new();
+    let server = Server::start(&dirs.config(&dirs.key()), None)
+        .await
+        .unwrap();
+    let c = owner(&server).await;
+    let discover = |body: Value| {
+        c.post(url(&server, "/api/accounts/discover"))
+            .json(&body)
+            .send()
+    };
+    for bad in [json!({}), json!({ "email": "a@example.com", "extra": 1 })] {
+        let resp = discover(bad.clone()).await.unwrap();
+        assert_eq!(resp.status(), 400, "{bad}");
+    }
+    // Refused before anything is resolved or fetched.
+    for email in [
+        "not an address",
+        "owner@localhost",
+        "owner@127.0.0.1",
+        "owner@[127.0.0.1]",
+        "owner@[::1]",
+        "owner@10.0.0.1",
+    ] {
+        let resp = discover(json!({ "email": email })).await.unwrap();
+        assert_eq!(resp.status(), 422, "{email}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["field"], "email", "{email}");
+    }
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn folder_settings_default_off_and_follow_the_patch() {
     let dirs = Dirs::new();
     let server = Server::start(&dirs.config(&dirs.key()), None)

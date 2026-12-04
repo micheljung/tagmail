@@ -1,12 +1,18 @@
-import type { AccountDto } from '@tagmail/api-types';
+import type { AccountDto, DiscoveredAccountDto } from '@tagmail/api-types';
 import { describe, expect, it } from 'vitest';
 import {
 	addModeOf,
+	discoverable,
+	domainOf,
 	emptyForm,
+	foreignHosts,
 	formOf,
 	needsPassword,
 	oauthStartOf,
 	patchOf,
+	serversOf,
+	withDiscovered,
+	withoutServers,
 	type AccountForm
 } from './accountForm';
 
@@ -86,5 +92,97 @@ describe('OAuth accounts', () => {
 		expect(needsPassword(f, google)).toBe(false);
 		expect(patchOf(f, google)).toEqual({ name: 'Renamed', imapHost: 'imap.other.example' });
 		expect(patchOf(f, account).password).toBe('x');
+	});
+});
+
+describe('discovery', () => {
+	const found: DiscoveredAccountDto = {
+		imapHost: 'imap.example.com',
+		imapPort: 993,
+		imapTls: 'tls',
+		smtpHost: 'smtp.example.com',
+		smtpPort: 587,
+		smtpTls: 'starttls',
+		username: 'me',
+		source: 'provider'
+	};
+	const untouched = serversOf(emptyForm());
+	const typed = (change: Partial<AccountForm>) => ({ ...emptyForm(), ...change });
+
+	it('asks only for a complete address while the servers are untouched', () => {
+		expect(discoverable(typed({ email: ' me@example.com ' }), untouched)).toBe('me@example.com');
+		for (const email of ['', 'me', 'me@', 'me@example', 'a b@example.com']) {
+			expect(discoverable(typed({ email }), untouched), email).toBeNull();
+		}
+		const edited = typed({ email: 'me@example.com', imapHost: 'mail.example.com' });
+		expect(discoverable(edited, untouched)).toBeNull();
+		expect(discoverable(edited, serversOf(edited))).toBe('me@example.com');
+	});
+
+	it('fills the servers and the discovered username', () => {
+		const email = 'me@example.com';
+		const filled = withDiscovered(typed({ email, name: 'Work' }), found, email);
+		expect(filled).toMatchObject({
+			imapHost: found.imapHost,
+			smtpPort: found.smtpPort,
+			smtpTls: found.smtpTls,
+			username: found.username,
+			name: 'Work',
+			email
+		});
+		expect(discoverable(filled, serversOf(filled))).toBe(email);
+	});
+
+	it('replaces a username that is the looked-up address', () => {
+		const email = 'me@example.com';
+		// Typing the address into the username field is the normal flow.
+		const f = withDiscovered(typed({ email, username: ' me@example.com ' }), found, email);
+		expect(f.username).toBe('me');
+		expect(f.smtpPort).toBe(587);
+	});
+
+	it('replaces the username discovery filled earlier', () => {
+		const email = 'me@other.example';
+		const earlier = typed({ email, username: 'me@example.com' });
+		const f = withDiscovered(earlier, { ...found, username: 'me@other' }, email, 'me@example.com');
+		expect(f.username).toBe('me@other');
+	});
+
+	it('keeps a different username the owner typed', () => {
+		const email = 'me@example.com';
+		const own = typed({ email, username: 'jane.login' });
+		expect(withDiscovered(own, found, email).username).toBe('jane.login');
+		expect(withDiscovered(own, found, email, 'me').username).toBe('jane.login');
+	});
+
+	it('resets only the server fields', () => {
+		const f = withDiscovered(typed({ email: 'me@example.com', name: 'Work' }), found, 'x@y.z');
+		const cleared = withoutServers(f);
+		expect(serversOf(cleared)).toBe(serversOf(emptyForm()));
+		expect(cleared).toMatchObject({ name: 'Work', email: 'me@example.com', username: 'me' });
+	});
+
+	it('names hosts outside the address domain', () => {
+		expect(foreignHosts(found, 'example.com')).toEqual([]);
+		expect(foreignHosts(found, 'Example.COM')).toEqual([]);
+		expect(foreignHosts({ ...found, imapHost: 'example.com' }, 'example.com')).toEqual([]);
+		expect(foreignHosts(found, 'mail.example.com')).toEqual([
+			'imap.example.com',
+			'smtp.example.com'
+		]);
+		expect(foreignHosts({ ...found, smtpHost: 'smtp.evilexample.com' }, 'example.com')).toEqual([
+			'smtp.evilexample.com'
+		]);
+		const idn = {
+			...found,
+			imapHost: 'imap.xn--bcher-kva.example',
+			smtpHost: 'xn--bcher-kva.example'
+		};
+		expect(foreignHosts(idn, 'bücher.example')).toEqual([]);
+	});
+
+	it('names the domain of an address', () => {
+		expect(domainOf(' Me@Mail.Example.COM ')).toBe('mail.example.com');
+		expect(domainOf('a@b@example.com')).toBe('example.com');
 	});
 });

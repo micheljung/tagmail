@@ -74,6 +74,9 @@ pub fn bindings() -> Result<BTreeMap<String, String>, ExportError> {
     file::<DevicePatchDto>(&cfg, &mut files)?;
     file::<DeviceTokenDto>(&cfg, &mut files)?;
     file::<DevicesDto>(&cfg, &mut files)?;
+    file::<DiscoverRequestDto>(&cfg, &mut files)?;
+    file::<DiscoveredAccountDto>(&cfg, &mut files)?;
+    file::<DiscoverySource>(&cfg, &mut files)?;
     file::<EntityDto>(&cfg, &mut files)?;
     file::<FolderSettingsDto>(&cfg, &mut files)?;
     file::<FolderSettingsPatchDto>(&cfg, &mut files)?;
