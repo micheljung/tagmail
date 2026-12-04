@@ -5951,7 +5951,7 @@ dependencies = [
 
 [[package]]
 name = "tagmail-api-core"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "ammonia",
  "base64 0.23.1",
@@ -5983,7 +5983,7 @@ dependencies = [
 
 [[package]]
 name = "tagmail-api-server"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -6025,7 +6025,7 @@ dependencies = [
 
 [[package]]
 name = "tagmail-calendar"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "calcard",
  "chrono",
@@ -6037,7 +6037,7 @@ dependencies = [
 
 [[package]]
 name = "tagmail-core"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.23.1",
  "caseless",
@@ -6051,7 +6051,7 @@ dependencies = [
 
 [[package]]
 name = "tagmail-dav"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "axum",
  "futures-util",
@@ -6071,7 +6071,7 @@ dependencies = [
 
 [[package]]
 name = "tagmail-desktop"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "form_urlencoded",
  "http",
@@ -6104,7 +6104,7 @@ dependencies = [
 
 [[package]]
 name = "tagmail-engine"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "ammonia",
  "base64 0.23.1",
@@ -6133,7 +6133,7 @@ dependencies = [
 
 [[package]]
 name = "tagmail-imap"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "imap-codec",
  "imap-next",
@@ -6149,7 +6149,7 @@ dependencies = [
 
 [[package]]
 name = "tagmail-replica"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
@@ -6180,7 +6180,7 @@ dependencies = [
 
 [[package]]
 name = "tagmail-store"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "chacha20poly1305",
  "hex",
@@ -8059,7 +8059,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
