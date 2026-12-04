@@ -1,15 +1,22 @@
 <script lang="ts">
 	import { APP_NAME } from '#lib/document-title.ts';
 	import { accounts, toasts } from '#lib/stores/index.ts';
+	import type { DiscoveredAccountDto } from '@tagmail/api-types';
 	import { ApiError, api, type AccountTestDto } from '#lib/transport/index.ts';
 	import GoogleStart from '#lib/ui/GoogleStart.svelte';
 	import AccountFields from '#lib/ui/AccountFields.svelte';
 	import AccountMarker from '#lib/ui/AccountMarker.svelte';
 	import {
 		addModeOf,
+		discoverable,
+		domainOf,
 		emptyForm,
+		foreignHosts,
 		newAccountOf,
 		oauthStartOf,
+		serversOf,
+		withDiscovered,
+		withoutServers,
 		type AccountForm,
 		type AddMode
 	} from '#lib/ui/accountForm.ts';
@@ -31,6 +38,16 @@
 	let test = $state<AccountTestDto | null>(null);
 	/** The settings the last passing test used; saving needs a pass for the current ones. */
 	let testedWith = $state<string | null>(null);
+
+	/** The server fields as discovery last left them; anything else is the owner's edit. */
+	let filled = $state(serversOf(emptyForm()));
+	/** The username discovery last filled; the owner's own username is never replaced. */
+	let filledUsername: string | null = null;
+	/** The address last looked up, so leaving the field again asks nothing new. */
+	let asked: string | null = null;
+	/** The address being looked up. */
+	let looking = $state<string | null>(null);
+	let discovered = $state<{ domain: string; found: DiscoveredAccountDto | null } | null>(null);
 
 	const current = $derived(JSON.stringify(newAccountOf(form)));
 	const tested = $derived(testedWith === current);
@@ -68,6 +85,38 @@
 		}
 	}
 
+	async function discover() {
+		const email = discoverable(form, filled);
+		if (!email || email === asked) return;
+		asked = email;
+		looking = email;
+		const domain = domainOf(email);
+		try {
+			const found = await api.discoverAccount({ email });
+			// The owner may have changed the address or a server meanwhile.
+			if (discoverable(form, filled) !== email) return;
+			form = withDiscovered(form, found, email, filledUsername);
+			filled = serversOf(form);
+			filledUsername = form.username;
+			discovered = { domain, found };
+		} catch (e) {
+			if (!(e instanceof ApiError && e.status === 404)) {
+				// Not an answer: the next try may work, and there is nothing to tell.
+				if (asked === email) asked = null;
+				return;
+			}
+			if (form.email.trim() !== email) return;
+			// Servers found for an earlier address do not belong to this one.
+			if (serversOf(form) === filled && filled !== serversOf(emptyForm())) {
+				form = withoutServers(form);
+				filled = serversOf(form);
+			}
+			discovered = { domain, found: null };
+		} finally {
+			if (looking === email) looking = null;
+		}
+	}
+
 	async function startGoogle(event: SubmitEvent) {
 		event.preventDefault();
 		busy = 'google';
@@ -96,6 +145,10 @@
 			form = emptyForm();
 			test = null;
 			testedWith = null;
+			filled = serversOf(form);
+			filledUsername = null;
+			asked = null;
+			discovered = null;
 		} catch (e) {
 			failed(e);
 		} finally {
@@ -162,7 +215,30 @@
 			</form>
 		{:else if adding}
 			<form class="add" onsubmit={save}>
-				<AccountFields bind:form {errors} {test} creating />
+				<AccountFields bind:form {errors} {test} creating onaddressblur={discover} />
+				{#if looking}
+					<p class="hint" role="status">Looking up settings for {domainOf(looking)}…</p>
+				{:else if discovered && discovered.domain === domainOf(form.email)}
+					{@const found = discovered.found}
+					{#if found}
+						<p class="hint" role="status">
+							Found settings for {discovered.domain}: IMAP {found.imapHost}, SMTP {found.smtpHost}
+							({found.source === 'ispdb'
+								? 'from Mozilla’s ISP database'
+								: 'published by the provider'}).
+						</p>
+						{#if foreignHosts(found, discovered.domain).length > 0}
+							<p class="warn" role="alert">
+								These servers are not under {discovered.domain}; check them before entering your
+								password.
+							</p>
+						{/if}
+					{:else}
+						<p class="hint" role="status">
+							No published settings for {discovered.domain}; enter the servers below.
+						</p>
+					{/if}
+				{/if}
 				<div class="actions">
 					<button class="btn" type="button" onclick={runTest} disabled={busy !== null}>
 						<Icon name="sync" size={16} />{busy === 'test' ? 'Testing…' : 'Test connection'}
@@ -286,6 +362,12 @@
 	.hint,
 	.muted {
 		color: var(--muted);
+		font-size: 13px;
+	}
+
+	.warn {
+		margin: 0;
+		color: var(--danger);
 		font-size: 13px;
 	}
 

@@ -1,6 +1,7 @@
 import type {
 	AccountDto,
 	AccountPatchDto,
+	DiscoveredAccountDto,
 	NewAccountDto,
 	OauthStartDto,
 	TlsMode
@@ -84,6 +85,85 @@ export function newAccountOf(f: AccountForm): NewAccountDto {
 	if (f.email.trim()) dto.email = f.email.trim();
 	if (f.displayName.trim()) dto.displayName = f.displayName.trim();
 	return dto;
+}
+
+/** An address worth asking the server about: something@domain.tld. */
+const DISCOVERABLE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/** The server fields discovery fills, as one comparable value. */
+export function serversOf(f: AccountForm): string {
+	return JSON.stringify([
+		f.imapHost.trim(),
+		f.imapPort,
+		f.imapTls,
+		f.smtpHost.trim(),
+		f.smtpPort,
+		f.smtpTls
+	]);
+}
+
+/**
+ * The address to look up settings for, or null: it must look complete and the server fields must
+ * still be what discovery last left (`filled`), so the owner's edits are never overwritten.
+ */
+export function discoverable(f: AccountForm, filled: string): string | null {
+	const email = f.email.trim();
+	return DISCOVERABLE.test(email) && serversOf(f) === filled ? email : null;
+}
+
+export function domainOf(email: string): string {
+	const address = email.trim();
+	return address.slice(address.lastIndexOf('@') + 1).toLowerCase();
+}
+
+/**
+ * `f` with the discovered servers. The discovered username replaces an empty one, the looked-up
+ * address, or the one discovery itself last filled (`filledUsername`); only a different username
+ * the owner typed stays.
+ */
+export function withDiscovered(
+	f: AccountForm,
+	d: DiscoveredAccountDto,
+	email: string,
+	filledUsername: string | null = null
+): AccountForm {
+	const typed = f.username.trim();
+	const own = typed !== '' && typed !== email.trim() && typed !== filledUsername?.trim();
+	return {
+		...f,
+		imapHost: d.imapHost,
+		imapPort: d.imapPort,
+		imapTls: d.imapTls,
+		smtpHost: d.smtpHost,
+		smtpPort: d.smtpPort,
+		smtpTls: d.smtpTls,
+		username: own ? f.username : d.username
+	};
+}
+
+/** `f` with the six server fields back to those of an empty form. */
+export function withoutServers(f: AccountForm): AccountForm {
+	const { imapHost, imapPort, imapTls, smtpHost, smtpPort, smtpTls } = emptyForm();
+	return { ...f, imapHost, imapPort, imapTls, smtpHost, smtpPort, smtpTls };
+}
+
+/** `domain` in punycode, as the server compares host names. */
+function asciiDomain(domain: string): string {
+	try {
+		return new URL(`http://${domain}`).hostname;
+	} catch {
+		return domain.toLowerCase();
+	}
+}
+
+/** The discovered hosts that are neither `domain` nor under it. */
+export function foreignHosts(d: DiscoveredAccountDto, domain: string): string[] {
+	const own = asciiDomain(domain);
+	const hosts = [...new Set([d.imapHost, d.smtpHost])];
+	return hosts.filter((h) => {
+		const host = h.toLowerCase();
+		return host !== own && !host.endsWith(`.${own}`);
+	});
 }
 
 /** How a new account signs in: Google OAuth (when the server offers it) or a password. */

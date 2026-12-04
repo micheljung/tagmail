@@ -205,6 +205,7 @@ fn the_route_table_covers_every_api_area() {
         "POST /api/accounts/{id}/carddav/confirm-host",
         "GET /api/addressbooks",
         "PATCH /api/addressbooks",
+        "POST /api/accounts/discover",
     ] {
         assert!(
             routes.iter().any(|r| r == expected),
@@ -688,6 +689,7 @@ async fn desktop_pairing_exchanges_a_single_use_code_for_a_revocable_token() {
         (Method::POST, "/api/auth/passkey/register/start".to_owned()),
         (Method::POST, "/api/auth/passkey/register/finish".to_owned()),
         (Method::DELETE, "/api/passkeys/1".to_owned()),
+        (Method::POST, "/api/accounts/discover".to_owned()),
     ];
     for (method, path) in management {
         let resp = desktop

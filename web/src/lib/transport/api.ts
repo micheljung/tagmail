@@ -39,6 +39,8 @@ import type {
 	DesktopStatusDto,
 	DeviceDto,
 	DevicesDto,
+	DiscoveredAccountDto,
+	DiscoverRequestDto,
 	EventDetailDto,
 	EventInstanceDto,
 	FolderSettingsDto,
@@ -491,6 +493,11 @@ export class Api {
 
 	createAccount(account: NewAccountDto): Promise<AccountDto> {
 		return this.#post<AccountDto>('/api/accounts', account);
+	}
+
+	/** Server settings the address's provider publishes; a 404 `ApiError` when there are none. */
+	discoverAccount(request: DiscoverRequestDto): Promise<DiscoveredAccountDto> {
+		return this.#post<DiscoveredAccountDto>('/api/accounts/discover', request);
 	}
 
 	/** Which sign-in providers the server has configured. */

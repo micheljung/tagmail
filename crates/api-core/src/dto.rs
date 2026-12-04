@@ -457,6 +457,40 @@ pub struct OauthFinishedDto {
     pub account_id: i64,
 }
 
+/// `POST /api/accounts/discover` body.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DiscoverRequestDto {
+    pub email: String,
+}
+
+/// `POST /api/accounts/discover` answer: the IMAP and SMTP servers the
+/// address's provider publishes (Mozilla autoconfig), password login only.
+/// `404` when none were found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredAccountDto {
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_tls: TlsMode,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_tls: TlsMode,
+    /// The IMAP login name, placeholders filled in.
+    pub username: String,
+    pub source: DiscoverySource,
+}
+
+/// Where discovered settings came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoverySource {
+    /// The address's own domain (`autoconfig.<domain>` or its well-known path).
+    Provider,
+    /// Mozilla's ISP database.
+    Ispdb,
+}
+
 /// One step of an account test.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]

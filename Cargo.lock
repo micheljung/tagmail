@@ -6002,6 +6002,7 @@ dependencies = [
  "p256",
  "passkey",
  "percent-encoding",
+ "quick-xml",
  "reqwest",
  "rustls",
  "serde",

@@ -2,6 +2,7 @@
 //! credential storage over the engine's databases, plus the built SPA.
 
 pub mod auth;
+pub mod autoconfig;
 pub mod credentials;
 pub mod http;
 pub mod oauth;
@@ -38,6 +39,7 @@ use tokio::task::JoinHandle;
 use tagmail_store::MasterKey;
 
 use crate::auth::{Auth, AuthConfig};
+use crate::autoconfig::Discovery;
 use crate::credentials::{KeyWarning, load_master_key};
 use crate::oauth::{GoogleOAuth, GoogleTokens};
 use crate::proxy::ImageFetcher;
@@ -203,7 +205,7 @@ impl Server {
             shutdown.clone(),
         );
         let mut api = Api::new(store.clone(), registry.clone())
-            .with_image_proxy(Arc::new(ImageFetcher::new(tls)))
+            .with_image_proxy(Arc::new(ImageFetcher::new(tls.clone())))
             .with_author_css(config.render_author_css);
         if let Some(engine) = &engine {
             api = api.with_compose(engine.clone() as Arc<dyn Compose>);
@@ -236,6 +238,7 @@ impl Server {
             )),
             replica: Arc::new(replica::Replica::new(config.data_dir.join(CACHE_DB))),
             push: push.clone(),
+            discovery: Arc::new(Discovery::new(tls)),
             registry,
             google,
         };

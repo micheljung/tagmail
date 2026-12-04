@@ -9,7 +9,8 @@
 		test = null,
 		creating = false,
 		passwordRequired = false,
-		oauth = false
+		oauth = false,
+		onaddressblur
 	}: {
 		form: AccountForm;
 		/** Messages by field name, from a 422 answer. */
@@ -21,6 +22,8 @@
 		passwordRequired?: boolean;
 		/** A Google account: it signs in with a token, so there is no password. */
 		oauth?: boolean;
+		/** Left the username or address field: the address may be complete now. */
+		onaddressblur?: () => void;
 	} = $props();
 
 	let emailEdited = $state(false);
@@ -56,6 +59,7 @@
 			value={form.username}
 			readonly={oauth}
 			oninput={(e) => setUsername(e.currentTarget.value)}
+			onblur={onaddressblur}
 			required
 			autocomplete="off"
 			spellcheck="false"
@@ -86,6 +90,7 @@
 			type="email"
 			bind:value={form.email}
 			oninput={() => (emailEdited = true)}
+			onblur={onaddressblur}
 			required
 			spellcheck="false"
 		/>
