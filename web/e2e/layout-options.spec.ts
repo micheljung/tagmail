@@ -745,12 +745,14 @@ test.describe('reading pane', () => {
 		await expect(thread(page, id).locator('.row')).toHaveClass(/\bunread\b/);
 	});
 
-	test('without a split, opening a thread does not mark it read', async ({ page }) => {
+	test('without a split, opening a thread marks it read at once', async ({ page }) => {
 		await openInbox(page);
+		const id = idAt(UNREAD[0]);
 		await row(page, UNREAD[0]).click();
 		await expect(page.getByRole('heading', { level: 1 })).toHaveText(rowAt(UNREAD[0]).subject);
-		await page.waitForTimeout(3500);
-		expect(await mockOps(page)).toEqual([]);
+		await expect
+			.poll(async () => JSON.stringify(await mockOps(page)))
+			.toContain(`"threadIds":[${id}]`);
 	});
 
 	test('a narrow container stacks the Right pane', async ({ page }) => {
