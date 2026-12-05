@@ -12,6 +12,7 @@
 		domainOf,
 		emptyForm,
 		foreignHosts,
+		isOauth,
 		newAccountOf,
 		oauthStartOf,
 		serversOf,
@@ -20,13 +21,11 @@
 		type AccountForm,
 		type AddMode
 	} from '#lib/ui/accountForm.ts';
+	import { authBadgeLabel, authFailedText } from '#lib/ui/accountProblem.ts';
 	import { degradedText, phaseText } from '#lib/ui/accountStatus.ts';
 	import { errorText } from '#lib/ui/errors.ts';
 	import Icon from '#lib/ui/Icon.svelte';
 	import { onMount } from 'svelte';
-
-	/** Sync progress shows while the page is open. */
-	const STATUS_POLL_MS = 5000;
 
 	let adding = $state(false);
 	let form = $state<AccountForm>(emptyForm());
@@ -60,8 +59,6 @@
 			.oauthProviders()
 			.then((p) => (googleAvailable = p.google))
 			.catch(() => undefined);
-		const timer = setInterval(() => void accounts.load(), STATUS_POLL_MS);
-		return () => clearInterval(timer);
 	});
 
 	function failed(e: unknown) {
@@ -177,21 +174,38 @@
 			<ul class="items">
 				{#each accounts.accounts as account (account.id)}
 					{@const status = accounts.statusOf(account.id)}
+					{@const failed = status?.problem === 'auth_failed'}
 					<li data-account={account.id}>
 						<AccountMarker id={account.id} name={account.name} size={30} />
 						<div class="what">
 							<strong>{account.name}</strong>
 							<span class="muted">{account.email ?? 'No sender address'}</span>
-							<span class="phase" class:live={status?.phase === 'live'}>
+							<span class="phase" class:live={status?.phase === 'live'} class:failed>
+								{#if failed}<Icon name="alert" size={14} />{/if}
 								{phaseText(status, account.status)}
 							</span>
+							{#if failed}
+								<span class="cause">
+									{authFailedText({ host: account.imapHost, oauth: isOauth(account) })}
+								</span>
+							{/if}
 							{#if status && status.degraded.length > 0}
 								<ul class="degraded" aria-label="Limitations">
 									{#each status.degraded as code (code)}<li>{degradedText(code)}</li>{/each}
 								</ul>
 							{/if}
 						</div>
-						<a class="btn" href="/settings/accounts/{account.id}">Edit</a>
+						{#if failed}
+							<a
+								class="btn primary"
+								href="/settings/accounts/{account.id}"
+								aria-label={authBadgeLabel(account.name)}
+							>
+								Fix
+							</a>
+						{:else}
+							<a class="btn" href="/settings/accounts/{account.id}">Edit</a>
+						{/if}
 					</li>
 				{/each}
 			</ul>
@@ -338,6 +352,19 @@
 
 	.phase.live {
 		color: var(--ok);
+	}
+
+	.phase.failed {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		color: var(--danger);
+		font-weight: 600;
+	}
+
+	.cause {
+		color: var(--ink-2);
+		font-size: 12.5px;
 	}
 
 	.degraded {

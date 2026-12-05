@@ -78,9 +78,9 @@ line flag, and is not logged.
   lures you to a callback URL with their own `code` and `state` fails:
   the `state` is unknown, already used, or belongs to another session.
 - **Revocation:** if Google answers `invalid_grant`, the account stops
-  syncing, shows an error and waits for **Reconnect Google**. Remove
-  Tagmail in your Google account's security settings to revoke access
-  from Google's side.
+  syncing, the sidebar shows **Sign-in failed** for it, and it waits for
+  **Reconnect Google** on its settings page. Remove Tagmail in your
+  Google account's security settings to revoke access from Google's side.
 - **Downgrade:** an older Tagmail than the one that added Google sign-in
   ignores the new column and would use the refresh token as a password.
   Those accounts then fail to log in; no data is corrupted. Upgrade again

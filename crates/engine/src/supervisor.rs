@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use tagmail_api_core::dto::{AccountTestDto, AuthMethod, LabelDto, TestStepDto, TlsMode};
+use tagmail_api_core::dto::{
+    AccountProblem, AccountTestDto, AuthMethod, LabelDto, TestStepDto, TlsMode,
+};
 use tagmail_api_core::ops_dto::{
     FolderJobDto, FolderJobKindDto, LabelChangeDto, LabelJobDto, LabelPatchDto, NewLabelDto, OpDto,
     OpStatusDto,
@@ -1597,6 +1599,7 @@ async fn run_account<F: ConnectorFactory>(
                 "authentication failed; retrying in {}s",
                 wait.as_secs()
             ));
+            s.problem = Some(AccountProblem::AuthFailed);
         });
         let why = || last_error(&status, "backing off");
         if !wait_refusing(Instant::now() + wait, &mut stop, jobs, why).await {
@@ -1646,22 +1649,28 @@ async fn run_account<F: ConnectorFactory>(
         let wait = match result {
             Ok(()) => continue,
             Err(Error::Imap(tagmail_imap::Error::AuthBackoff { retry_in })) => {
-                let reason = pool
-                    .auth_backoff()
-                    .and_then(|(_, text)| text)
-                    .unwrap_or_default();
+                let reason = pool.auth_backoff().and_then(|(_, text)| text);
                 update(&status, |s| {
                     s.last_error = Some(format!(
-                        "authentication failed ({reason}); retrying in {}s",
+                        "authentication failed ({}); retrying in {}s",
+                        reason.as_deref().unwrap_or_default(),
                         retry_in.as_secs()
                     ));
+                    s.problem = Some(AccountProblem::AuthFailed);
+                    s.problem_reason = reason;
                 });
                 backoff.set(retry_in).await;
                 retry_in
             }
             Err(e) => {
                 tracing::warn!(account = id.0, error = %e, "sync failed, reconnecting");
-                update(&status, |s| s.last_error = Some(e.to_string()));
+                update(&status, |s| {
+                    s.last_error = Some(e.to_string());
+                    if let Error::Imap(tagmail_imap::Error::Auth(text)) = &e {
+                        s.problem = Some(AccountProblem::AuthFailed);
+                        s.problem_reason = Some(text.clone());
+                    }
+                });
                 let wait = jitter(retry);
                 retry = (retry * 2).min(inner.config.retry_max);
                 wait
@@ -1872,6 +1881,10 @@ async fn account_loop<C: Connector>(
     } = *run;
     let mut worker = pool.acquire().await?;
     backoff.clear().await;
+    update(status, |s| {
+        s.problem = None;
+        s.problem_reason = None;
+    });
     if !*probed && ProbeState::needed(probe_state(run.facts)) {
         *probed = true;
         let (after, state) = probe::run(pool, worker).await?;

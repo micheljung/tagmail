@@ -21,6 +21,7 @@ export function phaseText(s: AccountStatusDto | undefined, accountStatus: string
 	if (accountStatus === 'disabled') return 'Disabled';
 	if (accountStatus === 'deleting') return 'Deleting…';
 	if (!s) return 'Not started';
+	if (s.problem === 'auth_failed') return 'Sign-in failed';
 	if (s.lastError && s.phase !== 'live') return s.lastError;
 	const text = PHASES[s.phase];
 	return s.phase === 'initial' && s.mailboxesTotal > 0

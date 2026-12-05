@@ -1201,10 +1201,12 @@ impl ConnectorFactory for FakeAccounts {
 }
 
 /// Access tokens `token-<n>`, `n` counting the forced refreshes so far as
-/// a provider cache would; every answer `Revoked` once `revoked` is set.
+/// a provider cache would; every answer `Revoked` once `revoked` is set,
+/// `Unavailable` once `unavailable` is.
 #[derive(Default)]
 pub struct FakeTokens {
     pub revoked: AtomicBool,
+    pub unavailable: AtomicBool,
     /// Every request: account, refresh token, force.
     calls: Mutex<Vec<(Option<AccountId>, String, bool)>>,
 }
@@ -1232,6 +1234,8 @@ impl AccessTokens for FakeTokens {
                 Err(TokenError::Revoked(
                     "Token has been expired or revoked.".to_owned(),
                 ))
+            } else if self.unavailable.load(Ordering::SeqCst) {
+                Err(TokenError::Unavailable("HTTP 503".to_owned()))
             } else {
                 let forced = calls.iter().filter(|(_, _, force)| *force).count();
                 Ok(Secret::new(format!("token-{forced}")))

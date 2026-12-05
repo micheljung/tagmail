@@ -29,6 +29,7 @@
 	import { ApiError, api, isDesktop, type MailboxDto } from '../transport';
 	import { accountParam, withAccount } from '../views';
 	import AccountMarker from './AccountMarker.svelte';
+	import { authBadgeLabel } from './accountProblem';
 	import { errorText } from './errors';
 	import Icon, { type IconName } from './Icon.svelte';
 	import TreeItem, { type LabelAction } from './TreeItem.svelte';
@@ -457,6 +458,9 @@
 				>
 					<AccountMarker id={account.id} name={account.name} />
 					<span>{account.name}</span>
+					{#if accounts.authFailed.includes(account.id)}
+						<span class="warn"><Icon name="alert" size={16} label="Sign-in failed" /></span>
+					{/if}
 					<Icon name={open ? 'up' : 'down'} size={16} />
 				</button>
 				{#if open}
@@ -519,6 +523,23 @@
 
 	<div class="grow"></div>
 	<ul class="footer">
+		<!-- On every page and with a single account too: the one way to notice sync stopped. -->
+		{#each accounts.authFailed as id (id)}
+			{@const name = accounts.name(id)}
+			<li>
+				<a
+					class="attention"
+					href="/settings/accounts/{id}"
+					aria-label={authBadgeLabel(name)}
+					title="Sign-in to {name} failed; open its settings to fix it"
+					aria-current={page.url.pathname === `/settings/accounts/${id}` ? 'page' : undefined}
+					onclick={onnavigate}
+				>
+					<Icon name="alert" />
+					<span>{accounts.multi ? `${name}: sign-in failed` : 'Sign-in failed'}</span>
+				</a>
+			</li>
+		{/each}
 		<li>
 			<a
 				href="/settings/accounts"
@@ -900,6 +921,22 @@
 	.group span {
 		flex: 1;
 		text-align: left;
+	}
+
+	.group .warn {
+		flex: none;
+		color: var(--danger);
+	}
+
+	.attention {
+		color: var(--danger);
+		font-weight: 600;
+	}
+
+	.attention:hover,
+	.attention[aria-current='page'] {
+		background: var(--danger-soft);
+		color: var(--danger);
 	}
 
 	.nested a {

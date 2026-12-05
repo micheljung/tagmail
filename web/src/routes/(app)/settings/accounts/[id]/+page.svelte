@@ -20,13 +20,20 @@
 		patchOf,
 		type AccountForm
 	} from '#lib/ui/accountForm.ts';
+	import {
+		authFailedText,
+		authFixText,
+		reasonText,
+		reconnectOutcome,
+		type Reconnect
+	} from '#lib/ui/accountProblem.ts';
 	import { degradedText, phaseText } from '#lib/ui/accountStatus.ts';
 	import { errorText } from '#lib/ui/errors.ts';
 	import Icon from '#lib/ui/Icon.svelte';
 	import CaldavSettings from '#lib/ui/CaldavSettings.svelte';
 	import CarddavSettings from '#lib/ui/CarddavSettings.svelte';
 	import IdentityEditor, { type IdentityInput } from '#lib/ui/IdentityEditor.svelte';
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 
 	const id = $derived(Number(page.params.id));
 	const account = $derived(accounts.get(id));
@@ -49,16 +56,69 @@
 	let confirmName = $state('');
 	let confirming = $state(false);
 
+	const authFailed = $derived(status?.problem === 'auth_failed');
+	/** Whether the server has a Google client; unknown until it answers. */
+	let googleAvailable = $state<boolean | null>(null);
+	/** The provider lookup finished, either way. */
+	let providersAnswered = $state(false);
+	const signIn = $derived(
+		account && {
+			host: account.imapHost,
+			oauth: isOauth(account),
+			googleMissing: googleAvailable === false
+		}
+	);
+	let passwordInput = $state<HTMLInputElement>();
+	let googleButton = $state<HTMLButtonElement>();
+	/** Set by saving a new password while the sign-in fails, until the restarted login answers. */
+	let reconnecting = $state<Reconnect | null>(null);
+	let failedAgain = $state(false);
+	/** The account whose arrival already decided where focus goes. */
+	let arrivedAt = $state<number | null>(null);
+	let focusPending = $state(false);
+
+	// Arriving to fix a failed sign-in puts the cursor where the fix goes; later failures don't move it.
+	$effect(() => {
+		if (!account || !form || !accounts.loaded || arrivedAt === account.id) return;
+		arrivedAt = account.id;
+		focusPending = authFailed;
+	});
+
+	// The Google button only exists once the provider lookup says Google is set up.
+	$effect(() => {
+		if (!focusPending || !account || (isOauth(account) && !providersAnswered)) return;
+		focusPending = false;
+		void tick().then(() => (isOauth(account) ? googleButton : passwordInput)?.focus());
+	});
+
+	$effect(() => {
+		if (!reconnecting) return;
+		const outcome = reconnectOutcome(reconnecting, status, Date.now());
+		if (outcome === 'waiting') {
+			if (status && !authFailed) reconnecting.cleared = true;
+			return;
+		}
+		failedAgain = outcome === 'failed';
+		reconnecting = null;
+	});
+
 	$effect(() => {
 		if (!account || formFor === account.id) return;
 		form = formOf(account);
 		formFor = account.id;
 		test = null;
+		reconnecting = null;
+		failedAgain = false;
 	});
 
 	onMount(() => {
 		void accounts.load();
 		void composer.reloadIdentities().catch(() => undefined);
+		api
+			.oauthProviders()
+			.then((p) => (googleAvailable = p.google))
+			.catch(() => undefined)
+			.finally(() => (providersAnswered = true));
 	});
 
 	async function step(key: string, run: () => Promise<unknown>): Promise<boolean> {
@@ -85,8 +145,14 @@
 
 	async function save(event: SubmitEvent, a: AccountDto, f: AccountForm) {
 		event.preventDefault();
-		const ok = await step('save', () => api.updateAccount(a.id, patchOf(f, a)));
+		const patch = patchOf(f, a);
+		const fixing = authFailed && patch.password !== undefined;
+		const ok = await step('save', () => api.updateAccount(a.id, patch));
 		if (!ok) return;
+		if (fixing) {
+			failedAgain = false;
+			reconnecting = { savedAt: Date.now(), cleared: false };
+		}
 		await accounts.load();
 		const fresh = accounts.get(a.id);
 		if (fresh) form = formOf(fresh);
@@ -174,6 +240,35 @@
 			</div>
 		</header>
 
+		{#if reconnecting && signIn}
+			<div class="problem waiting" role="status">
+				<Icon name="sync" size={18} />
+				<div>
+					<h2>Reconnecting…</h2>
+					<p>Signing in to {signIn.host} with the new password.</p>
+				</div>
+			</div>
+		{:else if authFailed && signIn}
+			{@const reason = reasonText(status?.problemReason)}
+			<div class="problem" role="alert" aria-labelledby="problem-title">
+				<Icon name="alert" size={18} />
+				<div>
+					<h2 id="problem-title">{failedAgain ? 'Sign-in failed again' : 'Sign-in failed'}</h2>
+					<p id="problem-cause">{authFailedText(signIn)} {authFixText(signIn)}</p>
+					{#if reason}<p class="detail">{reason}</p>{/if}
+					{#if signIn.oauth && !signIn.googleMissing}
+						<button
+							class="btn primary"
+							bind:this={googleButton}
+							onclick={() => reconnect(account)}
+							disabled={busy !== null}
+						>
+							{busy === 'reconnect' ? 'Redirecting…' : 'Reconnect Google'}
+						</button>
+					{/if}
+				</div>
+			</div>
+		{/if}
 		{#if error}<p class="error" role="alert">{error}</p>{/if}
 		{#if status && status.degraded.length > 0}
 			<ul class="degraded" aria-label="Limitations">
@@ -276,6 +371,8 @@
 						{test}
 						passwordRequired={needsPassword(form, account)}
 						oauth={isOauth(account)}
+						bind:passwordInput
+						passwordDescribedBy={authFailed && !reconnecting ? 'problem-cause' : undefined}
 					/>
 					<div class="actions">
 						{#if isOauth(account)}
@@ -473,6 +570,51 @@
 		background: var(--danger-soft);
 		color: var(--danger);
 		font-size: 13px;
+	}
+
+	.problem {
+		display: flex;
+		gap: 12px;
+		max-width: 820px;
+		margin: 0 0 22px;
+		padding: 14px 16px;
+		border: 1px solid color-mix(in oklab, var(--danger) 30%, transparent);
+		border-radius: var(--radius);
+		background: color-mix(in oklab, var(--danger) 8%, var(--surface));
+		color: var(--ink);
+	}
+
+	.problem > :global(svg) {
+		flex: none;
+		margin-top: 1px;
+		color: var(--danger);
+	}
+
+	.problem.waiting {
+		border-color: var(--line);
+		background: var(--surface-2);
+	}
+
+	.problem.waiting > :global(svg) {
+		color: var(--accent);
+	}
+
+	.problem h2 {
+		margin: 0 0 4px;
+	}
+
+	.problem p {
+		margin: 0 0 6px;
+		overflow-wrap: anywhere;
+	}
+
+	.problem .detail {
+		color: var(--muted);
+		font-size: 13px;
+	}
+
+	.problem .btn {
+		margin-top: 6px;
 	}
 
 	.danger-zone {

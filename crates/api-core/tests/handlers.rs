@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tagmail_api_core::dto::{
-    AccountDto, AccountStateDto, AccountTestDto, AuthMethod, ChangeDto, ChangeOpDto, EntityDto,
-    LabelDto, MailboxDto, MailboxRoleDto, SpecialUseDto, TestStepDto, ThreadRowDto,
+    AccountDto, AccountProblem, AccountStateDto, AccountTestDto, AuthMethod, ChangeDto,
+    ChangeOpDto, EntityDto, LabelDto, MailboxDto, MailboxRoleDto, SpecialUseDto, TestStepDto,
+    ThreadRowDto,
 };
 use tagmail_api_core::events::COALESCE;
 use tagmail_api_core::id_index;
@@ -367,6 +368,8 @@ impl AccountRegistry for Registry {
     fn runtime_status(&self, id: AccountId) -> Option<RuntimeStatus> {
         (id == AccountId(1)).then(|| RuntimeStatus {
             last_error: Some("auth failed".to_owned()),
+            problem: Some(AccountProblem::AuthFailed),
+            problem_reason: Some("wrong password".to_owned()),
             capabilities: vec!["QRESYNC".to_owned()],
             degraded: vec![],
         })
@@ -983,10 +986,13 @@ async fn status_merges_persisted_and_runtime_state() {
     assert_eq!(a["mailboxesLive"], 2);
     assert_eq!(a["textPending"], 7);
     assert_eq!(a["lastError"], "auth failed");
+    assert_eq!(a["problem"], "auth_failed");
+    assert_eq!(a["problemReason"], "wrong password");
     assert_eq!(a["capabilities"], json!(["QRESYNC"]));
     let b = &body["accounts"][1];
     assert_eq!(b["phase"], "stopped");
     assert_eq!(b["lastError"], Value::Null);
+    assert_eq!(b["problem"], Value::Null);
 }
 
 #[tokio::test(start_paused = true)]

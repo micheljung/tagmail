@@ -40,6 +40,8 @@ let accounts: AccountDto[] = [];
 let inboxNsBoxes: MailboxDto[] = [];
 let identities: IdentityDto[] = [];
 const degraded = new Map<number, string[]>();
+/** Accounts whose server rejects the login, with its reason; a new password fixes it. */
+const authFailed = new Map<number, string>();
 const tests: { imapHost: string; username: string }[] = [];
 let nextAccount = 3;
 let nextIdentity = 20;
@@ -121,6 +123,7 @@ export function setScenario(name: Scenario): void {
 		);
 	}
 	degraded.clear();
+	authFailed.clear();
 	tests.length = 0;
 	nextAccount = 3;
 	nextIdentity = 20;
@@ -202,7 +205,7 @@ export function replyIdentity(accountId: number, recipients: { email: string }[]
 
 function status(a: AccountDto): AccountStatusDto {
 	const codes = [...(degraded.get(a.id) ?? [])];
-	return {
+	const live: AccountStatusDto = {
 		id: a.id,
 		name: a.name,
 		email: a.email,
@@ -212,13 +215,32 @@ function status(a: AccountDto): AccountStatusDto {
 		mailboxesLive: mailboxes().filter((m) => m.accountId === a.id).length,
 		textPending: 0,
 		lastError: null,
+		problem: null,
+		problemReason: null,
 		capabilities: MOCK_CAPABILITIES,
 		degraded: codes
 	};
+	const rejected = authFailed.get(a.id);
+	if (rejected === undefined) return live;
+	return {
+		...live,
+		phase: 'pending',
+		lastError: `authentication failed (${rejected}); retrying in 300s`,
+		problem: 'auth_failed',
+		problemReason: rejected
+	};
 }
 
-function testResult(host: string): AccountTestDto {
+function testResult(host: string, rejected?: string): AccountTestDto {
 	const down = host === UNREACHABLE_HOST;
+	if (rejected !== undefined) {
+		return {
+			imap: { ok: false, error: `authentication failed: ${rejected}`, ms: TEST_MS },
+			smtp: { ok: true, error: null, ms: TEST_MS },
+			capabilities: [],
+			mailboxes: null
+		};
+	}
 	return {
 		imap: {
 			ok: !down,
@@ -356,11 +378,13 @@ export async function accountsApi(
 			const b = await json<AccountPatchDto>();
 			if (changesConnection(b, a) && !b.password) return passwordRequired();
 			tests.push({ imapHost: b.imapHost ?? a.imapHost, username: b.username ?? a.username });
-			return ok(200, testResult(b.imapHost ?? a.imapHost));
+			const rejected = b.password ? undefined : authFailed.get(a.id);
+			return ok(200, testResult(b.imapHost ?? a.imapHost, rejected));
 		}
 		if (method === 'PATCH') {
 			const patch = await json<AccountPatchDto>();
 			if (changesConnection(patch, a) && !patch.password) return passwordRequired();
+			if (patch.password) authFailed.delete(a.id);
 			delete patch.password;
 			Object.assign(a, patch);
 			ctx.push([accountChange(a.id, a)]);
@@ -467,6 +491,13 @@ export async function accountsMock(
 		degraded.set(accountId, codes);
 		const a = accounts.find((x) => x.id === accountId);
 		if (a) ctx.push([accountChange(a.id, a)]);
+		ctx.send(res, 204, '');
+		return true;
+	}
+	if (url.pathname === '/__mock/auth-failed' && req.method === 'POST') {
+		const text = (await ctx.readBody(req)).toString('utf8');
+		const { accountId, reason } = JSON.parse(text) as { accountId: number; reason: string };
+		authFailed.set(accountId, reason);
 		ctx.send(res, 204, '');
 		return true;
 	}

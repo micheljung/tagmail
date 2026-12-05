@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { AccountTestDto, TlsMode } from '@tagmail/api-types';
 	import { PORTS, emailFromUsername, type AccountForm } from './accountForm';
+	import { testStepText } from './accountProblem';
 	import Icon from './Icon.svelte';
 
 	let {
@@ -10,7 +11,9 @@
 		creating = false,
 		passwordRequired = false,
 		oauth = false,
-		onaddressblur
+		onaddressblur,
+		passwordInput = $bindable(),
+		passwordDescribedBy
 	}: {
 		form: AccountForm;
 		/** Messages by field name, from a 422 answer. */
@@ -24,6 +27,9 @@
 		oauth?: boolean;
 		/** Left the username or address field: the address may be complete now. */
 		onaddressblur?: () => void;
+		passwordInput?: HTMLInputElement;
+		/** The id of text that explains why the password is wanted. */
+		passwordDescribedBy?: string;
 	} = $props();
 
 	let emailEdited = $state(false);
@@ -73,7 +79,9 @@
 			<span>Password</span>
 			<input
 				type="password"
+				bind:this={passwordInput}
 				bind:value={form.password}
+				aria-describedby={passwordDescribedBy}
 				required={creating || passwordRequired}
 				placeholder={creating ? '' : 'Unchanged'}
 				autocomplete="new-password"
@@ -190,8 +198,18 @@
 						Connected in {step.ms} ms{#if name === 'IMAP' && test.mailboxes !== null}, {test.mailboxes}
 							folders{/if}
 					</span>
-				{:else}
+				{:else if creating}
 					<span>{step.error ?? 'Failed'}</span>
+				{:else}
+					<!-- An existing account's rejected IMAP login reads as on its sign-in panel. -->
+					{@const failure =
+						name === 'IMAP'
+							? testStepText(step, { host: form.imapHost.trim(), oauth })
+							: { text: step.error ?? 'Failed', detail: null }}
+					<span>
+						{failure.text}
+						{#if failure.detail}<small class="detail">{failure.detail}</small>{/if}
+					</span>
 				{/if}
 			</li>
 		{/each}
@@ -291,6 +309,11 @@
 
 	.test span {
 		color: var(--ink-2);
+	}
+
+	.test .detail {
+		display: block;
+		overflow-wrap: anywhere;
 	}
 
 	@media (max-width: 720px) {

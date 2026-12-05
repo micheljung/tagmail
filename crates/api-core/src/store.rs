@@ -21,8 +21,8 @@ use crate::calendar_dto::{
 use crate::contact_dto::{AddressBookDto, CarddavSettingsDto, ContactDto};
 use crate::contacts::{ContactSource, Correspondent};
 use crate::dto::{
-    AccountDto, AccountStateDto, AccountTestDto, AddressDto, AuthMethod, ChangeDto, LabelDto,
-    MailboxDto, TestStepDto, ThreadRowDto, TlsMode,
+    AccountDto, AccountProblem, AccountStateDto, AccountTestDto, AddressDto, AuthMethod, ChangeDto,
+    LabelDto, MailboxDto, TestStepDto, ThreadRowDto, TlsMode,
 };
 use crate::mime::reduce::CalendarParts;
 use crate::signing::UrlKeys;
@@ -671,6 +671,9 @@ pub trait Store: Send + Sync + 'static {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeStatus {
     pub last_error: Option<String>,
+    /// See [`crate::dto::AccountStatusDto::problem`].
+    pub problem: Option<AccountProblem>,
+    pub problem_reason: Option<String>,
     /// IMAP capabilities the engine relies on, e.g. `QRESYNC`.
     pub capabilities: Vec<String>,
     /// Missing features that weaken sync, e.g. `no_modseq:Archive`.
