@@ -6,15 +6,17 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use tagmail_api_core::dto::{AuthMethod, TlsMode};
+use serde_json::{Value, json};
+use tagmail_api_core::dto::{AccountProblem, AuthMethod, TlsMode};
 use tagmail_api_core::ops_dto::OpStatusDto;
+use tagmail_api_core::sqlite_store::SqliteStore;
 use tagmail_api_core::store::Secret;
-use tagmail_api_core::{AccountRegistry, BoxFuture, NewAccount, OpRequest};
+use tagmail_api_core::{AccountRegistry, Api, BoxFuture, Method, NewAccount, OpRequest, Request};
 use tagmail_core::ops::OpKind;
 use tagmail_core::{AccountId, SpecialUse, ThreadId};
 use tagmail_imap::{Flag, PoolConfig, Sasl};
 use tagmail_store::rusqlite::{OptionalExtension, params};
-use tagmail_store::{ChangeOp, Changes, ConfigDb, Entity, MasterKey, Vault};
+use tagmail_store::{BlobStore, CacheDb, ChangeOp, Changes, ConfigDb, Entity, MasterKey, Vault};
 use tempfile::TempDir;
 use tokio::time::Instant;
 
@@ -85,7 +87,8 @@ struct Fixture {
     factory: FakeAccounts,
     stores: Stores,
     cache: TestCache,
-    _dir: TempDir,
+    master: MasterKey,
+    dir: TempDir,
 }
 
 fn username(id: i64) -> String {
@@ -135,7 +138,8 @@ fn config(tweak: impl FnOnce(&mut EngineConfig)) -> EngineConfig {
 async fn fixture(accounts: &[Account], config: EngineConfig) -> Fixture {
     let dir = TempDir::new().unwrap();
     let db = Arc::new(ConfigDb::open(&dir.path().join("config.db")).unwrap());
-    let (vault, _) = Vault::create(&MasterKey::generate()).unwrap();
+    let master = MasterKey::generate();
+    let vault = Vault::unlock(&db, &master).await.unwrap();
     let factory = FakeAccounts::default();
     for a in accounts {
         insert_account(&db, &vault, a, PASSWORD).await;
@@ -157,7 +161,8 @@ async fn fixture(accounts: &[Account], config: EngineConfig) -> Fixture {
         factory,
         stores,
         cache,
-        _dir: dir,
+        master,
+        dir,
     }
 }
 
@@ -211,6 +216,49 @@ impl Fixture {
             .map(|s| s.degraded)
             .unwrap_or_default()
     }
+
+    /// `problem` and `problem_reason` of the account's runtime status.
+    fn problem(&self, account: i64) -> (Option<AccountProblem>, Option<String>) {
+        let status = self
+            .engine
+            .runtime_status(AccountId(account))
+            .unwrap_or_default();
+        (status.problem, status.problem_reason)
+    }
+
+    /// The HTTP API over the fixture's config database, with the engine
+    /// behind it.
+    async fn api(&self) -> Api<SqliteStore> {
+        let dir = self.dir.path().to_owned();
+        let (config, cache, blobs) = tokio::task::spawn_blocking(move || {
+            (
+                ConfigDb::open(&dir.join("config.db")).unwrap(),
+                CacheDb::open(&dir.join("api-cache.db")).unwrap(),
+                BlobStore::open(&dir.join("api-blobs")).unwrap(),
+            )
+        })
+        .await
+        .unwrap();
+        let store = SqliteStore::open(config, cache, blobs, &self.master)
+            .await
+            .unwrap();
+        Api::new(Arc::new(store), Some(Arc::new(self.engine.clone())))
+    }
+}
+
+async fn patch_account(api: &Api<SqliteStore>, id: i64, body: Value) -> (u16, Value) {
+    let path = format!("/api/accounts/{id}");
+    let body = body.to_string().into_bytes();
+    let resp = api
+        .handle(Request {
+            method: Method::Patch,
+            path: &path,
+            query: "",
+            body: &body,
+        })
+        .await;
+    let json = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+    (resp.status, json)
 }
 
 async fn eventually<F, Fut>(what: &str, mut check: F)
@@ -474,6 +522,116 @@ async fn a_restart_without_login_changes_keeps_the_auth_backoff() {
     })
     .await;
     f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_rejected_login_is_an_auth_problem_until_a_login_succeeds() {
+    let a = seeded("a", 1);
+    lock(&a).password = Some("other".to_owned());
+    let f = fixture(
+        &[account(1, 2, &a)],
+        config(|c| c.pool.auth_backoff_base = Duration::from_millis(200)),
+    )
+    .await;
+    f.engine.start_all().await.unwrap();
+    let rejected = (
+        Some(AccountProblem::AuthFailed),
+        Some("wrong password".to_owned()),
+    );
+    eventually("auth problem shown", || async { f.problem(1) == rejected }).await;
+
+    // The server takes the stored password again; no restart.
+    lock(&a).password = Some(PASSWORD.to_owned());
+    eventually("account 1 live", || f.all_live(1)).await;
+    assert_eq!(f.problem(1), (None, None));
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_persisted_auth_backoff_is_an_auth_problem_after_a_restart() {
+    let a = seeded("a", 1);
+    lock(&a).password = Some("other".to_owned());
+    let f = fixture(&[account(1, 2, &a)], config(|_| {})).await;
+    f.engine.start_all().await.unwrap();
+    let backing_off =
+        "SELECT count(*) FROM account WHERE id = ?1 AND auth_backoff_until > unixepoch()";
+    eventually("backoff persisted", || async {
+        f.config_count(backing_off, 1).await == 1
+    })
+    .await;
+    f.engine.shutdown().await;
+
+    let again = Engine::with_smtp(
+        f.stores.clone(),
+        f.factory.clone(),
+        config(|_| {}),
+        Arc::new(SmtpCheck),
+    );
+    again.start_all().await.unwrap();
+    eventually("auth problem shown after the restart", || async {
+        again
+            .runtime_status(AccountId(1))
+            .is_some_and(|s| s.problem == Some(AccountProblem::AuthFailed))
+    })
+    .await;
+    again.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_dropped_connection_is_no_auth_problem() {
+    let a = seeded("a", 1);
+    lock(&a).fail_after_full_fetches = Some(0);
+    let f = fixture(&[account(1, 2, &a)], config(|_| {})).await;
+    f.engine.start_all().await.unwrap();
+    eventually("several reconnects", || async {
+        lock(&a).logins > 3 && last_error(&f, 1).is_some()
+    })
+    .await;
+    assert_eq!(f.problem(1), (None, None));
+    f.engine.shutdown().await;
+}
+
+/// A credential or server change through `PATCH /api/accounts/{id}` lets
+/// the next login happen at once: the restart drops the pool's backoff
+/// and clears `auth_backoff_until`, which [`config`]'s 60 s base would
+/// otherwise make the account wait out.
+///
+/// Every patch carries a password: the API rejects a connection change
+/// without one (`reuses_password_elsewhere` in `api-core`), so a bare
+/// host, port or username patch never reaches the restart.
+#[tokio::test]
+async fn a_credential_patch_logs_in_at_once_despite_the_auth_backoff() {
+    let patches = [
+        json!({ "password": "other" }),
+        json!({ "imapHost": "imap2", "password": "other" }),
+    ];
+    let backing_off =
+        "SELECT count(*) FROM account WHERE id = ?1 AND auth_backoff_until > unixepoch()";
+    for patch in patches {
+        let a = seeded("a", 1);
+        lock(&a).password = Some("other".to_owned());
+        let f = fixture(&[account(1, 2, &a)], config(|_| {})).await;
+        f.engine.start_all().await.unwrap();
+        eventually("backoff persisted", || async {
+            f.config_count(backing_off, 1).await == 1
+        })
+        .await;
+        eventually("auth problem shown", || async {
+            f.problem(1).0 == Some(AccountProblem::AuthFailed)
+        })
+        .await;
+        let logins = lock(&a).logins;
+
+        let (status, body) = patch_account(&f.api().await, 1, patch.clone()).await;
+        assert_eq!(status, 200, "{patch}: {body}");
+        eventually("logs in at once", || async {
+            lock(&a).logins > logins && f.all_live(1).await
+        })
+        .await;
+        assert_eq!(f.config_count(backing_off, 1).await, 0, "{patch}");
+        assert_eq!(f.problem(1), (None, None), "{patch}");
+        f.engine.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -1205,6 +1363,33 @@ async fn a_revoked_grant_is_not_retried_and_shows_in_status() {
     let backing_off =
         "SELECT count(*) FROM account WHERE id = ?1 AND auth_backoff_until > unixepoch()";
     assert_eq!(f.config_count(backing_off, 1).await, 1);
+    assert_eq!(
+        f.problem(1),
+        (
+            Some(AccountProblem::AuthFailed),
+            Some(
+                "Google access revoked; reconnect the account (Token has been expired or revoked.)"
+                    .to_owned()
+            ),
+        )
+    );
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_token_provider_outage_is_no_auth_problem() {
+    let tokens = Arc::new(FakeTokens::default());
+    tokens.unavailable.store(true, Ordering::SeqCst);
+    let (f, _, _) = oauth_fixture(FIRST_TOKEN, &tokens).await;
+    eventually("outage retried", || async {
+        tokens.calls().len() > 2
+            && last_error(&f, 1).is_some_and(|e| e.contains("cannot get a Google access token"))
+    })
+    .await;
+    assert_eq!(f.problem(1), (None, None));
+    let backing_off =
+        "SELECT count(*) FROM account WHERE id = ?1 AND auth_backoff_until > unixepoch()";
+    assert_eq!(f.config_count(backing_off, 1).await, 0);
     f.engine.shutdown().await;
 }
 

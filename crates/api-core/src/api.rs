@@ -388,6 +388,8 @@ impl<S: Store> Api<S> {
                     email: a.email,
                     status: a.status,
                     last_error: runtime.last_error,
+                    problem: runtime.problem,
+                    problem_reason: runtime.problem_reason,
                     capabilities: runtime.capabilities,
                     degraded: runtime.degraded,
                 }

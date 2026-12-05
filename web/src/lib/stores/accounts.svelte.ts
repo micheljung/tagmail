@@ -11,6 +11,12 @@ export interface AccountNotice {
 	code: BannerCode;
 }
 
+/** How often account status refreshes while the app is visible. */
+export const STATUS_POLL_MS = 5000;
+
+/** The parts of `document` that status polling follows. */
+export type PollDocument = Pick<Document, 'hidden' | 'addEventListener' | 'removeEventListener'>;
+
 /** Spreads hues apart for consecutive ids (golden angle). */
 const HUE_STEP = 137.508;
 const FULL_CIRCLE = 360;
@@ -51,6 +57,9 @@ export class AccountsStore {
 		)
 	);
 
+	/** Accounts whose server rejects the sign-in: they sync again only once the owner fixes it. */
+	authFailed = $derived(this.status.filter((s) => s.problem === 'auth_failed').map((s) => s.id));
+
 	get(id: number): AccountDto | undefined {
 		return this.accounts.find((a) => a.id === id);
 	}
@@ -66,6 +75,37 @@ export class AccountsStore {
 	load(): Promise<void> {
 		this.#loading ??= this.#fetch().finally(() => (this.#loading = null));
 		return this.#loading;
+	}
+
+	/**
+	 * Refreshes the status every `STATUS_POLL_MS` while `doc` is visible, and
+	 * at once when it shows again; returns the stop.
+	 */
+	poll(doc: PollDocument = document): () => void {
+		let timer: ReturnType<typeof setInterval> | undefined;
+		const follow = () => {
+			clearInterval(timer);
+			timer = doc.hidden ? undefined : setInterval(() => void this.#refresh(), STATUS_POLL_MS);
+		};
+		const visibility = () => {
+			if (!doc.hidden) void this.#refresh();
+			follow();
+		};
+		follow();
+		doc.addEventListener('visibilitychange', visibility);
+		return () => {
+			doc.removeEventListener('visibilitychange', visibility);
+			clearInterval(timer);
+		};
+	}
+
+	/** Status only: the accounts reload on their own change events and after saves. */
+	async #refresh(): Promise<void> {
+		try {
+			this.status = (await this.#api.status()).accounts;
+		} catch {
+			// The last status stays; the next tick tries again.
+		}
 	}
 
 	async #fetch(): Promise<void> {

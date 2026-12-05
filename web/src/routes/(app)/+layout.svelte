@@ -179,6 +179,8 @@
 		};
 		void nav.load();
 		void accounts.load();
+		// Sign-in failures show in the nav on every page, not only in account settings.
+		const stopStatus = accounts.poll();
 		void folderSettings.load();
 		folderJobs.follow(hub);
 		const stopFolderJobs = folderJobs.onFinish((job, id) => void folderJobFinished(job, id));
@@ -236,6 +238,7 @@
 		});
 		return () => {
 			mq.removeEventListener('change', onChange);
+			stopStatus();
 			stopFolderJobs();
 			pop();
 			stopRecovery();
@@ -306,9 +309,11 @@
 				<Icon name="back" />
 			</button>
 		{:else}
+			<!-- On phones the nav's sign-in warning hides in the drawer; the dot points there. -->
 			<button
 				class="menu"
-				aria-label="Menu"
+				class:attention={accounts.authFailed.length > 0}
+				aria-label={accounts.authFailed.length > 0 ? 'Menu (sign-in failed)' : 'Menu'}
 				aria-expanded={drawerOpen}
 				aria-controls="nav"
 				bind:this={menuButton}
@@ -473,6 +478,22 @@
 
 	.menu:hover {
 		background: var(--hover);
+	}
+
+	.menu.attention {
+		position: relative;
+	}
+
+	.menu.attention::after {
+		content: '';
+		position: absolute;
+		top: 9px;
+		right: 9px;
+		width: 9px;
+		height: 9px;
+		border: 2px solid var(--surface);
+		border-radius: 50%;
+		background: var(--danger);
 	}
 
 	.unsynced {

@@ -38,6 +38,16 @@ pub enum SyncPhase {
     Stopped,
 }
 
+/// Why an account cannot sync until the user acts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountProblem {
+    /// The server rejected the login, or the OAuth grant is revoked or no
+    /// OAuth client is configured; the engine backs off until the next
+    /// login succeeds.
+    AuthFailed,
+}
+
 /// `GET /api/status`, one entry per account. `degraded` codes:
 /// `no_condstore`, `no_qresync`, `no_idle`, `no_modseq:<mailbox>`,
 /// `no_keywords:<mailbox>`, `labels_degraded` (the server drops custom
@@ -55,6 +65,11 @@ pub struct AccountStatusDto {
     /// Messages whose text is not fetched (and searchable) yet.
     pub text_pending: u32,
     pub last_error: Option<String>,
+    /// Set until the next successful login; unset for errors that need no
+    /// action, such as a network failure or a provider outage.
+    pub problem: Option<AccountProblem>,
+    /// The server's or token provider's reason for `problem`, when known.
+    pub problem_reason: Option<String>,
     pub capabilities: Vec<String>,
     pub degraded: Vec<String>,
 }

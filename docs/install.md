@@ -178,6 +178,13 @@ Open the address, paste the token and choose the owner password (at least
 The first sync shows the newest INBOX mail first and fetches older mail
 and message bodies in the background.
 
+If a server later rejects the sign-in, for example after a password
+change, the sidebar shows **Sign-in failed** for that account. It opens
+the account's settings, which name the cause; saving the current password
+(or **Reconnect Google** for Google sign-in) resumes syncing right away.
+Network errors and provider outages do not show it: those retry on their
+own.
+
 ## Desktop app
 
 The desktop app keeps a local copy of your mail for offline reading,
