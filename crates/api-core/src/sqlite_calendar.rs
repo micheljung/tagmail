@@ -267,7 +267,7 @@ pub(crate) fn reply_states(
                 (true, _) => CalReplyStateDto::Cancelled,
                 (false, Some("queued")) => CalReplyStateDto::Queued,
                 (false, Some("sending")) => CalReplyStateDto::Sending,
-                (false, Some("failed")) => CalReplyStateDto::Failed,
+                (false, Some("failed" | "unknown")) => CalReplyStateDto::Failed,
                 (false, _) => CalReplyStateDto::Sent,
             };
             out.insert(uid.clone(), (state, prior));

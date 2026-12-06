@@ -156,10 +156,14 @@ memory whole.
 
 Sending queues the message in a durable outbox (`config.db` and
 `outbox/`). Each send carries a client-generated id, so a repeated request
-never sends twice. Delivery is at least once: if the server stops after
-the SMTP server accepted a message but before the outbox recorded it, the
-message is looked up by Message-ID in Sent on restart and sent again only
-if it is not there. Failed messages stay in the outbox with the SMTP error
+never sends twice. A message the SMTP server may already have accepted is
+never sent again on its own: the outbox records when the server answers
+DATA, before the message goes out. If the server stops after that, or the
+connection breaks off or times out before the server's reply to the
+message, the item ends in state `unknown` (unless a restart finds it by
+Message-ID in Sent, which completes it) and waits for the user to retry or
+cancel it. A restart before DATA, or a 4xx reply, sends it again
+automatically. Failed messages stay in the outbox with the SMTP error
 until retried or cancelled.
 
 The copy in Sent comes from the provider when it files sent mail itself

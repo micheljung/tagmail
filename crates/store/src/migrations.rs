@@ -19,6 +19,7 @@ pub(crate) const CONFIG: &[&str] = &[
     include_str!("../migrations/config/V14__folder_job.sql"),
     include_str!("../migrations/config/V15__contacts.sql"),
     include_str!("../migrations/config/V16__carddav.sql"),
+    include_str!("../migrations/config/V17__outbox_unknown.sql"),
 ];
 pub(crate) const CACHE: &[&str] = &[
     include_str!("../migrations/cache/V1__init.sql"),

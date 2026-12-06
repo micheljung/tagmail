@@ -92,7 +92,7 @@
 					<div class="what">
 						<strong>Send “{item.subject || '(no subject)'}”</strong>
 						<span>
-							<span class="badge">Failed</span>
+							<span class="badge">{item.status === 'unknown' ? 'Not confirmed' : 'Failed'}</span>
 							{#if item.error}<span class="err">{item.error}</span>{/if}
 						</span>
 					</div>

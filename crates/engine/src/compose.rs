@@ -559,6 +559,7 @@ pub(crate) fn state_of(s: &str) -> OutboxStateDto {
         "queued" => OutboxStateDto::Queued,
         "sending" => OutboxStateDto::Sending,
         "sent" => OutboxStateDto::Sent,
+        "unknown" => OutboxStateDto::Unknown,
         _ => OutboxStateDto::Failed,
     }
 }
@@ -1091,7 +1092,7 @@ impl<F: ConnectorFactory> Engine<F> {
             let Some((op_id, state, draft, file)) = row else {
                 return Err(ComposeError::NotFound("outbox item"));
             };
-            if !matches!(state.as_str(), "queued" | "failed") {
+            if !matches!(state.as_str(), "queued" | "failed" | "unknown") {
                 return Err(ComposeError::Conflict(format!(
                     "the message is {state} and can no longer be cancelled"
                 )));
@@ -1134,17 +1135,17 @@ impl<F: ConnectorFactory> Engine<F> {
                 .map_err(sql)?;
             match state.as_deref() {
                 None => Err(ComposeError::NotFound("outbox item")),
-                Some("failed") => {
+                Some("failed" | "unknown") => {
                     tx.execute(
                         "UPDATE outbox SET state = 'queued', attempts = 0, next_at = NULL, \
-                         error = NULL WHERE id = ?1",
+                         error = NULL, data_at = NULL WHERE id = ?1",
                         [id],
                     )
                     .map_err(sql)?;
                     Ok(())
                 }
                 Some(other) => Err(ComposeError::Conflict(format!(
-                    "only failed messages can be retried; this one is {other}"
+                    "only failed or unconfirmed messages can be retried; this one is {other}"
                 ))),
             }
         })

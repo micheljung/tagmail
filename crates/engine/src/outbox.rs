@@ -19,6 +19,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tagmail_api_core::compose::ComposeResult;
@@ -27,7 +28,7 @@ use tagmail_api_core::dto::AddressDto;
 use tagmail_core::{AccountId, SpecialUse};
 use tagmail_imap::{Flag, ImapSession, SelectOptions, StoreOp, UidSet};
 use tagmail_store::rusqlite::{self, OptionalExtension, params};
-use tagmail_store::{ChangeOp, Entity, NewChange, changes};
+use tagmail_store::{ChangeOp, ConfigDb, Entity, NewChange, changes};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -201,6 +202,8 @@ struct OutboxRow {
     msgid: String,
     sender: String,
     recipients: Vec<String>,
+    /// The server answered DATA in the current attempt.
+    data_started: bool,
 }
 
 fn sql(e: rusqlite::Error) -> tagmail_api_core::compose::ComposeError {
@@ -417,8 +420,8 @@ impl<F: ConnectorFactory> Engine<F> {
         let due: Vec<OutboxRow> = read(&self.inner.stores, move |c| {
             let mut stmt = c
                 .prepare(
-                    "SELECT op_id, account_id, state, msgid_hdr, sender, recipients, id \
-                     FROM outbox WHERE (state IN ('queued', 'sending') \
+                    "SELECT op_id, account_id, state, msgid_hdr, sender, recipients, id, \
+                     data_at IS NOT NULL FROM outbox WHERE (state IN ('queued', 'sending') \
                        OR (state = 'sent' AND copied_at IS NULL)) \
                      AND coalesce(next_at, 0) <= ?1 ORDER BY id",
                 )
@@ -437,6 +440,7 @@ impl<F: ConnectorFactory> Engine<F> {
                         .map(|a| a.email)
                         .collect(),
                     id: r.get(6)?,
+                    data_started: r.get(7)?,
                 })
             })
             .map_err(sql)?
@@ -454,8 +458,15 @@ impl<F: ConnectorFactory> Engine<F> {
         Ok(())
     }
 
-    /// An item left in `sending` by a crash: resend only if Sent lacks it.
+    /// An item left in `sending` by a restart. Before DATA nothing went
+    /// out, so it is sent again. After DATA the server may have accepted
+    /// it: it is done if Sent has it, else the user decides (Sent lacks
+    /// it on servers that do not file sent mail, as the copy is appended
+    /// only after `sent` is recorded).
     async fn recover(&self, row: &OutboxRow) -> ComposeResult<()> {
+        if !row.data_started {
+            return self.submit(row).await;
+        }
         let msgid = row.msgid.clone();
         let found = self
             .run_job(row.account, Priority::Write, move |s, _| {
@@ -467,7 +478,27 @@ impl<F: ConnectorFactory> Engine<F> {
                 tracing::info!(op = %row.op_id, "found in Sent after a restart; not resending");
                 self.finish(row).await
             }
-            Ok(false) => self.submit(row).await,
+            Ok(false) => {
+                let error = undecided("Tagmail stopped while sending");
+                tracing::warn!(op = %row.op_id, "stopped after DATA and not in Sent; not resending");
+                write(&self.inner.stores, {
+                    let op_id = row.op_id.clone();
+                    let error = error.clone();
+                    move |tx| {
+                        tx.execute(
+                            "UPDATE outbox SET state = 'unknown', error = ?2, next_at = NULL \
+                             WHERE op_id = ?1",
+                            params![op_id, error],
+                        )
+                        .map_err(sql)?;
+                        Ok(())
+                    }
+                })
+                .await?;
+                self.emit_outbox(row.id, Some((OutboxStateDto::Unknown, Some(error))))
+                    .await;
+                Ok(())
+            }
             Err(e) => self.defer(row, &format!("checking Sent: {e}")).await,
         }
     }
@@ -508,8 +539,8 @@ impl<F: ConnectorFactory> Engine<F> {
         let op_id = row.op_id.clone();
         let (attempts, file): (u32, Option<String>) = write(&self.inner.stores, move |tx| {
             tx.execute(
-                "UPDATE outbox SET state = 'sending', attempts = attempts + 1, next_at = NULL \
-                 WHERE op_id = ?1",
+                "UPDATE outbox SET state = 'sending', attempts = attempts + 1, next_at = NULL, \
+                 data_at = NULL WHERE op_id = ?1",
                 [&op_id],
             )
             .map_err(sql)?;
@@ -526,9 +557,17 @@ impl<F: ConnectorFactory> Engine<F> {
         let stores = &self.inner.stores;
         let server = smtp::load_server(stores, self.tokens(), row.account, false).await;
         let send = |server: smtp::SmtpServer, path| {
-            self.inner
-                .smtp
-                .send(server, row.sender.clone(), row.recipients.clone(), path)
+            let config = stores.config.clone();
+            let op_id = row.op_id.clone();
+            let before_data: smtp::BeforeData =
+                Box::new(move || Box::pin(record_data(config, op_id)));
+            self.inner.smtp.send(
+                server,
+                row.sender.clone(),
+                row.recipients.clone(),
+                path,
+                before_data,
+            )
         };
         let sent = match (server, file) {
             (Ok(server), Some(file)) => {
@@ -550,41 +589,49 @@ impl<F: ConnectorFactory> Engine<F> {
             (_, None) => Err(smtp::SmtpError {
                 permanent: true,
                 auth: false,
+                maybe_accepted: false,
                 message: "the queued message file is missing".to_owned(),
             }),
         };
         let op_id = row.op_id.clone();
         let max = self.inner.config.max_send_attempts;
         let next = now() + self.backoff(attempts.saturating_sub(1));
-        let failed = sent.as_ref().err().map(|e| e.permanent || attempts >= max);
-        let outcome = sent.clone();
+        let (state, error) = match &sent {
+            Ok(()) => (OutboxStateDto::Sent, None),
+            // B2: never resent on its own, as that could deliver it twice.
+            Err(e) if e.maybe_accepted => (OutboxStateDto::Unknown, Some(undecided(&e.message))),
+            Err(e) if e.permanent || attempts >= max => {
+                (OutboxStateDto::Failed, Some(e.message.clone()))
+            }
+            Err(e) => (OutboxStateDto::Queued, Some(e.message.clone())),
+        };
+        let message = error.clone();
         write(&self.inner.stores, move |tx| {
-            match (&outcome, failed) {
-                (Ok(()), _) => tx.execute(
+            match state {
+                OutboxStateDto::Sent => tx.execute(
                     "UPDATE outbox SET state = 'sent', sent_at = ?2, error = NULL, \
                      next_at = NULL WHERE op_id = ?1",
                     params![op_id, now()],
                 ),
-                (Err(e), Some(true)) => tx.execute(
-                    "UPDATE outbox SET state = 'failed', error = ?2 WHERE op_id = ?1",
-                    params![op_id, e.message],
+                OutboxStateDto::Unknown => tx.execute(
+                    "UPDATE outbox SET state = 'unknown', error = ?2 WHERE op_id = ?1",
+                    params![op_id, message],
                 ),
-                (Err(e), _) => tx.execute(
+                OutboxStateDto::Failed => tx.execute(
+                    "UPDATE outbox SET state = 'failed', error = ?2 WHERE op_id = ?1",
+                    params![op_id, message],
+                ),
+                OutboxStateDto::Queued | OutboxStateDto::Sending => tx.execute(
                     "UPDATE outbox SET state = 'queued', error = ?2, next_at = ?3 \
                      WHERE op_id = ?1",
-                    params![op_id, e.message, next],
+                    params![op_id, message, next],
                 ),
             }
             .map_err(sql)?;
             Ok(())
         })
         .await?;
-        let event = match (&sent, failed) {
-            (Ok(()), _) => (OutboxStateDto::Sent, None),
-            (Err(e), Some(true)) => (OutboxStateDto::Failed, Some(e.message.clone())),
-            (Err(e), _) => (OutboxStateDto::Queued, Some(e.message.clone())),
-        };
-        self.emit_outbox(row.id, Some(event)).await;
+        self.emit_outbox(row.id, Some((state, error))).await;
         match sent {
             Ok(()) => self.copy(row).await,
             Err(e) => {
@@ -912,8 +959,37 @@ fn load_failed(e: &Error) -> smtp::SmtpError {
     smtp::SmtpError {
         permanent: !matches!(e, Error::Token(crate::TokenError::Unavailable(_))),
         auth: false,
+        maybe_accepted: false,
         message: e.to_string(),
     }
+}
+
+/// The error of an item left for the user because the server may have
+/// accepted it.
+fn undecided(cause: &str) -> String {
+    format!(
+        "{cause}; the message may have been delivered, so it is not sent again unless you retry"
+    )
+}
+
+/// Records that the server answered DATA, so that from here on a restart
+/// does not send the message again on its own.
+async fn record_data(config: Arc<ConfigDb>, op_id: String) -> Result<(), smtp::SmtpError> {
+    config
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE outbox SET data_at = ?2 WHERE op_id = ?1",
+                params![op_id, now()],
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| smtp::SmtpError {
+            permanent: false,
+            auth: false,
+            maybe_accepted: false,
+            message: format!("recording the submission failed: {e}"),
+        })
 }
 
 /// The runner task; ends when `stop` turns true.

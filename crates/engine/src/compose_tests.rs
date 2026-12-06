@@ -21,7 +21,7 @@ use tempfile::TempDir;
 use tokio::time::Instant;
 
 use crate::fake::{FakeConnector, FakeMsg, FakeTokens, Shared, lock, server};
-use crate::smtp::{SmtpAuth, SmtpError, SmtpSender, SmtpServer};
+use crate::smtp::{BeforeData, SmtpAuth, SmtpError, SmtpSender, SmtpServer};
 use crate::supervisor::{Engine, EngineConfig, Stores};
 use crate::testutil::{TestCache, open};
 
@@ -33,8 +33,11 @@ type Submission = (String, Vec<String>, Vec<u8>);
 
 #[derive(Default)]
 struct FakeSmtp {
-    sent: Mutex<Vec<Submission>>,
-    /// Errors returned by the next submissions, in order.
+    /// Every message the server took, including those whose submission
+    /// then failed with `maybe_accepted`.
+    sent: Arc<Mutex<Vec<Submission>>>,
+    /// Errors returned by the next submissions, in order; one marked
+    /// `maybe_accepted` comes after the server took the message.
     failures: Mutex<Vec<SmtpError>>,
     /// Files every accepted message in this server's Sent, like Gmail.
     saves_into: Option<Shared>,
@@ -58,6 +61,7 @@ impl SmtpSender for FakeSmtp {
         from: String,
         recipients: Vec<String>,
         message: PathBuf,
+        before_data: BeforeData,
     ) -> BoxFuture<Result<(), SmtpError>> {
         self.logins
             .lock()
@@ -68,20 +72,21 @@ impl SmtpSender for FakeSmtp {
             let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
             (!failures.is_empty()).then(|| failures.remove(0))
         };
-        let result = match failure {
-            Some(e) => Err(e),
-            None => {
-                if let Some(srv) = &self.saves_into {
-                    lock(srv).append("Sent", FakeMsg::parsed(&message, &[Flag::Seen]));
-                }
-                self.sent
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push((from, recipients, message));
-                Ok(())
+        let sent = self.sent.clone();
+        let saves_into = self.saves_into.clone();
+        Box::pin(async move {
+            if let Some(e) = failure.as_ref().filter(|e| !e.maybe_accepted) {
+                return Err(e.clone());
             }
-        };
-        Box::pin(async move { result })
+            before_data().await?;
+            if let Some(srv) = &saves_into {
+                lock(srv).append("Sent", FakeMsg::parsed(&message, &[Flag::Seen]));
+            }
+            sent.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((from, recipients, message));
+            failure.map_or(Ok(()), Err)
+        })
     }
 }
 
@@ -587,17 +592,32 @@ async fn sent_probe_reads_each_sent_header_once() {
     f.engine.shutdown().await;
 }
 
-async fn insert_sending(f: &Fixture, op: &'static str, msgid: &'static str, mime: Vec<u8>) {
+/// An item a restart left in `sending`; `data` says whether the server
+/// had answered DATA.
+async fn insert_sending(
+    f: &Fixture,
+    op: &'static str,
+    msgid: &'static str,
+    mime: Vec<u8>,
+    data: bool,
+) {
     let name = format!("{op}.eml");
     std::fs::write(f.dir.path().join("outbox").join(&name), &mime).unwrap();
     f.config
         .write(move |tx| {
             tx.execute(
                 "INSERT INTO outbox (op_id, account_id, mime_file, mime_size, msgid_hdr, sender, \
-                 recipients, subject, state, attempts) \
+                 recipients, subject, state, attempts, data_at) \
                  VALUES (?1, 1, ?2, ?3, ?4, ?5, '[{\"email\":\"ann@x.example\"}]', 'Crash', \
-                 'sending', 1)",
-                params![op, name, i64::try_from(mime.len()).unwrap(), msgid, ME],
+                 'sending', 1, CASE WHEN ?6 THEN unixepoch() END)",
+                params![
+                    op,
+                    name,
+                    i64::try_from(mime.len()).unwrap(),
+                    msgid,
+                    ME,
+                    data
+                ],
             )?;
             Ok(())
         })
@@ -605,28 +625,165 @@ async fn insert_sending(f: &Fixture, op: &'static str, msgid: &'static str, mime
         .unwrap();
 }
 
+fn crash_mime(id: &str) -> Vec<u8> {
+    format!(
+        "Message-ID: <{id}@a.example>\r\nFrom: me@a.example\r\nTo: ann@x.example\r\n\
+         Subject: Crash\r\n\r\nbody"
+    )
+    .into_bytes()
+}
+
+impl Fixture {
+    async fn wait_for(
+        &self,
+        status: OutboxStateDto,
+    ) -> tagmail_api_core::compose_dto::OutboxItemDto {
+        eventually(&format!("{status:?}"), || async {
+            self.engine
+                .outbox()
+                .await
+                .unwrap()
+                .iter()
+                .any(|i| i.status == status)
+        })
+        .await;
+        self.only_item().await
+    }
+
+    /// Wakes the outbox runner and gives it time to (wrongly) send.
+    async fn idle_runner(&self) {
+        self.engine.inner.outbox_wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
 #[tokio::test]
 async fn crash_after_data_does_not_resend_when_sent_has_it() {
     let f = fixture(Some(true), FakeSmtp::default()).await;
-    let mime = b"Message-ID: <crash@a.example>\r\nFrom: me@a.example\r\nTo: ann@x.example\r\n\
-                 Subject: Crash\r\n\r\nbody"
-        .to_vec();
+    let mime = crash_mime("crash");
     lock(&f.srv).append("Sent", FakeMsg::parsed(&mime, &[Flag::Seen]));
-    insert_sending(&f, "op-c", "crash@a.example", mime.clone()).await;
+    insert_sending(&f, "op-c", "crash@a.example", mime, true).await;
     f.engine.inner.outbox_wake.notify_one();
     eventually("recovered", || f.settled()).await;
     assert!(f.smtp.sent().is_empty(), "found in Sent: not resent");
     assert_eq!(f.messages("Sent").len(), 1);
+    f.engine.shutdown().await;
+}
 
-    let mime = String::from_utf8(mime).unwrap().replace("crash@", "lost@");
-    insert_sending(&f, "op-l", "lost@a.example", mime.into_bytes()).await;
+/// B2 (a): on a server that does not file sent mail, Sent never has the
+/// message at this point, so its absence says nothing.
+#[tokio::test]
+async fn crash_after_data_without_a_sent_copy_waits_for_the_user() {
+    let f = fixture(Some(false), FakeSmtp::default()).await;
+    insert_sending(&f, "op-l", "lost@a.example", crash_mime("lost"), true).await;
+    f.engine.inner.outbox_wake.notify_one();
+    let item = f.wait_for(OutboxStateDto::Unknown).await;
+    let error = item.error.unwrap_or_default();
+    assert!(error.contains("may have been delivered"), "{error}");
+    f.idle_runner().await;
+    assert!(f.smtp.sent().is_empty(), "not sent again on its own");
+    assert_eq!(f.only_item().await.status, OutboxStateDto::Unknown);
+    assert!(f.messages("Sent").is_empty());
+
+    f.engine.cancel(item.id).await.unwrap();
+    assert!(f.engine.outbox().await.unwrap().is_empty());
+    f.idle_runner().await;
+    assert!(f.smtp.sent().is_empty());
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn crash_before_data_is_sent_again() {
+    let f = fixture(Some(false), FakeSmtp::default()).await;
+    insert_sending(&f, "op-b", "early@a.example", crash_mime("early"), false).await;
     f.engine.inner.outbox_wake.notify_one();
     eventually("resent", || f.settled()).await;
-    assert_eq!(
-        f.smtp.sent().len(),
-        1,
-        "not in Sent: sent again (at-least-once)"
+    assert_eq!(f.smtp.sent().len(), 1, "nothing went out before DATA");
+    assert_eq!(f.messages("Sent").len(), 1);
+    f.engine.shutdown().await;
+}
+
+/// B2 (b): the server took the message but the client never saw its 250.
+#[tokio::test]
+async fn transient_error_after_data_is_not_resent_until_retried() {
+    let lost_reply = SmtpError {
+        permanent: false,
+        auth: false,
+        maybe_accepted: true,
+        message: "the SMTP server timed out".to_owned(),
+    };
+    let smtp = FakeSmtp {
+        failures: Mutex::new(vec![lost_reply]),
+        ..FakeSmtp::default()
+    };
+    let f = fixture(Some(false), smtp).await;
+    let identity = f.identity().await;
+    let draft = f
+        .engine
+        .create_draft(input(identity, "Twice?"))
+        .await
+        .unwrap()
+        .draft;
+    f.engine.send("op-u".to_owned(), draft.id).await.unwrap();
+    let item = f.wait_for(OutboxStateDto::Unknown).await;
+    assert!(
+        item.error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("the SMTP server timed out")),
+        "{item:?}"
     );
+    let data_at: Option<i64> = f
+        .config
+        .read(|c| Ok(c.query_row("SELECT data_at FROM outbox", [], |r| r.get(0))?))
+        .await
+        .unwrap();
+    assert!(
+        data_at.is_some(),
+        "DATA was recorded before the message went out"
+    );
+    // Past the outbox retry delay of a transient failure.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    f.idle_runner().await;
+    assert_eq!(f.smtp.sent().len(), 1, "delivered once, not sent again");
+    assert_eq!(f.only_item().await.status, OutboxStateDto::Unknown);
+
+    f.engine.retry(item.id).await.unwrap();
+    eventually("sent after the retry", || f.settled()).await;
+    assert_eq!(f.smtp.sent().len(), 2, "the explicit retry sends once more");
+    assert_eq!(f.messages("Sent").len(), 1);
+    assert_eq!(f.only_item().await.status, OutboxStateDto::Sent);
+    assert!(matches!(
+        f.engine.retry(item.id).await,
+        Err(ComposeError::Conflict(_))
+    ));
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn transient_error_before_data_is_retried() {
+    let busy = SmtpError {
+        permanent: false,
+        auth: false,
+        maybe_accepted: false,
+        message: "421 try later".to_owned(),
+    };
+    let smtp = FakeSmtp {
+        failures: Mutex::new(vec![busy]),
+        ..FakeSmtp::default()
+    };
+    let f = fixture(Some(false), smtp).await;
+    let identity = f.identity().await;
+    let draft = f
+        .engine
+        .create_draft(input(identity, "Busy"))
+        .await
+        .unwrap()
+        .draft;
+    f.engine.send("op-r".to_owned(), draft.id).await.unwrap();
+    eventually("sent on the second attempt", || f.settled()).await;
+    assert_eq!(f.smtp.sent().len(), 1);
+    let item = f.only_item().await;
+    assert_eq!((item.status, item.attempts), (OutboxStateDto::Sent, 2));
     f.engine.shutdown().await;
 }
 
@@ -635,11 +792,14 @@ async fn failures_show_in_the_outbox_and_can_be_retried_or_cancelled() {
     let permanent = SmtpError {
         permanent: true,
         auth: false,
+        maybe_accepted: false,
         message: "550 mailbox unavailable".to_owned(),
     };
+    // Refused before the message went out, so it is queued again.
     let transient = SmtpError {
         permanent: false,
         auth: false,
+        maybe_accepted: false,
         message: "421 try later".to_owned(),
     };
     let smtp = FakeSmtp {
@@ -857,6 +1017,7 @@ async fn a_refused_xoauth2_submission_is_retried_once_with_a_fresh_token() {
     let refused = SmtpError {
         permanent: true,
         auth: true,
+        maybe_accepted: false,
         message: "535 5.7.8 invalid credentials".to_owned(),
     };
     let smtp = FakeSmtp {

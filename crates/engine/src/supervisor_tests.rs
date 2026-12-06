@@ -21,7 +21,7 @@ use tempfile::TempDir;
 use tokio::time::Instant;
 
 use crate::fake::{FakeAccounts, FakeMsg, FakeTokens, FetchFailure, Gauge, Shared, lock, server};
-use crate::smtp::{SmtpAuth, SmtpError, SmtpSender, SmtpServer};
+use crate::smtp::{BeforeData, SmtpAuth, SmtpError, SmtpSender, SmtpServer};
 use crate::supervisor::{Engine, EngineConfig, Stores};
 use crate::testutil::{TestCache, open};
 
@@ -45,6 +45,7 @@ impl SmtpSender for SmtpCheck {
         _: String,
         _: Vec<String>,
         _: std::path::PathBuf,
+        _: BeforeData,
     ) -> BoxFuture<Result<(), SmtpError>> {
         Box::pin(async { panic!("nothing is sent") })
     }
@@ -61,6 +62,7 @@ impl SmtpSender for SmtpCheck {
                 Err(SmtpError {
                     permanent: true,
                     auth: false,
+                    maybe_accepted: false,
                     message: "535 authentication failed".to_owned(),
                 })
             }

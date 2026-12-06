@@ -5,6 +5,7 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -68,8 +69,17 @@ pub struct SmtpError {
     pub permanent: bool,
     /// The server refused the login.
     pub auth: bool,
+    /// The submission broke off without the server's answer to the
+    /// message (connection lost or timed out after DATA), so the server
+    /// may have accepted it; sending again could deliver it twice.
+    pub maybe_accepted: bool,
     pub message: String,
 }
+
+/// Runs once the server has answered DATA, before the first message byte
+/// goes out; the submission waits for it and gives up, sending nothing, if
+/// it fails.
+pub type BeforeData = Box<dyn FnOnce() -> BoxFuture<Result<(), SmtpError>> + Send>;
 
 /// Submits one message, read from a file; tests substitute a recorder.
 pub trait SmtpSender: Send + Sync + 'static {
@@ -79,6 +89,7 @@ pub trait SmtpSender: Send + Sync + 'static {
         from: String,
         recipients: Vec<String>,
         message: PathBuf,
+        before_data: BeforeData,
     ) -> BoxFuture<Result<(), SmtpError>>;
 
     /// Connects and logs in without sending anything.
@@ -105,6 +116,7 @@ fn permanent(message: String) -> SmtpError {
     SmtpError {
         permanent: true,
         auth: false,
+        maybe_accepted: false,
         message,
     }
 }
@@ -113,7 +125,18 @@ fn smtp(e: lettre::transport::smtp::Error) -> SmtpError {
     SmtpError {
         permanent: e.is_permanent(),
         auth: false,
+        maybe_accepted: false,
         message: e.to_string(),
+    }
+}
+
+/// Like [`smtp`] once the message is on its way: only a 4xx or 5xx reply
+/// says for sure that the server did not take it.
+fn after_data(e: lettre::transport::smtp::Error) -> SmtpError {
+    let replied = e.is_permanent() || e.is_transient();
+    SmtpError {
+        maybe_accepted: !replied,
+        ..smtp(e)
     }
 }
 
@@ -137,6 +160,7 @@ fn coarse(e: lettre::transport::smtp::Error) -> SmtpError {
     SmtpError {
         permanent: false,
         auth: false,
+        maybe_accepted: false,
         message: category.to_owned(),
     }
 }
@@ -224,11 +248,14 @@ async fn login(
     Ok(conn)
 }
 
+/// `streaming` is set once message bytes may have gone out.
 async fn submit(
     insecure: bool,
     server: SmtpServer,
     envelope: Envelope,
     path: PathBuf,
+    before_data: BeforeData,
+    streaming: Arc<AtomicBool>,
 ) -> Result<(), SmtpError> {
     let read = |e: io::Error| permanent(format!("reading the queued message: {e}"));
     let eight_bit = {
@@ -271,6 +298,10 @@ async fn submit(
             .map_err(smtp)?;
     }
     conn.command(Data).await.map_err(smtp)?;
+    // On failure the connection is dropped without the final dot, so the
+    // server discards the transaction.
+    before_data().await?;
+    streaming.store(true, Ordering::SeqCst);
     let error = Arc::new(Mutex::new(None));
     let chunks = Chunks {
         file,
@@ -285,7 +316,7 @@ async fn submit(
              truncated: {e}"
         )));
     }
-    accepted.map_err(smtp)?;
+    accepted.map_err(after_data)?;
     let _ = conn.quit().await;
     Ok(())
 }
@@ -306,6 +337,7 @@ impl SmtpSender for LettreSender {
         from: String,
         recipients: Vec<String>,
         message: PathBuf,
+        before_data: BeforeData,
     ) -> BoxFuture<Result<(), SmtpError>> {
         let insecure = self.insecure_plaintext;
         Box::pin(async move {
@@ -321,12 +353,22 @@ impl SmtpSender for LettreSender {
                 .map_err(|e| permanent(format!("envelope: {e}")))?;
             let size = std::fs::metadata(&message).map(|m| m.len()).unwrap_or(0);
             let limit = SMTP_TIMEOUT + Duration::from_secs(size / MIN_RATE);
-            tokio::time::timeout(limit, submit(insecure, server, envelope, message))
+            let streaming = Arc::new(AtomicBool::new(false));
+            let submission = submit(
+                insecure,
+                server,
+                envelope,
+                message,
+                before_data,
+                streaming.clone(),
+            );
+            tokio::time::timeout(limit, submission)
                 .await
                 .unwrap_or_else(|_| {
                     Err(SmtpError {
                         permanent: false,
                         auth: false,
+                        maybe_accepted: streaming.load(Ordering::SeqCst),
                         message: "the SMTP server timed out".to_owned(),
                     })
                 })
@@ -463,6 +505,129 @@ mod tests {
         ]);
         let message = check(port).await;
         assert!(message.contains("bad credentials"), "{message}");
+    }
+
+    /// Serves one submission: answers MAIL with `mail`, then after the
+    /// message's final dot writes `after_dot`, or with `None` closes the
+    /// connection unanswered.
+    fn submission(mail: &'static str, after_dot: Option<&'static str>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let _ = writer.write_all(b"220 mail ready\r\n");
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let command = line.to_ascii_uppercase();
+                let reply = if command.starts_with("EHLO") {
+                    "250-mail\r\n250 AUTH PLAIN LOGIN\r\n"
+                } else if command.starts_with("AUTH") {
+                    "235 2.7.0 accepted\r\n"
+                } else if command.starts_with("MAIL") {
+                    mail
+                } else if command.starts_with("RCPT") {
+                    "250 ok\r\n"
+                } else if command.starts_with("DATA") {
+                    let _ = writer.write_all(b"354 go ahead\r\n");
+                    while line != ".\r\n" {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                    }
+                    match after_dot {
+                        Some(reply) => reply,
+                        None => return,
+                    }
+                } else if command.starts_with("QUIT") {
+                    let _ = writer.write_all(b"221 bye\r\n");
+                    return;
+                } else {
+                    "500 unknown\r\n"
+                };
+                let _ = writer.write_all(reply.as_bytes());
+            }
+        });
+        port
+    }
+
+    /// Submits a small message to `port`; also says whether `before_data`
+    /// ran.
+    async fn submit_to(port: u16, hook_fails: bool) -> (Result<(), SmtpError>, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.eml");
+        std::fs::write(&path, b"Subject: x\r\n\r\nbody\r\n").unwrap();
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let before_data: BeforeData = Box::new(move || {
+            Box::pin(async move {
+                flag.store(true, Ordering::SeqCst);
+                if hook_fails {
+                    return Err(SmtpError {
+                        permanent: false,
+                        auth: false,
+                        maybe_accepted: false,
+                        message: "disk full".to_owned(),
+                    });
+                }
+                Ok(())
+            })
+        });
+        let sender = LettreSender {
+            insecure_plaintext: true,
+        };
+        let to = vec!["ann@x.example".to_owned()];
+        let result = sender
+            .send(
+                server(port),
+                "me@a.example".to_owned(),
+                to,
+                path,
+                before_data,
+            )
+            .await;
+        (result, ran.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn only_a_submission_broken_off_after_data_may_have_been_accepted() {
+        let ok = "250 ok\r\n";
+        let (result, ran) = submit_to(submission(ok, Some("250 queued\r\n")), false).await;
+        assert!(result.is_ok() && ran, "{result:?}");
+
+        let (result, ran) = submit_to(submission(ok, None), false).await;
+        let e = result.unwrap_err();
+        assert!(
+            ran && e.maybe_accepted && !e.permanent,
+            "no reply to the dot: {e:?}"
+        );
+
+        let (result, _) = submit_to(submission(ok, Some("451 4.3.0 try later\r\n")), false).await;
+        let e = result.unwrap_err();
+        assert!(!e.maybe_accepted && !e.permanent, "4xx to the dot: {e:?}");
+
+        let (result, _) = submit_to(submission(ok, Some("554 5.7.1 spam\r\n")), false).await;
+        let e = result.unwrap_err();
+        assert!(!e.maybe_accepted && e.permanent, "5xx to the dot: {e:?}");
+
+        let mail = "421 4.7.0 too busy\r\n";
+        let (result, ran) = submit_to(submission(mail, None), false).await;
+        let e = result.unwrap_err();
+        assert!(!ran && !e.maybe_accepted, "refused before DATA: {e:?}");
+
+        let (result, ran) = submit_to(submission(ok, Some("250 queued\r\n")), true).await;
+        let e = result.unwrap_err();
+        assert!(
+            ran && !e.maybe_accepted,
+            "nothing sent when DATA is not recorded: {e:?}"
+        );
+        assert_eq!(e.message, "disk full");
     }
 
     #[tokio::test]

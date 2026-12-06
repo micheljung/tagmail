@@ -346,7 +346,7 @@ fn reply_state(conn: &Connection, op: &CalOp) -> rusqlite::Result<Option<CalRepl
             );
         }
         let has = |s: &str| states.iter().any(|x| x == s);
-        return Ok(Some(if has("failed") {
+        return Ok(Some(if has("failed") || has("unknown") {
             CalReplyStateDto::Failed
         } else if has("sending") {
             CalReplyStateDto::Sending
@@ -366,7 +366,7 @@ fn reply_state(conn: &Connection, op: &CalOp) -> rusqlite::Result<Option<CalRepl
     Ok(Some(match state.as_deref() {
         Some("queued") => CalReplyStateDto::Queued,
         Some("sending") => CalReplyStateDto::Sending,
-        Some("failed") => CalReplyStateDto::Failed,
+        Some("failed" | "unknown") => CalReplyStateDto::Failed,
         _ => CalReplyStateDto::Sent,
     }))
 }
@@ -1483,7 +1483,8 @@ fn unsent(conn: &Connection, op_id: &str) -> rusqlite::Result<Vec<i64>> {
     for id in unit(op_id) {
         ids.extend(
             conn.query_row(
-                "SELECT id FROM outbox WHERE op_id = ?1 AND state IN ('queued', 'failed')",
+                "SELECT id FROM outbox WHERE op_id = ?1 \
+                 AND state IN ('queued', 'failed', 'unknown')",
                 [id],
                 |r| r.get::<_, i64>(0),
             )

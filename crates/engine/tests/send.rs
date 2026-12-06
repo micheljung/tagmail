@@ -314,9 +314,9 @@ async fn sent_copies_are_never_duplicated() {
         .write(move |tx| {
             tx.execute(
                 "INSERT INTO outbox (op_id, account_id, mime_file, mime_size, msgid_hdr, \
-                 sender, recipients, subject, state, attempts) \
+                 sender, recipients, subject, state, attempts, data_at) \
                  VALUES (?1, 1, ?2, ?3, ?4, 'ann@example.com', \
-                 '[{\"email\":\"me@example.com\"}]', 'Crashed', 'sending', 1)",
+                 '[{\"email\":\"me@example.com\"}]', 'Crashed', 'sending', 1, unixepoch())",
                 params![op, file, size, id],
             )?;
             Ok(())
