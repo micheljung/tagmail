@@ -935,7 +935,7 @@ impl<F: ConnectorFactory> Engine<F> {
 
 /// Removes files in `dir` older than `grace` whose names are not in
 /// `known`. Blocking.
-fn sweep(dir: &Path, known: &HashSet<String>, grace: Duration) {
+pub(crate) fn sweep(dir: &Path, known: &HashSet<String>, grace: Duration) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };

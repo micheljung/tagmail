@@ -1334,8 +1334,16 @@ impl Files {
         let Files::Conflict { from, to } = self else {
             return self;
         };
-        let copied = std::fs::copy(dir.join(&from), dir.join(&to))
-            .and_then(|_| std::fs::File::open(dir.join(&to))?.sync_all());
+        // A fresh file written here, not `fs::copy`, which may keep the
+        // source's old mtime: the outbox sweep removes old unknown files,
+        // and the conflict name is unknown until the state is saved.
+        let copied = (|| {
+            let mut source = std::fs::File::open(dir.join(&from))?;
+            let mut target = std::fs::File::create(dir.join(&to))?;
+            std::io::copy(&mut source, &mut target)?;
+            target.set_modified(std::time::SystemTime::now())?;
+            target.sync_all()
+        })();
         match copied {
             Ok(()) => Files::Conflict { from, to },
             Err(e) => {
@@ -1724,6 +1732,14 @@ impl<F: crate::supervisor::ConnectorFactory> crate::supervisor::Engine<F> {
                     op.server_won = false;
                     if let Some(conflict) = op.conflict_ics_file.take() {
                         let name = format!("{}.{ICS_EXTENSION}", op.op_id);
+                        // Fresh mtime before the rename: a rename keeps the
+                        // old one, and an outbox sweep whose snapshot still
+                        // lists only the conflict name would remove an old
+                        // `<op>.ics` as unknown.
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(dir.join(&conflict))?
+                            .set_modified(std::time::SystemTime::now())?;
                         std::fs::rename(dir.join(&conflict), dir.join(&name))?;
                         op.ics_file = Some(name);
                     }
