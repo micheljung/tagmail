@@ -1048,7 +1048,102 @@ async fn folder_jobs_go_with_their_account() {
 
 #[test]
 fn schema_constants_count_the_migrations() {
-    assert_eq!((CONFIG_SCHEMA, CACHE_SCHEMA), (16, 9));
+    assert_eq!((CONFIG_SCHEMA, CACHE_SCHEMA), (17, 9));
+}
+
+#[tokio::test]
+async fn config_v17_adds_the_unknown_outbox_state() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("config.db");
+    {
+        let conn = open_raw(&path);
+        for sql in [
+            include_str!("../migrations/config/V1__init.sql"),
+            include_str!("../migrations/config/V2__image_sender.sql"),
+            include_str!("../migrations/config/V3__compose.sql"),
+            include_str!("../migrations/config/V4__outbox_file.sql"),
+            include_str!("../migrations/config/V5__multi_account.sql"),
+            include_str!("../migrations/config/V6__default_identity.sql"),
+            include_str!("../migrations/config/V7__draft_client_id.sql"),
+            include_str!("../migrations/config/V8__push_subscription.sql"),
+            include_str!("../migrations/config/V9__caldav.sql"),
+            include_str!("../migrations/config/V10__cal_op.sql"),
+            include_str!("../migrations/config/V11__cal_op_dtstamp.sql"),
+            include_str!("../migrations/config/V12__oauth.sql"),
+            include_str!("../migrations/config/V13__personal_namespace.sql"),
+            include_str!("../migrations/config/V14__folder_job.sql"),
+            include_str!("../migrations/config/V15__contacts.sql"),
+            include_str!("../migrations/config/V16__carddav.sql"),
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 16).unwrap();
+        conn.execute_batch(
+            "INSERT INTO account (id, name, imap_host, imap_port, imap_tls, smtp_host, \
+             smtp_port, smtp_tls, username, secret_ct, secret_nonce) \
+             VALUES (1, 'a', 'i', 993, 'tls', 's', 465, 'tls', 'u', x'00', x'00'); \
+             INSERT INTO outbox (id, op_id, account_id, msgid_hdr, sender, recipients, \
+             subject, state, mime_file) VALUES \
+             (1, 'a', 1, 'a@x', 'u@x', '[]', 'A', 'sending', 'a.eml'), \
+             (2, 'b', 1, 'b@x', 'u@x', '[]', 'B', 'queued', 'b.eml'), \
+             (9, 'c', 1, 'c@x', 'u@x', '[]', 'C', 'failed', NULL); \
+             DELETE FROM outbox WHERE id = 9;",
+        )
+        .unwrap();
+    }
+    let db = ConfigDb::open(&path).unwrap();
+    assert_eq!(user_version(&db).await, CONFIG_SCHEMA);
+    let rows = db
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT op_id, state, mime_file, data_at IS NOT NULL FROM outbox ORDER BY id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, bool>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (
+                "a".to_owned(),
+                "sending".to_owned(),
+                Some("a.eml".to_owned()),
+                true
+            ),
+            (
+                "b".to_owned(),
+                "queued".to_owned(),
+                Some("b.eml".to_owned()),
+                false
+            ),
+        ],
+        "an old 'sending' item counts as past DATA"
+    );
+    let id = db
+        .write(|c| {
+            c.execute(
+                "INSERT INTO outbox (op_id, account_id, msgid_hdr, sender, recipients, subject, \
+                 state) VALUES ('d', 1, 'd@x', 'u@x', '[]', 'D', 'unknown')",
+                [],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+        .await
+        .unwrap();
+    assert_eq!(id, 10, "ids of removed items are not reused");
+    integrity(&db).await;
+    db.close().await.unwrap();
 }
 
 #[tokio::test]

@@ -72,6 +72,14 @@ describe('Outbox', () => {
 		expect(outbox.failed).toEqual([]);
 	});
 
+	it('asks before resending a message the server may have delivered', async () => {
+		const { outbox, shown, event } = setup([item({})]);
+		await outbox.send(3, 'Hi');
+		event('upsert', { status: 'unknown', error: 'timed out' });
+		expect(outbox.failed).toMatchObject([{ status: 'unknown', error: 'timed out' }]);
+		expect(shown.at(-1)).toEqual({ text: '“Hi” may not have been sent', actions: ['Retry'] });
+	});
+
 	it('restores unsent items from an earlier visit', async () => {
 		const { outbox } = setup([
 			item({ status: 'failed', error: 'x' }),
