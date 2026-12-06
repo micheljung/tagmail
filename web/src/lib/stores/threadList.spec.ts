@@ -72,6 +72,8 @@ function fixture(view: ViewId = 'inbox', options: { unreadFirst?: boolean } = {}
 		[10, 100]
 	]);
 	let order = [50, 40, 30, 20, 10];
+	/** Overrides the index cursor header when set. */
+	let indexCursor: string | null = null;
 	let seq = 10;
 	const indexCalls: string[] = [];
 	const unread = { ids: new Set([40, 20]), seq: null as number | null, fail: false, hold: false };
@@ -82,8 +84,37 @@ function fixture(view: ViewId = 'inbox', options: { unreadFirst?: boolean } = {}
 	const lastErrors: Record<number, string | null> = {};
 	let statusCalls = 0;
 	let push: (e: ApiEvent) => void = () => {};
+	/**
+	 * What `/api/changes` serves, two per page; `gone` answers `410`, `fail`
+	 * `503`, `hold` waits for `answerChanges`.
+	 */
+	const log: ChangeDto[] = [];
+	const changes = { gone: false, fail: false, hold: false, calls: [] as string[] };
+	const changeCalls: (() => void)[] = [];
 	const transport: ApiTransport = {
 		request(path, init) {
+			if (path.startsWith('/api/changes?since=')) {
+				const since = decodeURIComponent(path.slice('/api/changes?since='.length));
+				changes.calls.push(since);
+				if (changes.gone) {
+					return Promise.resolve(
+						Response.json({ error: 'gone', message: 'reload' }, { status: 410 })
+					);
+				}
+				if (changes.fail) {
+					return Promise.resolve(
+						Response.json({ error: 'unavailable', message: 'try later' }, { status: 503 })
+					);
+				}
+				const after = Number(since.split(':')[1]);
+				const rest = log.filter((c) => c.seq > after);
+				const page = rest.slice(0, 2);
+				const more = rest.length > 2;
+				const next = `${EPOCH}:${more ? page[page.length - 1].seq : seq}`;
+				const body = { changes: page, next, more };
+				if (!changes.hold) return Promise.resolve(Response.json(body));
+				return new Promise((resolve) => changeCalls.push(() => resolve(Response.json(body))));
+			}
 			if (path.startsWith('/api/views/') && path.endsWith('/sync')) {
 				syncCalls.push({ path, method: init?.method });
 				return sync();
@@ -123,7 +154,9 @@ function fixture(view: ViewId = 'inbox', options: { unreadFirst?: boolean } = {}
 			if (path.startsWith('/api/views/')) {
 				indexCalls.push(path);
 				return Promise.resolve(
-					new Response(encodeIdIndex(order), { headers: { [CURSOR_HEADER]: `${EPOCH}:${seq}` } })
+					new Response(encodeIdIndex(order), {
+						headers: { [CURSOR_HEADER]: indexCursor ?? `${EPOCH}:${seq}` }
+					})
 				);
 			}
 			if (path.startsWith('/api/threads?ids=')) {
@@ -195,6 +228,7 @@ function fixture(view: ViewId = 'inbox', options: { unreadFirst?: boolean } = {}
 	});
 	const send = (changes: Omit<ChangeDto, 'seq'>[]) => {
 		const page = changes.map((c) => ({ ...c, seq: ++seq }));
+		log.push(...page);
 		push({
 			type: 'changes',
 			id: `${EPOCH}:${seq}`,
@@ -211,12 +245,20 @@ function fixture(view: ViewId = 'inbox', options: { unreadFirst?: boolean } = {}
 		answerUnread: () => unreadCalls.splice(0).forEach((answer) => answer()),
 		unreadCount: () => unreadCount,
 		send,
+		/** Commits changes the stream never pushes. */
+		miss: (missed: Omit<ChangeDto, 'seq'>[]) =>
+			log.push(...missed.map((c) => ({ ...c, seq: ++seq }))),
+		changes,
+		/** Answers the held `/api/changes` requests. */
+		answerChanges: () => changeCalls.splice(0).forEach((answer) => answer()),
+		hub,
 		indexCalls,
 		syncCalls,
 		statusCalls: () => statusCalls,
 		setSync: (s: () => Promise<Response>) => (sync = s),
 		setLastError: (id: number, e: string | null) => (lastErrors[id] = e),
 		setOrder: (o: number[]) => (order = o),
+		setIndexCursor: (c: string | null) => (indexCursor = c),
 		setDate: (id: number, d: number) => dates.set(id, d),
 		ids: () => list.index.slice(0, list.count),
 		push: (e: ApiEvent) => push(e)
@@ -359,6 +401,159 @@ describe('ThreadList', () => {
 		f.push({ type: 'reset', data: { error: 'gone', message: 'reload' } });
 		await flush();
 		expect(f.ids()).toEqual([10]);
+	});
+});
+
+describe('ThreadList.resync', () => {
+	beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }));
+	afterEach(() => vi.useRealTimers());
+
+	it('catches up from its cursor through every page, without reloading the index', async () => {
+		const f = await ready();
+		f.setDate(60, 600);
+		f.miss([
+			upsert(60, 600, [INBOX]),
+			{ entity: 'thread', id: 10, op: { kind: 'delete' }, payload: null },
+			{ entity: 'thread', id: 20, op: { kind: 'delete' }, payload: null }
+		]);
+		f.list.resync();
+		await flush();
+		expect(f.changes.calls).toEqual([`${EPOCH}:10`, `${EPOCH}:12`]);
+		expect(f.ids()).toEqual([60, 50, 40, 30]);
+		expect(f.indexCalls).toHaveLength(1);
+		// The stream may push what the catch-up already applied: skipped.
+		f.push({
+			type: 'changes',
+			id: `${EPOCH}:13`,
+			data: {
+				changes: [{ seq: 13, entity: 'thread', id: 50, op: { kind: 'delete' }, payload: null }],
+				next: `${EPOCH}:13`,
+				more: false
+			}
+		});
+		expect(f.ids()).toEqual([60, 50, 40, 30]);
+	});
+
+	it('catches up once a load in flight when the stream opens has its cursor', async () => {
+		const f = fixture();
+		await f.nav.load();
+		f.hub.start(undefined);
+		f.list.attach();
+		const loading = f.list.load();
+		expect(f.indexCalls).toHaveLength(1);
+		f.miss([{ entity: 'thread', id: 40, op: { kind: 'delete' }, payload: null }]);
+		f.push({ type: 'open' });
+		expect(f.changes.calls).toEqual([]);
+		await loading;
+		await flush();
+		expect(f.changes.calls).toEqual([`${EPOCH}:10`]);
+		expect(f.ids()).toEqual([50, 30, 20, 10]);
+	});
+
+	it('waits for a load in flight, which may hold an index read before the stream opened', async () => {
+		const f = await ready();
+		const loading = f.list.load();
+		f.list.resync();
+		expect(f.changes.calls).toEqual([]);
+		await loading;
+		await flush();
+		expect(f.changes.calls).toEqual([`${EPOCH}:10`]);
+	});
+
+	it('refetches the index when the load it waited for brings no cursor', async () => {
+		const f = fixture();
+		await f.nav.load();
+		f.hub.start(undefined);
+		f.list.attach();
+		f.setIndexCursor('');
+		const loading = f.list.load();
+		f.push({ type: 'open' });
+		await loading;
+		await flush();
+		expect(f.changes.calls).toEqual([]);
+		expect(f.indexCalls).toHaveLength(1);
+		f.setIndexCursor(null);
+		await vi.advanceTimersByTimeAsync(REFETCH_DEBOUNCE_MS);
+		await flush();
+		expect(f.indexCalls).toHaveLength(2);
+	});
+
+	it('holds live pages during the catch-up, so a newer live change wins', async () => {
+		const f = await ready();
+		f.setDate(60, 600);
+		f.miss([upsert(60, 600, [INBOX])]);
+		f.changes.hold = true;
+		f.list.resync();
+		expect(f.changes.calls).toEqual([`${EPOCH}:10`]);
+		f.send([{ entity: 'thread', id: 60, op: { kind: 'delete' }, payload: null }]);
+		expect(f.ids()).toEqual([50, 40, 30, 20, 10]);
+		f.answerChanges();
+		await flush();
+		expect(f.ids()).toEqual([50, 40, 30, 20, 10]);
+		// After the catch-up, live pages apply at once again.
+		f.send([{ entity: 'thread', id: 30, op: { kind: 'delete' }, payload: null }]);
+		expect(f.ids()).toEqual([50, 40, 20, 10]);
+	});
+
+	it('drops a catch-up that a reset overtook', async () => {
+		const f = await ready();
+		f.setDate(60, 600);
+		f.miss([upsert(60, 600, [INBOX])]);
+		f.changes.hold = true;
+		f.list.resync();
+		f.setOrder([10]);
+		f.push({ type: 'reset', data: { error: 'gone', message: 'reload' } });
+		await flush();
+		f.answerChanges();
+		await flush();
+		expect(f.ids()).toEqual([10]);
+	});
+
+	it('applies live pages at once after a reset overtook the catch-up', async () => {
+		const f = await ready();
+		f.miss([{ entity: 'thread', id: 50, op: { kind: 'delete' }, payload: null }]);
+		f.changes.hold = true;
+		f.list.resync();
+		f.setOrder([20, 10]);
+		f.push({ type: 'reset', data: { error: 'gone', message: 'reload' } });
+		await flush();
+		expect(f.ids()).toEqual([20, 10]);
+		f.send([{ entity: 'thread', id: 20, op: { kind: 'delete' }, payload: null }]);
+		expect(f.ids()).toEqual([10]);
+		f.answerChanges();
+		await flush();
+		expect(f.ids()).toEqual([10]);
+	});
+
+	it('reloads the index when the catch-up fails', async () => {
+		const f = await ready();
+		f.changes.fail = true;
+		f.setOrder([10]);
+		f.list.resync();
+		await flush();
+		expect(f.indexCalls).toHaveLength(1);
+		await vi.advanceTimersByTimeAsync(REFETCH_DEBOUNCE_MS);
+		await flush();
+		expect(f.indexCalls).toHaveLength(2);
+		expect(f.ids()).toEqual([10]);
+	});
+
+	it('reloads when its cursor is gone', async () => {
+		const f = await ready();
+		f.changes.gone = true;
+		f.setOrder([10]);
+		f.list.resync();
+		await flush();
+		expect(f.indexCalls).toHaveLength(2);
+		expect(f.ids()).toEqual([10]);
+	});
+
+	it('does nothing once disposed', async () => {
+		const f = await ready();
+		f.list.dispose();
+		f.list.resync();
+		await flush();
+		expect(f.changes.calls).toEqual([]);
 	});
 });
 

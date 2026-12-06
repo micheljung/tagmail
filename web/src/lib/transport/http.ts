@@ -77,6 +77,9 @@ export class HttpTransport implements ApiTransport {
 			open = false;
 			source.close();
 		};
+		source.addEventListener('open', () => {
+			if (open) onEvent({ type: 'open' });
+		});
 		source.addEventListener('changes', (event: MessageEvent<string>) => {
 			if (!open) return;
 			onEvent({

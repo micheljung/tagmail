@@ -138,6 +138,9 @@ export class FolderJobs {
 			reset: async () => {
 				if (this.jobs.size > 0) await this.load(true);
 				return undefined;
+			},
+			resync: () => {
+				if (this.jobs.size > 0) void this.load(true);
 			}
 		});
 	}

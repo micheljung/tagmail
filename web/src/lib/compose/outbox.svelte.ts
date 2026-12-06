@@ -102,8 +102,14 @@ export class Outbox {
 		this.#notify.dismissKey(`send:${item.opId}`);
 	}
 
-	/** Unsent items from an earlier visit; failed ones show in the unsynced panel. */
-	load(): Promise<void> {
+	/**
+	 * Unsent items from an earlier visit; failed ones show in the unsynced panel.
+	 * `fresh`: a running fetch may predate the caller's need, so fetch again after it.
+	 */
+	load(fresh = false): Promise<void> {
+		if (fresh && this.#syncing) {
+			return this.#syncing.catch(() => undefined).then(() => this.load());
+		}
 		this.#syncing ??= this.#sync().finally(() => (this.#syncing = null));
 		return this.#syncing;
 	}

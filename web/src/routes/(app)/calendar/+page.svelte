@@ -111,6 +111,9 @@
 			reset() {
 				revision++;
 				return Promise.resolve(undefined);
+			},
+			resync() {
+				revision++;
 			}
 		});
 		const done = ops.onCalendarDone(() => revision++);

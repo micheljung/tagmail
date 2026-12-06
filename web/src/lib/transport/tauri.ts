@@ -61,7 +61,10 @@ export class TauriTransport implements ApiTransport {
 				await this.#listen<ChangesDto>('api:changes', (data) => {
 					if (open) onEvent({ type: 'changes', id: data.next, data });
 				}),
-				await this.#listen<ApiErrorDto>('api:reset', reset)
+				await this.#listen<ApiErrorDto>('api:reset', reset),
+				await this.#listen<null>('api:open', () => {
+					if (open) onEvent({ type: 'open' });
+				})
 			);
 			if (!open) return stop();
 			const query = since ? `?since=${encodeURIComponent(since)}` : '';

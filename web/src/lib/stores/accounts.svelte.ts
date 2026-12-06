@@ -72,7 +72,9 @@ export class AccountsStore {
 		return this.status.find((s) => s.id === id);
 	}
 
-	load(): Promise<void> {
+	/** `fresh`: a running fetch may predate the caller's need, so fetch again after it. */
+	load(fresh = false): Promise<void> {
+		if (fresh && this.#loading) return this.#loading.then(() => this.load());
 		this.#loading ??= this.#fetch().finally(() => (this.#loading = null));
 		return this.#loading;
 	}

@@ -141,5 +141,8 @@ hub.subscribe({
 	async reset() {
 		await outbox.load().catch(() => undefined);
 		return undefined;
+	},
+	resync() {
+		void outbox.load(true).catch(() => undefined);
 	}
 });

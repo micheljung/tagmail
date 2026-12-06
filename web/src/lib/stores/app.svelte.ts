@@ -55,6 +55,20 @@ export const ops: OpsStore = new OpsStore({
 	errorText
 });
 
+/**
+ * What a reset or a resync of the event stream reloads. A resync needs
+ * fetches that start after the stream opened, and settles the ops the server
+ * no longer lists.
+ */
+function reload(resync = false): Promise<unknown> {
+	return Promise.all([
+		nav.load(resync),
+		accounts.load(resync),
+		(resync ? ops.resync() : ops.load()).catch(() => undefined),
+		contacts.loaded || contacts.loading ? contacts.load(resync).catch(() => undefined) : undefined
+	]);
+}
+
 hub.subscribe({
 	changes(page) {
 		ops.changes(page);
@@ -82,13 +96,11 @@ hub.subscribe({
 		if (navChanged || accountChanges.length > 0) void nav.load();
 	},
 	async reset() {
-		await Promise.all([
-			nav.load(),
-			accounts.load(),
-			ops.load().catch(() => undefined),
-			contacts.loaded ? contacts.load().catch(() => undefined) : undefined
-		]);
+		await reload();
 		return undefined;
+	},
+	resync() {
+		void reload(true);
 	}
 });
 

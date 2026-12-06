@@ -45,17 +45,18 @@ describe('transport selection', () => {
 });
 
 describe('TauriTransport.events', () => {
-	it('starts the local stream after listening and maps changes and resets', async () => {
+	it('starts the local stream after listening and maps opens, changes and resets', async () => {
 		const { transport, fetch, emit, unlistened } = setup();
 		const events: ApiEvent[] = [];
 		transport.events('000000000000000a:3', (e) => events.push(e));
 		await flush();
 		expect(fetch.mock.calls[0][0]).toBe('/api/desktop/events/start?since=000000000000000a%3A3');
+		emit('api:open', null);
 		emit('api:changes', page);
-		expect(events).toEqual([{ type: 'changes', id: page.next, data: page }]);
+		expect(events).toEqual([{ type: 'open' }, { type: 'changes', id: page.next, data: page }]);
 		emit('api:reset', { error: 'gone', message: 'reload' });
-		expect(events[1]).toEqual({ type: 'reset', data: { error: 'gone', message: 'reload' } });
-		expect(unlistened.sort()).toEqual(['api:changes', 'api:reset']);
+		expect(events[2]).toEqual({ type: 'reset', data: { error: 'gone', message: 'reload' } });
+		expect(unlistened.sort()).toEqual(['api:changes', 'api:open', 'api:reset']);
 	});
 
 	it('stops delivering after unsubscribe', async () => {
@@ -64,6 +65,7 @@ describe('TauriTransport.events', () => {
 		const stop = transport.events(undefined, (e) => events.push(e));
 		await flush();
 		stop();
+		emit('api:open', null);
 		emit('api:changes', page);
 		expect(events).toEqual([]);
 		expect(handlers.size).toBe(0);

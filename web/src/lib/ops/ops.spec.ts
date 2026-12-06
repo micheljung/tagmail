@@ -398,6 +398,31 @@ describe('OpsStore', () => {
 			expect(store.unsynced).toEqual([]);
 		});
 
+		it('settles on resync the ops the server knew but lists no more, as their done event would', async () => {
+			const { store, mocks } = setup();
+			const done = vi.fn();
+			store.onCalendarDone(done);
+			const other = (opId: string, uid: string): OpDto => ({
+				...rsvp('pending'),
+				opId,
+				calendar: { ...calendar, uid }
+			});
+			store.track(rsvp('pending'));
+			store.track(other('cal-2', 'standup-2'));
+			const answers: ((ops: OpDto[]) => void)[] = [];
+			mocks.ops.mockImplementation(() => new Promise((resolve) => answers.push(resolve)));
+			const resync = store.resync();
+			// Tracked after the request went out: the lists cannot know it yet.
+			store.track(other('cal-3', 'standup-3'));
+			answers[0]([other('cal-2', 'standup-2')]);
+			answers[1]([]);
+			await resync;
+			expect(done).toHaveBeenCalledOnce();
+			expect((done.mock.calls[0] as [TrackedOp])[0].calendar?.uid).toBe('standup-1');
+			expect(store.calendarOp('standup-1')).toBeUndefined();
+			expect(store.unsynced.map((o) => o.opId)).toEqual(['cal-2', 'cal-3']);
+		});
+
 		it('tells listeners about an op that finished before its answer arrived', () => {
 			const { store } = setup();
 			const done = vi.fn();
@@ -481,6 +506,19 @@ describe('OpsStore', () => {
 		await store.load();
 		expect(store.unsynced).toMatchObject([{ opId: 'srv-1', status: 'failed', serverKnown: true }]);
 		expect(inbox.ids).toEqual([1, 2, 3, 4]);
+	});
+
+	it('keeps an op still being sent on resync, and settles an acknowledged one the server dropped', async () => {
+		const { store, posted, inbox } = setup();
+		store.run({ kind: 'archive', threadIds: [2] }, { view: 'inbox' });
+		await store.resync();
+		expect(store.unsynced).toMatchObject([{ status: 'sending' }]);
+		posted[0].resolve(dto(posted[0].request, 'pending'));
+		await flush();
+		expect(store.unsynced).toMatchObject([{ status: 'pending' }]);
+		await store.resync();
+		expect(store.unsynced).toEqual([]);
+		expect(inbox.ids).toEqual([1, 3, 4]);
 	});
 
 	it('lists the applied read and unread intents, oldest first', async () => {

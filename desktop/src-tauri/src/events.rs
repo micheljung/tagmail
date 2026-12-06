@@ -16,6 +16,8 @@ use crate::backend::Backend;
 
 pub const CHANGES: &str = "api:changes";
 pub const RESET: &str = "api:reset";
+/// The session is open: every later change is emitted.
+pub const OPEN: &str = "api:open";
 
 pub trait Emit: Send + Sync + 'static {
     fn emit(&self, event: &str, payload: Value);
@@ -91,6 +93,7 @@ pub async fn run<B: Backend>(backend: Arc<B>, mut starts: Starts, emit: impl Emi
                     continue;
                 }
             };
+        emit.emit(OPEN, Value::Null);
         loop {
             tokio::select! {
                 event = session.next() => match event {
@@ -195,6 +198,7 @@ mod tests {
         let before = append(local, 1).await;
         control.start(Some(before));
         append(local, 2).await;
+        assert_eq!(next(&mut rx).await, (OPEN.to_owned(), Value::Null));
         let (name, payload) = next(&mut rx).await;
         assert_eq!(name, CHANGES);
         assert_eq!(ids(&payload), [2]);
@@ -203,6 +207,7 @@ mod tests {
             epoch: before.epoch,
             seq: 0,
         }));
+        assert_eq!(next(&mut rx).await.0, OPEN);
         let (_, replay) = next(&mut rx).await;
         assert_eq!(ids(&replay), [1, 2]);
 
@@ -213,5 +218,13 @@ mod tests {
         let (name, payload) = next(&mut rx).await;
         assert_eq!(name, RESET);
         assert_eq!(payload["error"], "gone");
+
+        // Without a cursor the session starts at the head: open first, then what follows.
+        control.start(None);
+        assert_eq!(next(&mut rx).await.0, OPEN);
+        append(local, 3).await;
+        let (name, payload) = next(&mut rx).await;
+        assert_eq!(name, CHANGES);
+        assert_eq!(ids(&payload), [3]);
     }
 }

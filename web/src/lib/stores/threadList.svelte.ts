@@ -126,6 +126,14 @@ export class ThreadList implements ChangeListener, OpList {
 	#refreshTimer: ReturnType<typeof setTimeout> | null = null;
 	/** Set by `#apply` when a change asks for a reload (not by the window loader). */
 	#changeRefetch = false;
+	/** A resync waits for the loads and the catch-up in flight: they may predate the stream. */
+	#resyncPending = false;
+	#loads = 0;
+	/** Bumped by `reset`, so a catch-up from the old index stops. */
+	#generation = 0;
+	/** Live pages held while a catch-up runs, replayed after it; `null` when none runs. */
+	#buffered: ChangesDto[] | null = null;
+	#catchUpAbort: AbortController | null = null;
 
 	/** Date-ordered ids: what the view index holds, patched live. */
 	#base = new ThreadIndex();
@@ -210,6 +218,7 @@ export class ThreadList implements ChangeListener, OpList {
 	async load(): Promise<string | undefined> {
 		if (!this.#loadedOnce) this.status = 'loading';
 		const unread = this.#unreadView ? this.#fetchUnread() : null;
+		this.#loads++;
 		try {
 			const [{ ids, cursor, partial }, fetched] = await Promise.all([
 				this.#api.viewIndex(this.view),
@@ -232,12 +241,16 @@ export class ThreadList implements ChangeListener, OpList {
 			this.error = message(e);
 			if (!this.#loadedOnce) this.status = 'error';
 			return undefined;
+		} finally {
+			this.#loads--;
+			this.#resyncWhenIdle();
 		}
 	}
 
 	dispose(): void {
 		this.#disposed = true;
 		this.#unsubscribe();
+		this.#catchUpAbort?.abort();
 		if (this.#refetchTimer) clearTimeout(this.#refetchTimer);
 		if (this.#unreadTimer) clearTimeout(this.#unreadTimer);
 		this.#stopFocusWatch?.();
@@ -528,6 +541,11 @@ export class ThreadList implements ChangeListener, OpList {
 	}
 
 	changes(page: ChangesDto): void {
+		if (this.#buffered) this.#buffered.push(page);
+		else this.#take(page);
+	}
+
+	#take(page: ChangesDto): void {
 		const next = parseCursor(page.next);
 		let touched = false;
 		this.#changeRefetch = false;
@@ -549,7 +567,69 @@ export class ThreadList implements ChangeListener, OpList {
 		this.releaseHeld();
 		this.rows.clear();
 		this.#cursor = null;
+		this.#generation++;
+		// The reload supersedes a running catch-up and what it buffered.
+		this.#catchUpAbort?.abort();
+		this.#catchUpAbort = null;
+		this.#buffered = null;
 		return this.load();
+	}
+
+	/** Replays the changes after the index's cursor; the 100k index is not reloaded. */
+	resync(): void {
+		this.#resyncPending = true;
+		this.#resyncWhenIdle();
+	}
+
+	#resyncWhenIdle(): void {
+		if (!this.#resyncPending || this.#loads > 0 || this.#buffered || this.#disposed) return;
+		this.#resyncPending = false;
+		if (this.#cursor) void this.#catchUp(this.#cursor);
+		else this.scheduleRefetch();
+	}
+
+	async #catchUp(from: Cursor): Promise<void> {
+		const generation = this.#generation;
+		const abort = new AbortController();
+		this.#catchUpAbort = abort;
+		this.#buffered = [];
+		const current = () =>
+			!abort.signal.aborted &&
+			generation === this.#generation &&
+			this.#cursor?.epoch === from.epoch;
+		let since = `${from.epoch}:${from.seq}`;
+		let gone = false;
+		let failed = false;
+		try {
+			for (;;) {
+				const page = await this.#api.changes(since, abort.signal);
+				if (!current()) return;
+				this.#take(page);
+				const next = parseCursor(page.next);
+				const at = this.#cursor;
+				if (next && at && next.epoch === at.epoch && next.seq > at.seq) this.#cursor = next;
+				if (!page.more || page.next === since) return;
+				since = page.next;
+			}
+		} catch (e) {
+			gone = current() && e instanceof ApiError && e.status === 410;
+			failed = !gone && current();
+		} finally {
+			// A reset took over: it dropped the buffer and resyncs after its load.
+			if (this.#catchUpAbort === abort) {
+				const pages = this.#buffered ?? [];
+				this.#buffered = null;
+				this.#catchUpAbort = null;
+				if (gone) void this.reset();
+				else if (!this.#disposed) {
+					// Their changes up to the new cursor are in already: `changes` skips them.
+					for (const page of pages) this.changes(page);
+					// The missed changes are still missing: reload the index instead.
+					if (failed) this.scheduleRefetch();
+					this.#resyncWhenIdle();
+				}
+			}
+		}
 	}
 
 	#member(payload: ThreadPayload): boolean | undefined {

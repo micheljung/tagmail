@@ -52,6 +52,18 @@ describe('AccountsStore', () => {
 	beforeEach(() => vi.useFakeTimers());
 	afterEach(() => vi.useRealTimers());
 
+	it('joins a running load, or fetches again after it when asked for fresh data', async () => {
+		const server = { status: [status(1)] };
+		const { accounts, calls } = store(server);
+		const first = accounts.load();
+		void accounts.load();
+		server.status = [status(1), status(2)];
+		const fresh = accounts.load(true);
+		await Promise.all([first, fresh]);
+		expect(statusCalls(calls)).toBe(2);
+		expect(accounts.status.map((s) => s.id)).toEqual([1, 2]);
+	});
+
 	it('lists only the accounts whose sign-in failed', async () => {
 		const server = {
 			status: [
