@@ -772,9 +772,9 @@ async fn imports_queue_creates_and_updates() {
 
     let file = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:New Person\r\n\
         EMAIL:new@example.com\r\nEND:VCARD\r\n\
-        BEGIN:VCARD\r\nVERSION:4.0\r\nUID:dup\r\nFN:New Again\r\n\
+        BEGIN:VCARD\r\nVERSION:4.0\r\nUID:dup\r\nFN:new  person\r\n\
         EMAIL:NEW@example.com\r\nTEL:+1\r\nEND:VCARD\r\n\
-        BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Grace by mail\r\n\
+        BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Grace Hopper\r\nTITLE:Admiral\r\n\
         EMAIL:hopper@new.example\r\nEMAIL:GRACE@example.com\r\nEND:VCARD\r\n\
         BEGIN:VCARD\r\nVERSION:4.0\r\nEMAIL:not-an-email\r\nEND:VCARD\r\n";
     assert_eq!(
@@ -782,7 +782,7 @@ async fn imports_queue_creates_and_updates() {
         json!({"created": 1, "updated": 2, "skipped": 1, "queued": 2})
     );
     let list = get(&f.api, "/api/contacts").await;
-    assert_eq!(names(&list), ["Grace by mail", "New Again"]);
+    assert_eq!(names(&list), ["Grace Hopper", "new  person"]);
     let grace = get(&f.api, &format!("/api/contacts/{id}")).await;
     assert_eq!(grace["syncState"], "pending");
     assert_eq!(
@@ -821,6 +821,58 @@ async fn imports_queue_creates_and_updates() {
     )
     .await;
     assert_eq!(resp.status, 422);
+}
+
+#[cfg(feature = "contacts")]
+#[tokio::test]
+async fn imports_do_not_merge_a_different_person_at_a_shared_address() {
+    let f = configured().await;
+    let id = server_card(&f.store, &format!("{BOOK}srv-1.vcf"), GRACE).await;
+    let import = |vcf: &str| {
+        call(
+            &f.api,
+            Method::Post,
+            "/api/contacts/import",
+            json!({"vcf": vcf}),
+        )
+    };
+    // John shares Grace's address: a new contact, Grace stays as she is.
+    let john = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:john-1\r\nFN:John Doe\r\n\
+        EMAIL:grace@example.com\r\nTEL:+41 22\r\nEND:VCARD\r\n";
+    let resp = import(john).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(
+        json_of(&resp),
+        json!({"created": 1, "updated": 0, "skipped": 0, "queued": 1})
+    );
+    let grace = get(&f.api, &format!("/api/contacts/{id}")).await;
+    assert_eq!(grace["syncState"], "synced");
+    assert_eq!(grace["name"], "Grace Hopper");
+    assert_eq!(grace["phones"], json!([]));
+    let list = get(&f.api, "/api/contacts").await;
+    assert_eq!(names(&list), ["Grace Hopper", "John Doe"]);
+
+    // Grace herself, by email and name: merged, her phones added to.
+    let grace_again = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:grace hopper\r\n\
+        EMAIL:GRACE@example.com\r\nTEL:+1 555\r\nEND:VCARD\r\n";
+    let resp = import(grace_again).await;
+    assert_eq!(
+        json_of(&resp),
+        json!({"created": 0, "updated": 1, "skipped": 0, "queued": 1})
+    );
+    let grace = get(&f.api, &format!("/api/contacts/{id}")).await;
+    assert_eq!(grace["syncState"], "pending");
+    assert_eq!(grace["phones"], json!([{"value": "+1 555", "label": null}]));
+
+    // Two people at one address in the same file stay two contacts.
+    let family = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ann Roe\r\n\
+        EMAIL:home@roe.example\r\nEND:VCARD\r\n\
+        BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Bob Roe\r\n\
+        EMAIL:HOME@roe.example\r\nEND:VCARD\r\n";
+    assert_eq!(
+        json_of(&import(family).await),
+        json!({"created": 2, "updated": 0, "skipped": 0, "queued": 2})
+    );
 }
 
 #[cfg(feature = "contacts")]
