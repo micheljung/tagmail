@@ -1267,7 +1267,9 @@ impl Exec<'_> {
 
     /// dav's MOVE already falls back to PUT + DELETE. A run after a failed
     /// one first checks the destination, so a copy left by a DELETE that
-    /// failed is finished rather than moved again.
+    /// failed is finished rather than moved again: only if the copy is the
+    /// source as the user saw it, else the source is kept and the server
+    /// wins.
     async fn move_op(&mut self, op: &mut CalOp) -> Outcome {
         let (Some(from), Some(dest)) = (
             op.href.as_deref().and_then(|h| self.home.join(h).ok()),
@@ -1283,14 +1285,25 @@ impl Exec<'_> {
         if let Ok(mut segments) = to.path_segments_mut() {
             segments.pop_if_empty().push(&name);
         }
-        if op.attempts > 0 && self.dav.get(&to).await.is_ok() {
-            return match self.dav.delete(&from, None, false).await {
+        if op.attempts > 0
+            && let Ok(copy) = self.dav.get(&to).await
+        {
+            match self.dav.get(&from).await {
+                Ok(source) if !same_object(&source.data, &copy.data) => {
+                    return self.server_won(&from).await;
+                }
+                Ok(_) | Err(DavError::NotFound { .. }) => {}
+                Err(e) => return failure(e),
+            }
+            return match self.dav.delete(&from, op.if_match.as_deref(), false).await {
                 Ok(()) | Err(DavError::NotFound { .. }) => {
                     self.refresh(&from).await;
                     self.refresh(&to).await;
                     op.href = Some(href(&to));
+                    op.calendar_href = op.dest_href.clone();
                     Outcome::Done
                 }
+                Err(DavError::PreconditionFailed) => self.server_won(&from).await,
                 Err(e) => failure(e),
             };
         }

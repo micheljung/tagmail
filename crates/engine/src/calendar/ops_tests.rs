@@ -2142,6 +2142,112 @@ async fn a_rerun_over_a_changed_copy_is_not_done() {
     f.engine.shutdown().await;
 }
 
+const MOVED: &str = "/home/other/meet.ics";
+
+/// Queues a move of [`MEET`] (seen with ETag `"before"`) to `OTHER` whose
+/// first MOVE answers 503; `between` then changes the server before the
+/// op runs again.
+async fn retried_move(f: &Fixture, op_id: &str, between: impl FnOnce(&Fixture)) {
+    f.engine.shutdown().await;
+    f.connector.dav.put(
+        "meet.ics",
+        "\"before\"",
+        &vevent(0, "20261101T120000Z", "ACCEPTED", None),
+    );
+    let mut op = CalOp::new(op_id.into(), ACCOUNT, CalOpKind::Move, UID.into());
+    op.calendar_href = Some(WORK.into());
+    op.href = Some(MEET.into());
+    op.dest_href = Some(super::fake::OTHER.into());
+    op.if_match = Some("\"before\"".into());
+    f.stores
+        .config
+        .write(move |tx| Ok(executor::insert(tx, &op)?))
+        .await
+        .unwrap();
+    f.connector.dav.fail_next(
+        "move",
+        DavError::Status {
+            status: 503,
+            url: url(MEET),
+        },
+    );
+    run_due(f).await;
+    assert_eq!(op_state(f, op_id).await, "pending", "a 503 is retried");
+    between(f);
+    let id = op_id.to_owned();
+    f.stores
+        .config
+        .write(move |tx| Ok(tx.execute("UPDATE cal_op SET next_at = 0 WHERE op_id = ?1", [id])?))
+        .await
+        .unwrap();
+    run_due(f).await;
+}
+
+#[tokio::test]
+async fn a_retried_move_keeps_a_source_changed_since() {
+    let original = vevent(0, "20261101T120000Z", "ACCEPTED", None);
+    let edited = original.replace("Review", "Edited elsewhere");
+    for (op_id, at_destination, source) in [
+        // A copy of the old source landed; the source was then edited.
+        ("m-1", original.clone(), edited.clone()),
+        // Something else holds the destination name.
+        (
+            "m-2",
+            original.replace(UID, "someone-else"),
+            original.clone(),
+        ),
+    ] {
+        let f = fixture(Scheduling::default()).await;
+        retried_move(&f, op_id, |f| {
+            f.connector
+                .dav
+                .put_in(super::fake::OTHER, "meet.ics", "\"copy\"", &at_destination);
+            if source != original {
+                f.connector.dav.put("meet.ics", "\"edited\"", &source);
+            }
+        })
+        .await;
+        assert_eq!(
+            f.connector.dav.resource(MEET).map(|(_, d)| d),
+            Some(source),
+            "{op_id}: the source is kept"
+        );
+        assert_eq!(op_state(&f, op_id).await, "failed", "{op_id}");
+        assert_eq!(
+            f.op(op_id).await.calendar.unwrap().conflict,
+            Some(CalConflictDto::ServerWon),
+            "{op_id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_retried_move_finishes_an_unchanged_source() {
+    let f = fixture(Scheduling::default()).await;
+    retried_move(&f, "m-3", |f| {
+        let (_, data) = f.connector.dav.resource(MEET).unwrap();
+        f.connector
+            .dav
+            .put_in(super::fake::OTHER, "meet.ics", "\"copy\"", &data);
+    })
+    .await;
+    assert_eq!(op_state(&f, "m-3").await, "done");
+    assert!(
+        f.connector.dav.resource(MEET).is_none(),
+        "the source is gone"
+    );
+    assert!(f.connector.dav.resource(MOVED).is_some());
+    let op = f
+        .stores
+        .config
+        .read(|c| Ok(executor::load_one(c, "m-3")?))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(op.href.as_deref(), Some(MOVED));
+    assert_eq!(op.calendar_href.as_deref(), Some(super::fake::OTHER));
+}
+
 #[tokio::test]
 async fn cancelling_one_invitation_of_an_edit_cancels_both() {
     let f = fixture(Scheduling::default()).await;
