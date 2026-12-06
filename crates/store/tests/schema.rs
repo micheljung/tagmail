@@ -1048,7 +1048,7 @@ async fn folder_jobs_go_with_their_account() {
 
 #[test]
 fn schema_constants_count_the_migrations() {
-    assert_eq!((CONFIG_SCHEMA, CACHE_SCHEMA), (17, 9));
+    assert_eq!((CONFIG_SCHEMA, CACHE_SCHEMA), (18, 9));
 }
 
 #[tokio::test]
@@ -1142,6 +1142,81 @@ async fn config_v17_adds_the_unknown_outbox_state() {
         .await
         .unwrap();
     assert_eq!(id, 10, "ids of removed items are not reused");
+    integrity(&db).await;
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn config_v18_keeps_op_seen_and_adds_the_cancelled_send_kind() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("config.db");
+    {
+        let conn = open_raw(&path);
+        for sql in [
+            include_str!("../migrations/config/V1__init.sql"),
+            include_str!("../migrations/config/V2__image_sender.sql"),
+            include_str!("../migrations/config/V3__compose.sql"),
+            include_str!("../migrations/config/V4__outbox_file.sql"),
+            include_str!("../migrations/config/V5__multi_account.sql"),
+            include_str!("../migrations/config/V6__default_identity.sql"),
+            include_str!("../migrations/config/V7__draft_client_id.sql"),
+            include_str!("../migrations/config/V8__push_subscription.sql"),
+            include_str!("../migrations/config/V9__caldav.sql"),
+            include_str!("../migrations/config/V10__cal_op.sql"),
+            include_str!("../migrations/config/V11__cal_op_dtstamp.sql"),
+            include_str!("../migrations/config/V12__oauth.sql"),
+            include_str!("../migrations/config/V13__personal_namespace.sql"),
+            include_str!("../migrations/config/V14__folder_job.sql"),
+            include_str!("../migrations/config/V15__contacts.sql"),
+            include_str!("../migrations/config/V16__carddav.sql"),
+            include_str!("../migrations/config/V17__outbox_unknown.sql"),
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 17).unwrap();
+        conn.execute_batch(
+            "INSERT INTO op_seen (op_id, account_id, kind, seen_at) VALUES \
+             ('m1', 1, 'mail', 7), ('c1', 1, 'cal', 8), ('k1', 2, 'contact', 9);",
+        )
+        .unwrap();
+    }
+    let db = ConfigDb::open(&path).unwrap();
+    assert_eq!(user_version(&db).await, CONFIG_SCHEMA);
+    let seen = db
+        .read(|c| {
+            let mut stmt =
+                c.prepare("SELECT op_id, account_id, kind, seen_at FROM op_seen ORDER BY op_id")?;
+            Ok(stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        seen,
+        [
+            ("c1".to_owned(), 1, "cal".to_owned(), 8),
+            ("k1".to_owned(), 2, "contact".to_owned(), 9),
+            ("m1".to_owned(), 1, "mail".to_owned(), 7),
+        ]
+    );
+    let insert = |kind: &'static str| {
+        db.write(move |c| {
+            Ok(c.execute(
+                "INSERT INTO op_seen (op_id, account_id, kind) VALUES (?1, 1, ?1)",
+                [kind],
+            )?)
+        })
+    };
+    insert("send_cancelled").await.unwrap();
+    assert!(insert("other").await.is_err(), "unknown kind accepted");
     integrity(&db).await;
     db.close().await.unwrap();
 }

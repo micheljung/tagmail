@@ -20,6 +20,7 @@ use tagmail_store::{ChangeOp, Changes, ConfigDb, Entity, MasterKey, Vault};
 use tempfile::TempDir;
 use tokio::time::Instant;
 
+use crate::compose::SEND_WAS_CANCELLED;
 use crate::fake::{FakeConnector, FakeMsg, FakeTokens, Shared, lock, server};
 use crate::smtp::{BeforeData, SmtpAuth, SmtpError, SmtpSender, SmtpServer};
 use crate::supervisor::{Engine, EngineConfig, Stores};
@@ -847,8 +848,23 @@ async fn failures_show_in_the_outbox_and_can_be_retried_or_cancelled() {
         .await
         .unwrap();
     assert!(!editable.queued);
-    let out = f.engine.send("op-f".to_owned(), draft.id).await.unwrap();
-    assert!(out.created, "a cancelled op id may be sent again");
+    // B5: a replica replaying the cancelled op id must not send the draft.
+    let replay = f.engine.send("op-f".to_owned(), draft.id).await;
+    assert!(
+        matches!(&replay, Err(ComposeError::Conflict(m)) if m == SEND_WAS_CANCELLED),
+        "{replay:?}"
+    );
+    assert!(f.engine.outbox().await.unwrap().is_empty());
+    assert!(!f.engine.draft(draft.id).await.unwrap().queued);
+    // The tombstone outlives the op_seen retention.
+    f.config
+        .write(|tx| Ok(tx.execute("UPDATE op_seen SET seen_at = 0", [])?))
+        .await
+        .unwrap();
+    f.engine.restore_overlays().await.unwrap();
+    assert!(f.engine.send("op-f".to_owned(), draft.id).await.is_err());
+    let out = f.engine.send("op-f2".to_owned(), draft.id).await.unwrap();
+    assert!(out.created, "a new op id sends the draft");
     eventually("sent", || f.settled()).await;
     assert_eq!(f.smtp.sent().len(), 1);
     assert_eq!(f.messages("Sent").len(), 1);
