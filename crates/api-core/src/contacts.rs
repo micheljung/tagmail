@@ -460,31 +460,55 @@ fn shown_input(contact: &ContactDto) -> ContactInput {
     }
 }
 
-/// The stored emails, then the card's that are new (compared
-/// case-insensitively), at most [`MAX_FIELDS`]: an import never loses an
-/// address the contact had.
-fn merged_emails(card: Vec<ContactFieldDto>, stored: &[ContactFieldDto]) -> Vec<ContactFieldDto> {
-    let mut seen: HashSet<String> = stored.iter().map(|e| e.value.to_lowercase()).collect();
-    let mut emails = stored.to_vec();
-    for email in card {
-        if emails.len() >= MAX_FIELDS {
+/// The stored entries, then the card's that are new (compared by `key`), at
+/// most [`MAX_FIELDS`]: an import never loses an entry the contact had.
+fn merged_fields(
+    card: Vec<ContactFieldDto>,
+    stored: &[ContactFieldDto],
+    key: fn(&str) -> String,
+) -> Vec<ContactFieldDto> {
+    let mut seen: HashSet<String> = stored.iter().map(|f| key(&f.value)).collect();
+    let mut fields = stored.to_vec();
+    for field in card {
+        if fields.len() >= MAX_FIELDS {
             break;
         }
-        if seen.insert(email.value.to_lowercase()) {
-            emails.push(email);
+        if seen.insert(key(&field.value)) {
+            fields.push(field);
         }
     }
-    emails
+    fields
+}
+
+/// An email compared case-insensitively.
+fn email_key(value: &str) -> String {
+    value.to_lowercase()
+}
+
+/// A phone number compared by its digits, letters and `+` only, so that
+/// `+41 22 1` and `+41221` are the same number.
+fn phone_key(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '+')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Text compared case-insensitively with whitespace collapsed.
+fn text_key(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 /// An imported card over a stored contact: what the card has replaces the
-/// stored value, except that emails are added to the stored ones; what it
-/// lacks stays, and so do `favorite` and the UID.
+/// stored text value; emails, phones and addresses are added to the stored
+/// ones; what it lacks stays, and so do `favorite` and the UID.
 fn merged(card: ContactInput, stored: &ContactInput) -> ContactInput {
     let text = |new: Option<String>, old: &Option<String>| new.or_else(|| old.clone());
-    let list = |new: Vec<ContactFieldDto>, old: &Vec<ContactFieldDto>| {
-        if new.is_empty() { old.clone() } else { new }
-    };
     ContactInput {
         uid: stored.uid.clone(),
         display_name: text(card.display_name, &stored.display_name),
@@ -495,14 +519,19 @@ fn merged(card: ContactInput, stored: &ContactInput) -> ContactInput {
         notes: text(card.notes, &stored.notes),
         birthday: text(card.birthday, &stored.birthday),
         favorite: stored.favorite,
-        emails: merged_emails(card.emails, &stored.emails),
-        phones: list(card.phones, &stored.phones),
-        addresses: list(card.addresses, &stored.addresses),
+        emails: merged_fields(card.emails, &stored.emails, email_key),
+        phones: merged_fields(card.phones, &stored.phones, phone_key),
+        addresses: merged_fields(card.addresses, &stored.addresses, text_key),
     }
 }
 
 /// Whether `contact` is the one an imported `card` updates: the same UID,
-/// else a shared email.
+/// else a shared email and names that agree, so that a card for John at a
+/// shared family address does not overwrite Jane.
+fn same_person(card: &ContactInput, contact: &ContactInput) -> bool {
+    same_uid(card, contact) || (shares_email(card, contact) && names_agree(card, contact))
+}
+
 fn same_uid(card: &ContactInput, contact: &ContactInput) -> bool {
     card.uid.is_some() && card.uid == contact.uid
 }
@@ -514,6 +543,30 @@ fn shares_email(card: &ContactInput, contact: &ContactInput) -> bool {
             .iter()
             .any(|c| c.value.eq_ignore_ascii_case(&e.value))
     })
+}
+
+/// The names a contact goes by, normalized: the display name, the given and
+/// family name in both orders, else the organization.
+fn name_keys(contact: &ContactInput) -> Vec<String> {
+    let given = contact.given.as_deref().unwrap_or_default();
+    let family = contact.family.as_deref().unwrap_or_default();
+    let mut keys = vec![
+        text_key(contact.display_name.as_deref().unwrap_or_default()),
+        text_key(&format!("{given} {family}")),
+        text_key(&format!("{family} {given}")),
+    ];
+    if keys.iter().all(String::is_empty) {
+        keys.push(text_key(contact.org.as_deref().unwrap_or_default()));
+    }
+    keys.retain(|k| !k.is_empty());
+    keys
+}
+
+/// Whether two contacts that share an email are the same person by name: a
+/// side without a name agrees with any, else one name must match.
+fn names_agree(card: &ContactInput, contact: &ContactInput) -> bool {
+    let (ours, theirs) = (name_keys(card), name_keys(contact));
+    ours.is_empty() || theirs.is_empty() || ours.iter().any(|k| theirs.contains(k))
 }
 
 /// `n` random bytes as lower-case hex.
@@ -952,9 +1005,7 @@ impl<S: Store> Api<S> {
         let mut updates: Vec<(i64, ContactInput, ContactInput)> = Vec::new();
         let mut creates: Vec<ContactInput> = Vec::new();
         for card in inputs {
-            let pending = creates
-                .iter()
-                .position(|c| same_uid(&card, c) || shares_email(&card, c));
+            let pending = creates.iter().position(|c| same_person(&card, c));
             if let Some(i) = pending {
                 let now = merged(card, &creates[i]);
                 if now == creates[i] {
@@ -968,7 +1019,7 @@ impl<S: Store> Api<S> {
             let stored = cached
                 .iter()
                 .find(|(_, c)| same_uid(&card, c))
-                .or_else(|| cached.iter().find(|(_, c)| shares_email(&card, c)));
+                .or_else(|| cached.iter().find(|(_, c)| same_person(&card, c)));
             match stored {
                 Some((id, stored)) => {
                     let at = match updates.iter().position(|(u, _, _)| u == id) {
@@ -1472,6 +1523,62 @@ mod tests {
             now.emails,
             [field("ada@example.com"), field("lovelace@example.com")]
         );
+    }
+
+    #[test]
+    fn imports_match_by_email_only_when_the_names_agree() {
+        let jane = shown_input(&dto(1, "Jane Doe", &["home@doe.example"]));
+        let card = |uid: Option<&str>, name: Option<&str>| ContactInput {
+            uid: uid.map(str::to_owned),
+            display_name: name.map(str::to_owned),
+            emails: vec![field("HOME@doe.example")],
+            ..ContactInput::default()
+        };
+        assert!(
+            !same_person(&card(Some("john-1"), Some("John Doe")), &jane),
+            "a different person at a shared address"
+        );
+        assert!(same_person(&card(None, Some(" jane   DOE ")), &jane));
+        assert!(
+            same_person(&card(None, None), &jane),
+            "a card without a name"
+        );
+        assert!(
+            same_person(&card(Some("uid-1"), Some("John Doe")), &jane),
+            "the same UID wins over the name"
+        );
+        let by_parts = ContactInput {
+            given: Some("Jane".to_owned()),
+            family: Some("Doe".to_owned()),
+            ..card(None, None)
+        };
+        assert!(same_person(&by_parts, &jane), "given and family name");
+        let other_mail = ContactInput {
+            emails: vec![field("jane@work.example")],
+            ..card(None, Some("Jane Doe"))
+        };
+        assert!(!same_person(&other_mail, &jane), "no shared email");
+    }
+
+    #[test]
+    fn imports_add_phones_and_addresses_to_the_stored_ones() {
+        let mut stored = shown_input(&dto(1, "Ada", &["ada@example.com"]));
+        stored.phones = vec![field("+41 11"), field("+44 1")];
+        stored.addresses = vec![field("1 Main St")];
+        let card = ContactInput {
+            display_name: Some("Ada".to_owned()),
+            emails: vec![field("ada@example.com")],
+            phones: vec![field("+4111"), field("+41 22")],
+            addresses: vec![field("1  main st"), field("2 Side Rd")],
+            ..ContactInput::default()
+        };
+        let now = merged(card, &stored);
+        assert_eq!(
+            now.phones,
+            [field("+41 11"), field("+44 1"), field("+41 22")],
+            "stored phones stay, new ones are appended"
+        );
+        assert_eq!(now.addresses, [field("1 Main St"), field("2 Side Rd")]);
     }
 
     #[test]

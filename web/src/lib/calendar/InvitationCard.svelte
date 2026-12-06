@@ -7,6 +7,7 @@
 	import {
 		ATTENDEE_COLLAPSE_LIMIT,
 		eventWhen,
+		importConfirmation,
 		isHttpUrl,
 		linkify,
 		recurrenceSummary,
@@ -107,7 +108,8 @@
 		return {
 			opId,
 			messageId: String(messageId),
-			...(explicit ? { accountId: explicit.accountId, calendarHref: explicit.href } : {})
+			...(explicit ? { accountId: explicit.accountId, calendarHref: explicit.href } : {}),
+			...(invitation ? importConfirmation(invitation) : {})
 		};
 	}
 
@@ -127,8 +129,9 @@
 
 	const allowance = () => (invitation?.organizerChanged ? { allowOrganizerChange: true } : {});
 
-	function confirmed(label: string, run: () => void): void {
-		if (invitation?.organizerChanged) takeover = { label, run };
+	/** Runs `run` once the owner confirmed it, when there is something to ask. */
+	function confirmed(label: string, run: () => void, replacing = false): void {
+		if (invitation?.organizerChanged || replacing) takeover = { label, run };
 		else run();
 	}
 
@@ -158,7 +161,14 @@
 		});
 	}
 
-	const addToCalendar = () => void submit((opId) => api.importInvitation(importRequest(opId)));
+	const addToCalendar = () =>
+		confirmed(
+			'Add to calendar',
+			() => {
+				void submit((opId) => api.importInvitation(importRequest(opId)));
+			},
+			!!invitation?.stored
+		);
 
 	const updateCalendar = () =>
 		confirmed('Update calendar', () => {
@@ -406,11 +416,19 @@
 	aria-labelledby={takeoverTitle}
 	onclose={() => (takeover = null)}
 >
-	<h2 id={takeoverTitle}>Continue with a different organizer?</h2>
-	<p>
-		This update names {invitation?.events[0]?.organizer?.email ?? 'another organizer'} as the organizer,
-		not the one your calendar has. Only continue if you trust this sender.
-	</p>
+	{#if invitation?.organizerChanged}
+		<h2 id={takeoverTitle}>Continue with a different organizer?</h2>
+		<p>
+			This update names {invitation.events[0]?.organizer?.email ?? 'another organizer'} as the organizer,
+			not the one your calendar has. Only continue if you trust this sender.
+		</p>
+	{:else}
+		<h2 id={takeoverTitle}>Replace the event in your calendar?</h2>
+		<p>
+			Your calendar already has this event. Adding it replaces the event's details with the ones in
+			this message. Only continue if you trust this sender.
+		</p>
+	{/if}
 	<div class="dialog-actions">
 		<button class="btn" type="button" onclick={() => (takeover = null)}>Cancel</button>
 		<button class="btn primary" type="button" onclick={proceed}>{takeover?.label}</button>

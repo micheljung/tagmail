@@ -342,3 +342,96 @@ async fn pairing_and_unpairing_wait_for_the_old_replica_to_stop() {
     assert_eq!(unpaired.status(), 204);
     assert!(second.upgrade().is_none(), "the second replica still runs");
 }
+
+fn stored_token(env: &Env) -> String {
+    std::fs::read_to_string(env.desktop.path().join("device-token"))
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+/// The status `GET /api/accounts` answers with the device `token`.
+async fn accounts_with(owner: &common::Owner, token: &str) -> u16 {
+    reqwest::Client::new()
+        .get(format!("{}/api/accounts", owner.url()))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn unpairing_revokes_the_device_token_on_the_server() {
+    let env = Env::new();
+    let owner = env.start().await;
+    let (_, shell) = open(&env, &Recorder::default()).await;
+    pair(&shell, &owner).await;
+    let token = stored_token(&env);
+    assert_eq!(accounts_with(&owner, &token).await, 200);
+
+    let unpaired = call(&shell, Method::POST, "/api/desktop/unpair", Value::Null).await;
+    assert_eq!(unpaired.status(), 204);
+    assert!(!env.desktop.path().join("device-token").exists());
+    assert_eq!(accounts_with(&owner, &token).await, 401);
+}
+
+#[tokio::test]
+async fn pairing_again_revokes_the_replaced_token() {
+    let env_a = Env::new();
+    let a = env_a.start().await;
+    let env_b = Env::new();
+    let b = env_b.start().await;
+    let (_, shell) = open(&env_a, &Recorder::default()).await;
+    pair(&shell, &a).await;
+    let old = stored_token(&env_a);
+
+    pair(&shell, &b).await;
+    let new = stored_token(&env_a);
+    assert_eq!(accounts_with(&a, &old).await, 401);
+    assert_eq!(accounts_with(&b, &new).await, 200);
+}
+
+#[tokio::test]
+async fn unpairing_offline_says_the_token_is_not_revoked() {
+    let env = Env::new();
+    let mut owner = env.start().await;
+    let (_, shell) = open(&env, &Recorder::default()).await;
+    pair(&shell, &owner).await;
+    owner.stop().await;
+
+    let unpaired = call(&shell, Method::POST, "/api/desktop/unpair", Value::Null).await;
+    assert_eq!(unpaired.status(), 502, "{:?}", json_of(&unpaired));
+    assert_eq!(json_of(&unpaired)["error"], "not_revoked");
+    assert!(
+        json_of(&unpaired)["message"]
+            .as_str()
+            .unwrap()
+            .ends_with(tagmail_desktop::desktop::NOT_REVOKED)
+    );
+    assert!(!env.desktop.path().join("device-token").exists());
+    let status = json_of(&call(&shell, Method::GET, "/api/desktop/status", Value::Null).await);
+    assert_eq!(status["paired"], false);
+}
+
+#[tokio::test]
+async fn a_token_that_cannot_be_removed_is_reported() {
+    let env = Env::new();
+    let owner = env.start().await;
+    let (_, shell) = open(&env, &Recorder::default()).await;
+    pair(&shell, &owner).await;
+    let file = env.desktop.path().join("device-token");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+
+    let unpaired = call(&shell, Method::POST, "/api/desktop/unpair", Value::Null).await;
+    assert_eq!(unpaired.status(), 500, "{:?}", json_of(&unpaired));
+    assert_eq!(json_of(&unpaired)["error"], "token_not_removed");
+    assert!(
+        json_of(&unpaired)["message"]
+            .as_str()
+            .unwrap()
+            .ends_with(tagmail_desktop::desktop::NOT_REVOKED)
+    );
+}

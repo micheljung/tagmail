@@ -335,3 +335,64 @@ async fn a_send_cancelled_during_its_upload_is_never_sent() {
     assert!(server_outbox(&f).await.is_empty());
     assert!(compose.outbox().await.unwrap().is_empty());
 }
+
+/// B5: SMTP is unreachable, so the server keeps the item queued and the
+/// desktop keeps it submitted; the user cancels it in the web app.
+#[tokio::test]
+async fn a_send_cancelled_on_the_web_is_not_sent_again_by_the_desktop() {
+    let f = Fixture::start().await;
+    let replica = f.replica().await;
+    let compose = DesktopCompose(Arc::clone(&replica));
+    let me = identity(&compose).await;
+    let draft = compose
+        .create_draft(input(me, "Wrong recipient", Vec::new()))
+        .await
+        .unwrap()
+        .draft;
+    compose.send("send-w".into(), draft.id).await.unwrap();
+    replica.flush().await.unwrap();
+    let state = || -> String {
+        replica
+            .durable()
+            .conn()
+            .query_row("SELECT state FROM outbox", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(state(), OutboxState::Submitted.as_str());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        assert!(std::time::Instant::now() < deadline, "never cancelled");
+        let items = server_outbox(&f).await;
+        let item = &items[0];
+        if item["status"] == "queued" && item["attempts"].as_i64() > Some(0) {
+            let resp = f
+                .owner
+                .delete(f.url(&format!("/api/outbox/{}", item["id"])))
+                .send()
+                .await
+                .unwrap();
+            if resp.status().is_success() {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(server_outbox(&f).await.is_empty());
+
+    replica.flush().await.unwrap();
+    replica.flush().await.unwrap();
+    assert!(server_outbox(&f).await.is_empty(), "posted again");
+    assert_eq!(state(), OutboxState::Failed.as_str());
+    let local = compose.outbox().await.unwrap();
+    let error = local[0].error.clone().unwrap_or_default();
+    assert!(error.contains("cancelled"), "{error}");
+
+    // A deliberate new send of the draft still goes out.
+    compose.cancel(local[0].id).await.unwrap();
+    compose.send("send-w2".into(), draft.id).await.unwrap();
+    replica.flush().await.unwrap();
+    let items = server_outbox(&f).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["opId"], "send-w2");
+}

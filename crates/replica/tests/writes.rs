@@ -5,12 +5,13 @@ mod common;
 
 use common::{DAY, Fixture, now};
 use tagmail_api_core::ops_dto::{OpDto, OpKindDto, OpStatusDto};
-use tagmail_api_core::writes::{OpRequest, Submitted};
+use tagmail_api_core::writes::{OpRequest, Submitted, WriteError, WriteResult};
 use tagmail_api_core::{Store, View};
 use tagmail_core::ops::OpKind;
 use tagmail_core::{EmailId, MailboxRowId, ThreadId};
 use tagmail_replica::Replica;
-use tagmail_replica::intents::{EXPIRED, Intent, IntentState};
+use tagmail_replica::intents::{EXPIRED, Intent, IntentState, NO_VERDICT, SENT_TTL_SECS};
+use tagmail_replica::router::NEEDS_CONNECTION;
 use tagmail_store::{ChangeOp, Entity, NewChange, changes};
 
 fn op(op_id: &str, kind: OpKind) -> OpRequest {
@@ -266,4 +267,186 @@ async fn a_sent_intent_settles_after_a_rebootstrap_skipped_its_verdict() {
     replica.flush().await.unwrap();
 
     assert_eq!(state(&replica, "op-s").0, IntentState::Done);
+}
+
+/// Discards, waiting while the server's executor holds the op `running`.
+async fn discard(replica: &Replica, op_id: &str) -> WriteResult<()> {
+    for _ in 0..200 {
+        match replica.discard_op(op_id.into()).await {
+            Err(WriteError::Conflict(m)) if m.contains("being applied") => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            other => return other,
+        }
+    }
+    panic!("{op_id} kept running on the server");
+}
+
+/// The server took the op but its answer was lost: the replica still
+/// holds the intent `pending`.
+#[tokio::test]
+async fn discarding_an_op_whose_answer_was_lost_deletes_it_on_the_server() {
+    let f = Fixture::start().await;
+    let replica = f.replica().await;
+    replica
+        .submit_op(op("op-lost", OpKind::Archive))
+        .await
+        .unwrap();
+    replica.flush().await.unwrap();
+    assert_eq!(f.server_ops().await.len(), 1);
+    replica
+        .durable()
+        .conn()
+        .execute("UPDATE intent SET state = 'pending', next_at = NULL", [])
+        .unwrap();
+
+    discard(&replica, "op-lost").await.unwrap();
+    replica.flush().await.unwrap();
+
+    assert!(replica.durable().intent("op-lost").unwrap().is_none());
+    let ops = f.server_ops().await;
+    assert!(ops.is_empty(), "the server still runs it: {ops:?}");
+    assert_eq!(inbox(&replica).await, vec![ThreadId(2)]);
+}
+
+/// The server holds the op past the replica's 24 h wait for a verdict.
+#[tokio::test]
+async fn discarding_an_op_without_a_verdict_deletes_it_on_the_server() {
+    let f = Fixture::start().await;
+    let replica = f.replica().await;
+    replica
+        .submit_op(op("op-slow", OpKind::Archive))
+        .await
+        .unwrap();
+    replica.flush().await.unwrap();
+    assert_eq!(state(&replica, "op-slow").0, IntentState::Sent);
+    replica
+        .durable()
+        .conn()
+        .execute(
+            "UPDATE intent SET sent_at = ?1, next_at = ?2",
+            [now() - SENT_TTL_SECS - 1, now() + DAY],
+        )
+        .unwrap();
+    replica.flush().await.unwrap();
+    assert_eq!(
+        state(&replica, "op-slow"),
+        (IntentState::Failed, Some(NO_VERDICT.to_owned()))
+    );
+    assert_eq!(f.server_ops().await.len(), 1, "still queued there");
+
+    discard(&replica, "op-slow").await.unwrap();
+    replica.flush().await.unwrap();
+
+    assert!(replica.durable().intent("op-slow").unwrap().is_none());
+    let ops = f.server_ops().await;
+    assert!(ops.is_empty(), "the server still runs it: {ops:?}");
+}
+
+#[tokio::test]
+async fn an_op_the_server_may_hold_is_not_discarded_offline() {
+    let f = Fixture::start().await;
+    let replica = f.replica().await;
+    replica
+        .submit_op(op("op-off", OpKind::Archive))
+        .await
+        .unwrap();
+    replica.flush().await.unwrap();
+    replica
+        .durable()
+        .conn()
+        .execute("UPDATE intent SET state = 'pending', next_at = NULL", [])
+        .unwrap();
+    f.server.shutdown().await.unwrap();
+
+    let refused = replica.discard_op("op-off".into()).await;
+
+    assert!(
+        matches!(&refused, Err(WriteError::Conflict(m)) if m == NEEDS_CONNECTION),
+        "{refused:?}"
+    );
+    assert_eq!(state(&replica, "op-off").0, IntentState::Pending);
+    assert_eq!(
+        inbox(&replica).await,
+        Vec::<ThreadId>::new(),
+        "still projected"
+    );
+}
+
+#[tokio::test]
+async fn an_op_never_sent_is_discarded_offline() {
+    let f = Fixture::start().await;
+    let replica = f.replica().await;
+    replica
+        .submit_op(op("op-local", OpKind::Archive))
+        .await
+        .unwrap();
+    f.server.shutdown().await.unwrap();
+
+    replica.discard_op("op-local".into()).await.unwrap();
+
+    assert!(replica.durable().intent("op-local").unwrap().is_none());
+    assert_eq!(inbox(&replica).await, vec![ThreadId(2)]);
+}
+
+#[tokio::test]
+async fn an_op_the_server_does_not_know_is_discarded() {
+    let f = Fixture::start().await;
+    let replica = f.replica().await;
+    replica
+        .submit_op(op("op-gone", OpKind::Archive))
+        .await
+        .unwrap();
+    replica.durable().mark_posted("op-gone").unwrap();
+
+    replica.discard_op("op-gone".into()).await.unwrap();
+
+    assert!(replica.durable().intent("op-gone").unwrap().is_none());
+    assert!(f.server_ops().await.is_empty());
+}
+
+#[tokio::test]
+async fn an_op_running_on_the_server_is_not_discarded() {
+    let f = Fixture::start().await;
+    let replica = f.replica().await;
+    replica
+        .submit_op(op("op-run", OpKind::Archive))
+        .await
+        .unwrap();
+    replica.flush().await.unwrap();
+    replica
+        .durable()
+        .conn()
+        .execute("UPDATE intent SET state = 'pending', next_at = NULL", [])
+        .unwrap();
+    let mut running = 0;
+    for _ in 0..200 {
+        running = f
+            .server
+            .store()
+            .config()
+            .write(|tx| {
+                Ok(tx.execute(
+                    "UPDATE pending_op SET state = 'running', next_at = ?1 \
+                     WHERE op_id = 'op-run' AND state = 'pending'",
+                    [now() + DAY],
+                )?)
+            })
+            .await
+            .unwrap();
+        if running == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(running, 1);
+
+    let refused = replica.discard_op("op-run".into()).await;
+
+    assert!(
+        matches!(&refused, Err(WriteError::Conflict(m)) if m.contains("being applied")),
+        "{refused:?}"
+    );
+    assert_eq!(state(&replica, "op-run").0, IntentState::Pending);
+    assert_eq!(f.server_ops().await.len(), 1);
 }

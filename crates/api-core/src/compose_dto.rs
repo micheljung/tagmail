@@ -154,13 +154,17 @@ pub struct SendDto {
 #[serde(rename_all = "snake_case")]
 pub enum OutboxStateDto {
     Queued,
-    /// Handed to the SMTP server; after a crash in this state the server
-    /// checks Sent before sending again (at-least-once).
+    /// Handed to the SMTP server; after a restart in this state the
+    /// message is sent again only if it never reached DATA.
     Sending,
     /// Accepted by the SMTP server; the copy in Sent is still pending.
     Sent,
     /// Retry with `POST /api/outbox/{opId}/retry`.
     Failed,
+    /// The submission broke off after the SMTP server may have accepted
+    /// the message, so it is not sent again on its own: retry (which may
+    /// deliver it twice) or cancel it like a failed one.
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -36,6 +36,12 @@ pub(crate) const CAL_OP_DIR: &str = "cal";
 pub(crate) const DERIVED_OP_SEPARATOR: char = '#';
 /// `op_seen.kind` of mail ops and sends.
 pub(crate) const MAIL_OP: &str = "mail";
+/// `op_seen.kind` of a send the user cancelled: a replay of its op id is
+/// refused. Never expired.
+pub(crate) const SEND_CANCELLED: &str = "send_cancelled";
+/// Answer to a replayed op id of a cancelled send.
+pub(crate) const SEND_WAS_CANCELLED: &str =
+    "this message was cancelled; send the draft again to send it";
 
 pub(crate) fn now() -> i64 {
     SystemTime::now()
@@ -559,6 +565,7 @@ pub(crate) fn state_of(s: &str) -> OutboxStateDto {
         "queued" => OutboxStateDto::Queued,
         "sending" => OutboxStateDto::Sending,
         "sent" => OutboxStateDto::Sent,
+        "unknown" => OutboxStateDto::Unknown,
         _ => OutboxStateDto::Failed,
     }
 }
@@ -917,6 +924,7 @@ impl<F: ConnectorFactory> Engine<F> {
                     op_id,
                     status: OutboxStateDto::Sent,
                 })),
+                Some(SEND_CANCELLED) => Err(ComposeError::Conflict(SEND_WAS_CANCELLED.to_owned())),
                 Some(_) => Err(ComposeError::Conflict(
                     "this op id was used by a calendar op".to_owned(),
                 )),
@@ -1091,21 +1099,29 @@ impl<F: ConnectorFactory> Engine<F> {
             let Some((op_id, state, draft, file)) = row else {
                 return Err(ComposeError::NotFound("outbox item"));
             };
-            if !matches!(state.as_str(), "queued" | "failed") {
+            if !matches!(state.as_str(), "queued" | "failed" | "unknown") {
                 return Err(ComposeError::Conflict(format!(
                     "the message is {state} and can no longer be cancelled"
                 )));
             }
-            tx.execute("DELETE FROM outbox WHERE id = ?1", [id])
-                .map_err(sql)?;
             let linked = match op_id.split_once(DERIVED_OP_SEPARATOR) {
+                // A tombstone, so a replica replaying the op id does not
+                // send the draft after all.
                 None => {
-                    tx.execute("DELETE FROM op_seen WHERE op_id = ?1", [&op_id])
-                        .map_err(sql)?;
+                    tx.execute(
+                        "INSERT INTO op_seen (op_id, account_id, kind) \
+                         SELECT op_id, account_id, ?2 FROM outbox WHERE id = ?1 \
+                         ON CONFLICT (op_id) DO UPDATE SET kind = excluded.kind, \
+                         seen_at = unixepoch()",
+                        params![id, SEND_CANCELLED],
+                    )
+                    .map_err(sql)?;
                     None
                 }
                 Some((parent, _)) => Some(parent.to_owned()),
             };
+            tx.execute("DELETE FROM outbox WHERE id = ?1", [id])
+                .map_err(sql)?;
             if let Some(draft) = draft {
                 tx.execute("UPDATE draft SET queued = 0 WHERE id = ?1", [draft])
                     .map_err(sql)?;
@@ -1134,17 +1150,17 @@ impl<F: ConnectorFactory> Engine<F> {
                 .map_err(sql)?;
             match state.as_deref() {
                 None => Err(ComposeError::NotFound("outbox item")),
-                Some("failed") => {
+                Some("failed" | "unknown") => {
                     tx.execute(
                         "UPDATE outbox SET state = 'queued', attempts = 0, next_at = NULL, \
-                         error = NULL WHERE id = ?1",
+                         error = NULL, data_at = NULL WHERE id = ?1",
                         [id],
                     )
                     .map_err(sql)?;
                     Ok(())
                 }
                 Some(other) => Err(ComposeError::Conflict(format!(
-                    "only failed messages can be retried; this one is {other}"
+                    "only failed or unconfirmed messages can be retried; this one is {other}"
                 ))),
             }
         })

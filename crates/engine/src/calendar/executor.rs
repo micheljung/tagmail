@@ -11,6 +11,7 @@
 //! over the server copy's ETag) or discarded.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::Value;
 use tagmail_api_core::WriteError;
@@ -346,7 +347,7 @@ fn reply_state(conn: &Connection, op: &CalOp) -> rusqlite::Result<Option<CalRepl
             );
         }
         let has = |s: &str| states.iter().any(|x| x == s);
-        return Ok(Some(if has("failed") {
+        return Ok(Some(if has("failed") || has("unknown") {
             CalReplyStateDto::Failed
         } else if has("sending") {
             CalReplyStateDto::Sending
@@ -366,7 +367,7 @@ fn reply_state(conn: &Connection, op: &CalOp) -> rusqlite::Result<Option<CalRepl
     Ok(Some(match state.as_deref() {
         Some("queued") => CalReplyStateDto::Queued,
         Some("sending") => CalReplyStateDto::Sending,
-        Some("failed") => CalReplyStateDto::Failed,
+        Some("failed" | "unknown") => CalReplyStateDto::Failed,
         _ => CalReplyStateDto::Sent,
     }))
 }
@@ -631,6 +632,52 @@ fn newer_than(invite: &Calendar, uid: &str, stored: &str) -> bool {
         organizer: None,
     };
     !itip_auth::already_applied(false, incoming, &held)
+}
+
+/// What an import of `object` writes over the server copy `stored` of
+/// `uid`: the incoming version merged as a published update, which keeps
+/// my PARTSTAT and the copy's SEQUENCE; `None` when the copy has this or a
+/// newer version. Only the copy the owner confirmed replacing (`pinned`,
+/// its ETag) is written over.
+fn imported_over(
+    stored: &Resource,
+    object: &str,
+    uid: &str,
+    me: &str,
+    pinned: Option<&str>,
+) -> Result<Option<String>, String> {
+    let incoming = tagmail_calendar::parse(object.as_bytes())
+        .map_err(|e| format!("the calendar cannot be read: {e}"))?;
+    let held = tagmail_calendar::parse(stored.data.as_bytes())
+        .map_err(|e| format!("{uid} in the calendar cannot be read: {e}"))?;
+    let newest = |c: &Calendar| {
+        c.events
+            .iter()
+            .filter(|e| e.uid == uid)
+            .max_by_key(|e| (e.recurrence_id.is_none(), e.sequence, e.dtstamp))
+            .map(|e| (e.sequence, e.dtstamp.map(OffsetDateTime::unix_timestamp)))
+    };
+    if let (Some((sequence, dtstamp)), Some(held)) = (newest(&incoming), newest(&held)) {
+        let held = itip_auth::StoredVersion {
+            sequence: held.0,
+            dtstamp: held.1,
+            cancelled: false,
+            partstat: None,
+            organizer: None,
+        };
+        let version = itip_auth::IncomingVersion { sequence, dtstamp };
+        if itip_auth::already_applied(false, version, &held) {
+            return Ok(None);
+        }
+    }
+    if pinned.is_none() || pinned != stored.etag.as_deref() {
+        return Err(format!(
+            "{uid} is in the calendar and replacing this copy was not confirmed"
+        ));
+    }
+    tagmail_calendar::apply_published(stored.data.as_bytes(), object.as_bytes(), me)
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
 
 /// The server copy after a write, as [`Exec::refresh`] found it.
@@ -959,8 +1006,8 @@ impl Exec<'_> {
         Outcome::Failed("the event kept changing on the server; try again".to_owned())
     }
 
-    /// Puts every event of the calendar part, updating a UID the server
-    /// already has in place.
+    /// Puts every event of the calendar part; a UID the server already has
+    /// is updated in place as [`imported_over`] allows.
     async fn import(&mut self, op: &mut CalOp) -> Outcome {
         let text = match read_ics(&self.dir(), op.ics_file.as_deref()) {
             Ok(text) => text,
@@ -974,24 +1021,39 @@ impl Exec<'_> {
             return Outcome::Failed("no calendar to import into".to_owned());
         };
         let calendars = self.urls(op.calendar_href.as_deref());
+        let me = op.attendee.clone().unwrap_or_default();
         for (uid, object) in objects {
             let mut uid_retried = false;
             let mut written = false;
+            let pinned = op.if_match.as_deref().filter(|_| uid == op.uid);
             for _ in 0..MAX_REBASES {
                 let found = match self.dav.find_by_uid(&calendars, &uid).await {
                     Ok(found) => found,
                     Err(e) => return failure(e),
                 };
-                let (url, condition) = match found {
-                    Some(m) => (
-                        m.resource.href,
-                        m.resource
+                let (url, condition, body) = match found {
+                    Some(m) => {
+                        let body = match imported_over(&m.resource, &object, &uid, &me, pinned) {
+                            Ok(Some(body)) => body,
+                            Ok(None) => {
+                                written = true;
+                                break;
+                            }
+                            Err(e) => return Outcome::Failed(e),
+                        };
+                        let condition = m
+                            .resource
                             .etag
-                            .map_or(PutCondition::Overwrite, PutCondition::IfMatch),
+                            .map_or(PutCondition::Overwrite, PutCondition::IfMatch);
+                        (m.resource.href, condition, body)
+                    }
+                    None => (
+                        new_resource(&calendar, &uid),
+                        PutCondition::Create,
+                        object.clone(),
                     ),
-                    None => (new_resource(&calendar, &uid), PutCondition::Create),
                 };
-                match self.dav.put(&url, &object, condition).await {
+                match self.dav.put(&url, &body, condition).await {
                     Ok(_) => {
                         self.refresh(&url).await;
                         written = true;
@@ -1267,7 +1329,9 @@ impl Exec<'_> {
 
     /// dav's MOVE already falls back to PUT + DELETE. A run after a failed
     /// one first checks the destination, so a copy left by a DELETE that
-    /// failed is finished rather than moved again.
+    /// failed is finished rather than moved again: only if the copy is the
+    /// source as the user saw it, else the source is kept and the server
+    /// wins.
     async fn move_op(&mut self, op: &mut CalOp) -> Outcome {
         let (Some(from), Some(dest)) = (
             op.href.as_deref().and_then(|h| self.home.join(h).ok()),
@@ -1283,14 +1347,25 @@ impl Exec<'_> {
         if let Ok(mut segments) = to.path_segments_mut() {
             segments.pop_if_empty().push(&name);
         }
-        if op.attempts > 0 && self.dav.get(&to).await.is_ok() {
-            return match self.dav.delete(&from, None, false).await {
+        if op.attempts > 0
+            && let Ok(copy) = self.dav.get(&to).await
+        {
+            match self.dav.get(&from).await {
+                Ok(source) if !same_object(&source.data, &copy.data) => {
+                    return self.server_won(&from).await;
+                }
+                Ok(_) | Err(DavError::NotFound { .. }) => {}
+                Err(e) => return failure(e),
+            }
+            return match self.dav.delete(&from, op.if_match.as_deref(), false).await {
                 Ok(()) | Err(DavError::NotFound { .. }) => {
                     self.refresh(&from).await;
                     self.refresh(&to).await;
                     op.href = Some(href(&to));
+                    op.calendar_href = op.dest_href.clone();
                     Outcome::Done
                 }
+                Err(DavError::PreconditionFailed) => self.server_won(&from).await,
                 Err(e) => failure(e),
             };
         }
@@ -1312,16 +1387,83 @@ impl Exec<'_> {
     }
 }
 
-/// Records `outcome` on `op`.
-fn settle(dir: &Path, op: &mut CalOp, outcome: Outcome) {
+/// What settling an op leaves to do with its files. The state names the
+/// files to keep, so they change only once that state is saved: a crash or
+/// a failed write before then leaves the op its file to run again with.
+enum Files {
+    Keep,
+    /// A done op's files.
+    Remove(Vec<String>),
+    /// A rejected edit `from`, copied to `to` before the state that names
+    /// `to` is saved; `from` goes once it is.
+    Conflict {
+        from: String,
+        to: String,
+    },
+}
+
+impl Files {
+    /// Before the state is saved: copies a rejected edit to its conflict
+    /// name. On failure the edit stays where it is.
+    fn prepare(self, dir: &Path, op: &mut CalOp) -> Self {
+        let Files::Conflict { from, to } = self else {
+            return self;
+        };
+        // A fresh file written here, not `fs::copy`, which may keep the
+        // source's old mtime: the outbox sweep removes old unknown files,
+        // and the conflict name is unknown until the state is saved.
+        let copied = (|| {
+            let mut source = std::fs::File::open(dir.join(&from))?;
+            let mut target = std::fs::File::create(dir.join(&to))?;
+            std::io::copy(&mut source, &mut target)?;
+            target.set_modified(std::time::SystemTime::now())?;
+            target.sync_all()
+        })();
+        match copied {
+            Ok(()) => Files::Conflict { from, to },
+            Err(e) => {
+                tracing::warn!(op = %op.op_id, error = %e, "cannot keep a rejected edit");
+                let _ = std::fs::remove_file(dir.join(&to));
+                op.conflict_ics_file = None;
+                op.ics_file = Some(from);
+                Files::Keep
+            }
+        }
+    }
+
+    /// After the state is saved (`saved`) or not.
+    fn finish(self, dir: &Path, saved: bool) {
+        match (self, saved) {
+            (Files::Keep, _) | (Files::Remove(_), false) => {}
+            (Files::Remove(names), true) => {
+                for name in names {
+                    let _ = std::fs::remove_file(dir.join(name));
+                }
+            }
+            (Files::Conflict { from, .. }, true) => {
+                let _ = std::fs::remove_file(dir.join(from));
+            }
+            (Files::Conflict { to, .. }, false) => {
+                let _ = std::fs::remove_file(dir.join(to));
+            }
+        }
+    }
+}
+
+/// Records `outcome` on `op`; what to do with its files once that is
+/// saved.
+fn settle(op: &mut CalOp, outcome: Outcome) -> Files {
     match outcome {
         Outcome::Done => {
             op.state = OpState::Done;
             op.error = None;
             op.next_at = None;
-            remove_files(dir, op);
-            op.ics_file = None;
-            op.conflict_ics_file = None;
+            Files::Remove(
+                [op.ics_file.take(), op.conflict_ics_file.take()]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+            )
         }
         Outcome::Retry(error) => {
             op.attempts += 1;
@@ -1334,12 +1476,14 @@ fn settle(dir: &Path, op: &mut CalOp, outcome: Outcome) {
                 op.next_at = Some(now_secs().saturating_add(wait));
             }
             op.error = Some(error);
+            Files::Keep
         }
         Outcome::Failed(error) => {
             op.attempts += 1;
             op.state = OpState::Failed;
             op.next_at = None;
             op.error = Some(error);
+            Files::Keep
         }
         Outcome::ServerWon(etag) => {
             op.attempts += 1;
@@ -1348,17 +1492,15 @@ fn settle(dir: &Path, op: &mut CalOp, outcome: Outcome) {
             op.error =
                 Some("the event changed on the server; re-apply or discard this edit".to_owned());
             op.server_won = true;
-            if let Some(name) = op.ics_file.take() {
-                let conflict = format!("{}.{CONFLICT_EXTENSION}", op.op_id);
-                match std::fs::rename(dir.join(&name), dir.join(&conflict)) {
-                    Ok(()) => op.conflict_ics_file = Some(conflict),
-                    Err(e) => {
-                        tracing::warn!(op = %op.op_id, error = %e, "cannot keep a rejected edit");
-                        op.ics_file = Some(name);
-                    }
-                }
-            }
             op.if_match = etag;
+            match op.ics_file.take() {
+                Some(from) => {
+                    let to = format!("{}.{CONFLICT_EXTENSION}", op.op_id);
+                    op.conflict_ics_file = Some(to.clone());
+                    Files::Conflict { from, to }
+                }
+                None => Files::Keep,
+            }
         }
     }
 }
@@ -1420,7 +1562,7 @@ pub(crate) async fn run_account(
         };
         let outcome = exec.run(&mut op).await;
         tracing::info!(op = %op.op_id, kind = op.kind.as_str(), outcome = ?outcome, "calendar op ran");
-        settle(&dir, &mut op, outcome);
+        let files = settle(&mut op, outcome).prepare(&dir, &mut op);
         let row = op.clone();
         let saved = stores
             .config
@@ -1433,6 +1575,7 @@ pub(crate) async fn run_account(
                 })
             })
             .await;
+        files.finish(&dir, saved.is_ok());
         match saved {
             Ok(released) => replied |= released > 0,
             Err(e) => tracing::error!(op = %op.op_id, error = %e, "cannot record a calendar op"),
@@ -1483,7 +1626,8 @@ fn unsent(conn: &Connection, op_id: &str) -> rusqlite::Result<Vec<i64>> {
     for id in unit(op_id) {
         ids.extend(
             conn.query_row(
-                "SELECT id FROM outbox WHERE op_id = ?1 AND state IN ('queued', 'failed')",
+                "SELECT id FROM outbox WHERE op_id = ?1 \
+                 AND state IN ('queued', 'failed', 'unknown')",
                 [id],
                 |r| r.get::<_, i64>(0),
             )
@@ -1513,9 +1657,8 @@ fn held(conn: &Connection, op_id: &str) -> rusqlite::Result<Vec<i64>> {
 /// failure.
 pub(crate) async fn defer(stores: &Stores, ops: Vec<CalOp>, error: &str) {
     tracing::warn!(error, ops = ops.len(), "calendar ops wait");
-    let dir = ics_dir(stores);
     for mut op in ops {
-        settle(&dir, &mut op, Outcome::Retry(error.to_owned()));
+        settle(&mut op, Outcome::Retry(error.to_owned()));
         let row = op.clone();
         if let Err(e) = stores
             .config
@@ -1646,9 +1789,15 @@ impl<F: crate::supervisor::ConnectorFactory> crate::supervisor::Engine<F> {
         let stores = &self.inner.stores;
         let dir = ics_dir(stores);
         let id = op_id.clone();
+        // The conflict file a fresh `<op>.ics` was copied from: it goes
+        // once the state naming `<op>.ics` is saved, the copy if it is not.
+        let copied = Arc::new(Mutex::new(None::<String>));
+        let copy = copied.clone();
+        let written = dir.clone();
         let retried = stores
             .config
             .write(move |tx| {
+                let dir = written;
                 let Some(mut op) = load_one(tx, &id)? else {
                     return Ok(None);
                 };
@@ -1664,7 +1813,30 @@ impl<F: crate::supervisor::ConnectorFactory> crate::supervisor::Engine<F> {
                     op.server_won = false;
                     if let Some(conflict) = op.conflict_ics_file.take() {
                         let name = format!("{}.{ICS_EXTENSION}", op.op_id);
-                        std::fs::rename(dir.join(&conflict), dir.join(&name))?;
+                        match std::fs::File::open(dir.join(&conflict)) {
+                            // A fresh file, so a fresh mtime: an outbox
+                            // sweep whose snapshot still lists only the
+                            // conflict name keeps it within the grace.
+                            Ok(mut source) => {
+                                *copy.lock().unwrap_or_else(PoisonError::into_inner) =
+                                    Some(conflict);
+                                let mut target = std::fs::File::create(dir.join(&name))?;
+                                std::io::copy(&mut source, &mut target)?;
+                                target.sync_all()?;
+                            }
+                            // An earlier Retry moved it to `<op>.ics` but
+                            // its state was not saved: keep that file.
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::NotFound
+                                    && dir.join(&name).is_file() =>
+                            {
+                                std::fs::OpenOptions::new()
+                                    .write(true)
+                                    .open(dir.join(&name))?
+                                    .set_modified(std::time::SystemTime::now())?;
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
                         op.ics_file = Some(name);
                     }
                 }
@@ -1675,8 +1847,15 @@ impl<F: crate::supervisor::ConnectorFactory> crate::supervisor::Engine<F> {
                 save_state(tx, &op)?;
                 Ok(Some(true))
             })
-            .await
-            .map_err(WriteError::internal)?;
+            .await;
+        if let Some(conflict) = copied.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let stale = match retried {
+                Ok(Some(true)) => conflict,
+                _ => format!("{op_id}.{ICS_EXTENSION}"),
+            };
+            let _ = std::fs::remove_file(dir.join(stale));
+        }
+        let retried = retried.map_err(WriteError::internal)?;
         match retried {
             None => return Ok(None),
             Some(false) => {

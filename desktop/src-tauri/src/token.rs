@@ -50,11 +50,18 @@ impl TokenStore {
         write_private(&self.file, token)
     }
 
+    /// Removes the token; an error means it may still be on this computer.
     pub fn delete(&self) -> io::Result<()> {
         if self.keychain
             && let Err(e) = entry().and_then(|e| e.delete_credential())
             && !matches!(e, keyring::Error::NoEntry)
         {
+            // Without a usable keychain the token was kept in the file.
+            if entry().and_then(|e| e.get_password()).is_ok() {
+                return Err(io::Error::other(format!(
+                    "the keychain kept the device token: {e}"
+                )));
+            }
             tracing::warn!(error = %e, "removing the keychain entry failed");
         }
         remove(&self.file)

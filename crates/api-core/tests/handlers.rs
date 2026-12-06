@@ -455,7 +455,7 @@ async fn version_reports_api_and_min_client() {
     let resp = get(&api, "/api/version").await;
     assert_eq!(resp.status, 200);
     let body = json_body(&resp);
-    assert_eq!(body["api"], json!({ "major": 1, "minor": 5 }));
+    assert_eq!(body["api"], json!({ "major": 1, "minor": 6 }));
     assert_eq!(body["minClient"], json!({ "major": 1, "minor": 0 }));
     let features: Vec<&str> = [
         cfg!(feature = "calendar").then_some("calendar"),

@@ -690,6 +690,130 @@ async fn put_412_server_wins_and_keeps_rejected_ics() {
     f.engine.shutdown().await;
 }
 
+/// The hourly outbox sweep takes its known-name snapshot before a Retry
+/// renames an old conflict file back to `<op>.ics`, and sweeps after.
+#[tokio::test]
+async fn a_sweep_with_an_older_snapshot_keeps_a_retried_old_edit() {
+    let f = fixture(Scheduling::default()).await;
+    let (edit, dir) = a_server_won_edit(&f).await;
+
+    let grace = EngineConfig::default().upload_grace;
+    let old = std::time::SystemTime::now() - grace - Duration::from_secs(3600);
+    let back_date = |name: &str| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(name))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    };
+    back_date("p-1.conflict.ics");
+    std::fs::write(dir.join("orphan.ics"), "orphan").unwrap();
+    back_date("orphan.ics");
+    let snapshot = ["p-1.conflict.ics".to_owned()].into_iter().collect();
+
+    f.engine.retry_cal_op("p-1".into()).await.unwrap().unwrap();
+    crate::outbox::sweep(&dir, &snapshot, grace);
+
+    assert!(!dir.join("orphan.ics").exists(), "a real orphan is removed");
+    assert_eq!(std::fs::read_to_string(dir.join("p-1.ics")).unwrap(), edit);
+    the_retried_edit_lands(&f).await;
+}
+
+/// `p-1`, failed with a server-won edit kept in `p-1.conflict.ics`, and
+/// the runner stopped; the edit and the ics dir.
+async fn a_server_won_edit(f: &Fixture) -> (String, std::path::PathBuf) {
+    let server_copy = vevent(3, "20261103T120000Z", "ACCEPTED", None);
+    f.connector.dav.put("meet.ics", "\"new\"", &server_copy);
+    f.engine.shutdown().await;
+    let edit = vevent(2, "20261102T120000Z", "ACCEPTED", None).replace("Review", "Edited");
+    let dir = executor::ics_dir(&f.stores);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("p-1.ics"), &edit).unwrap();
+    let mut op = CalOp::new("p-1".into(), ACCOUNT, CalOpKind::Put, UID.into());
+    op.calendar_href = Some(WORK.into());
+    op.href = Some("/home/work/meet.ics".into());
+    op.if_match = Some("\"old\"".into());
+    op.ics_file = Some("p-1.ics".into());
+    f.stores
+        .config
+        .write(move |tx| Ok(executor::insert(tx, &op)?))
+        .await
+        .unwrap();
+    f.engine.start_calendar_on(Arc::new(f.connector.clone()));
+    let failed = f.settled("p-1").await;
+    assert_eq!(
+        failed.calendar.as_ref().unwrap().conflict,
+        Some(CalConflictDto::ServerWon)
+    );
+    f.engine.shutdown().await;
+    (edit, dir)
+}
+
+/// Runs the retried `p-1` to done with the edit.
+async fn the_retried_edit_lands(f: &Fixture) {
+    f.engine.start_calendar_on(Arc::new(f.connector.clone()));
+    let done = f.settled("p-1").await;
+    assert_eq!(done.status, OpStatusDto::Done, "{:?}", done.error);
+    assert!(
+        f.connector
+            .dav
+            .resource("/home/work/meet.ics")
+            .unwrap()
+            .1
+            .contains("Edited")
+    );
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_retry_keeps_the_conflict_file_until_its_state_is_saved() {
+    let f = fixture(Scheduling::default()).await;
+    let (edit, dir) = a_server_won_edit(&f).await;
+    f.stores
+        .config
+        .write(|tx| {
+            Ok(tx.execute_batch(
+                "CREATE TRIGGER disk_full BEFORE UPDATE OF state ON cal_op \
+                 WHEN NEW.state = 'pending' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+            )?)
+        })
+        .await
+        .unwrap();
+
+    assert!(f.engine.retry_cal_op("p-1".into()).await.is_err());
+    assert_eq!(op_state(&f, "p-1").await, "failed");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("p-1.conflict.ics")).unwrap(),
+        edit,
+        "the file the state names is kept"
+    );
+    assert!(!dir.join("p-1.ics").exists(), "the unsaved copy is removed");
+
+    f.stores
+        .config
+        .write(|tx| Ok(tx.execute_batch("DROP TRIGGER disk_full")?))
+        .await
+        .unwrap();
+    f.engine.retry_cal_op("p-1".into()).await.unwrap().unwrap();
+    assert!(!dir.join("p-1.conflict.ics").exists());
+    assert_eq!(std::fs::read_to_string(dir.join("p-1.ics")).unwrap(), edit);
+    the_retried_edit_lands(&f).await;
+}
+
+/// A Retry that moved the conflict file to `<op>.ics` but did not save
+/// its state (an older build) leaves the edit under `<op>.ics` only.
+#[tokio::test]
+async fn a_retry_finds_an_edit_already_moved_back() {
+    let f = fixture(Scheduling::default()).await;
+    let (edit, dir) = a_server_won_edit(&f).await;
+    std::fs::rename(dir.join("p-1.conflict.ics"), dir.join("p-1.ics")).unwrap();
+
+    f.engine.retry_cal_op("p-1".into()).await.unwrap().unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("p-1.ics")).unwrap(), edit);
+    the_retried_edit_lands(&f).await;
+}
+
 #[tokio::test]
 async fn no_calendar_still_sends_reply() {
     let f = fixture(Scheduling::default()).await;
@@ -867,6 +991,227 @@ async fn organizer_takeover_is_not_auto_applied() {
     }
     created(f.engine.submit(apply(true)).await.unwrap());
     created(f.engine.submit(answer(true)).await.unwrap());
+}
+
+/// An import of `ics`; `confirmed` is (allowOrganizerChange, replaceExisting).
+fn import(op_id: &str, ics: &str, (allow, replace): (bool, bool)) -> CalRequest {
+    CalRequest {
+        op_id: op_id.into(),
+        account: ACCOUNT,
+        message: MessageRowId(1),
+        source: message(ics, "PUBLISH", None),
+        action: CalAction::Import {
+            part: None,
+            calendar: None,
+            allow_organizer_change: allow,
+            replace_existing: replace,
+        },
+    }
+}
+
+fn refused_field(refused: &WriteError) -> Option<&str> {
+    match refused {
+        WriteError::Invalid { field, .. } => Some(field),
+        _ => None,
+    }
+}
+
+const STORED: &str = "/home/work/meet.ics";
+
+#[tokio::test]
+async fn importing_over_another_organizers_event_needs_confirmation() {
+    let f = fixture(Scheduling::default()).await;
+    synced_with_answered_event(&f).await;
+    let before = f.connector.dav.resource(STORED).unwrap();
+    let hijack = vevent(999, "20261102T120000Z", "NEEDS-ACTION", Some("PUBLISH"))
+        .replace(&format!("mailto:{BOSS}"), "mailto:thief@example.com")
+        .replace("Review", "Hijacked");
+    for (op_id, confirmed, field) in [
+        ("i-0", (false, true), "allowOrganizerChange"),
+        ("i-1", (true, false), "replaceExisting"),
+    ] {
+        let refused = f
+            .engine
+            .submit(import(op_id, &hijack, confirmed))
+            .await
+            .unwrap_err();
+        assert_eq!(refused_field(&refused), Some(field), "{refused}");
+    }
+    assert_eq!(f.connector.dav.resource(STORED), Some(before));
+
+    let confirmed = created(
+        f.engine
+            .submit(import("i-2", &hijack, (true, true)))
+            .await
+            .unwrap(),
+    );
+    let done = f.settled(&confirmed.op_id).await;
+    assert_eq!(done.status, OpStatusDto::Done, "{:?}", done.error);
+    let stored = f.connector.dav.resource(STORED).unwrap().1;
+    assert!(stored.contains("Hijacked"), "{stored}");
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_import_keeps_the_server_copys_organizer_when_it_runs() {
+    let f = fixture(Scheduling::default()).await;
+    synced_with_answered_event(&f).await;
+    f.engine.shutdown().await;
+    let update =
+        vevent(1, "20261102T120000Z", "NEEDS-ACTION", Some("PUBLISH")).replace("Review", "Moved");
+    let op = created(
+        f.engine
+            .submit(import("i-1", &update, (false, true)))
+            .await
+            .unwrap(),
+    );
+    let theirs = vevent(0, "20261101T120000Z", "ACCEPTED", None)
+        .replace(&format!("mailto:{BOSS}"), "mailto:other@example.com");
+    f.connector.dav.put("meet.ics", "\"s2\"", &theirs);
+
+    f.engine.start_calendar_on(Arc::new(f.connector.clone()));
+    let failed = f.settled(&op.op_id).await;
+    assert_eq!(failed.status, OpStatusDto::Failed, "{failed:?}");
+    assert_eq!(
+        f.connector.dav.resource(STORED),
+        Some(("\"s2\"".to_owned(), theirs))
+    );
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn importing_a_newer_version_from_the_same_organizer_updates_the_event() {
+    let f = fixture(Scheduling::default()).await;
+    synced_with_answered_event(&f).await;
+    let same = vevent(0, "20261101T120000Z", "NEEDS-ACTION", Some("PUBLISH"));
+    let refused = f
+        .engine
+        .submit(import("i-0", &same, (false, true)))
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, WriteError::Conflict(_)), "{refused}");
+
+    let update =
+        vevent(1, "20261102T120000Z", "NEEDS-ACTION", Some("PUBLISH")).replace("Review", "Moved");
+    let op = created(
+        f.engine
+            .submit(import("i-1", &update, (false, true)))
+            .await
+            .unwrap(),
+    );
+    let done = f.settled(&op.op_id).await;
+    assert_eq!(done.status, OpStatusDto::Done, "{:?}", done.error);
+    let stored = f.connector.dav.resource(STORED).unwrap().1;
+    assert!(stored.contains("Moved"), "{stored}");
+    assert!(stored.contains("PARTSTAT=ACCEPTED"), "{stored}");
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_published_copy_needs_confirmation_and_cannot_block_the_organizers_updates() {
+    let f = fixture(Scheduling::default()).await;
+    synced_with_answered_event(&f).await;
+    let before = f.connector.dav.resource(STORED).unwrap();
+    let sticky = vevent(999, "20261102T120000Z", "NEEDS-ACTION", Some("PUBLISH"))
+        .replace("Review", "Published");
+    let refused = f
+        .engine
+        .submit(import("i-1", &sticky, (false, false)))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused_field(&refused),
+        Some("replaceExisting"),
+        "{refused}"
+    );
+    assert_eq!(f.connector.dav.resource(STORED), Some(before));
+
+    let op = created(
+        f.engine
+            .submit(import("i-2", &sticky, (false, true)))
+            .await
+            .unwrap(),
+    );
+    let done = f.settled(&op.op_id).await;
+    assert_eq!(done.status, OpStatusDto::Done, "{:?}", done.error);
+    let stored = f.connector.dav.resource(STORED).unwrap().1;
+    assert!(stored.contains("Published"), "{stored}");
+    assert!(stored.contains("SEQUENCE:0\r\n"), "{stored}");
+    assert!(stored.contains("DTSTAMP:20261101T120000Z"), "{stored}");
+    f.engine.shutdown().await;
+
+    let update =
+        vevent(1, "20261103T120000Z", "NEEDS-ACTION", Some("REQUEST")).replace("Review", "Moved");
+    let mail = FakeMail(Mutex::new(Some(message(&update, "REQUEST", Some(PASS)))));
+    queue_invite(&f).await;
+    invite::process_inbox(&f.stores, &mail).await;
+    let ids = applies(&f).await;
+    assert_eq!(
+        ids.len(),
+        1,
+        "the organizer's update is not already applied"
+    );
+    f.engine.start_calendar_on(Arc::new(f.connector.clone()));
+    let done = f.settled(&ids[0]).await;
+    assert_eq!(done.status, OpStatusDto::Done, "{:?}", done.error);
+    let stored = f.connector.dav.resource(STORED).unwrap().1;
+    assert!(
+        stored.contains("Moved") && stored.contains("SEQUENCE:1\r\n"),
+        "{stored}"
+    );
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stored_event_after_the_first_uid_is_not_replaced() {
+    let f = fixture(Scheduling::default()).await;
+    synced_with_answered_event(&f).await;
+    let before = f.connector.dav.resource(STORED).unwrap();
+    let event = |ics: &str| {
+        let start = ics.find("BEGIN:VEVENT").unwrap();
+        let end = ics.find("END:VCALENDAR").unwrap();
+        ics[start..end].to_owned()
+    };
+    let known = vevent(1, "20261102T120000Z", "NEEDS-ACTION", Some("PUBLISH"));
+    let fresh = known.replace(&format!("UID:{UID}"), "UID:new-1");
+    let both = fresh.replace("END:VCALENDAR", &format!("{}END:VCALENDAR", event(&known)));
+    let refused = f
+        .engine
+        .submit(import("i-1", &both, (true, true)))
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, WriteError::Conflict(_)), "{refused}");
+    assert_eq!(f.connector.dav.resource(STORED), Some(before));
+    assert_eq!(f.connector.dav.resource("/home/work/new-1.ics"), None);
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_first_import_adds_the_event() {
+    let f = fixture(Scheduling::default()).await;
+    synced_with_answered_event(&f).await;
+    let fresh = vevent(0, "20261101T120000Z", "NEEDS-ACTION", Some("PUBLISH"))
+        .replace(&format!("UID:{UID}"), "UID:new-1")
+        .replace(&format!("mailto:{BOSS}"), "mailto:other@example.com");
+    let op = created(
+        f.engine
+            .submit(import("i-1", &fresh, (false, false)))
+            .await
+            .unwrap(),
+    );
+    let done = f.settled(&op.op_id).await;
+    assert_eq!(done.status, OpStatusDto::Done, "{:?}", done.error);
+    let added = f.connector.dav.resource("/home/work/new-1.ics").unwrap().1;
+    assert!(added.contains("UID:new-1"), "{added}");
+    assert!(
+        f.connector
+            .dav
+            .resource(STORED)
+            .unwrap()
+            .1
+            .contains("Review")
+    );
+    f.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -1876,6 +2221,109 @@ async fn a_rerun_after_its_write_landed_is_done() {
     f.engine.shutdown().await;
 }
 
+/// Runs the due calendar ops once, outside the runner.
+async fn run_due(f: &Fixture) {
+    let ops = executor::due(&f.stores).await.unwrap();
+    let account = super::load(&f.stores, ACCOUNT).await.unwrap().unwrap();
+    executor::run_account(&f.stores, &f.connector.dav, &account, ops).await;
+}
+
+async fn op_state(f: &Fixture, op_id: &str) -> String {
+    let id = op_id.to_owned();
+    f.stores
+        .config
+        .read(move |c| {
+            Ok(
+                c.query_row("SELECT state FROM cal_op WHERE op_id = ?1", [id], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_op_keeps_its_file_until_its_state_is_saved() {
+    let f = fixture(Scheduling::default()).await;
+    f.engine.shutdown().await;
+    let edit = vevent(1, "20261102T120000Z", "ACCEPTED", None).replace("Review", "Edited");
+    f.connector.dav.put(
+        "meet.ics",
+        "\"before\"",
+        &vevent(0, "20261101T120000Z", "ACCEPTED", None),
+    );
+    f.connector
+        .dav
+        .put("lost.ics", "\"theirs\"", &edit.replace("Edited", "Theirs"));
+    let dir = executor::ics_dir(&f.stores);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut ops = Vec::new();
+    for (op_id, uid, href) in [("s-1", "u-1", MEET), ("s-2", "u-2", "/home/work/lost.ics")] {
+        std::fs::write(dir.join(format!("{op_id}.ics")), &edit).unwrap();
+        let mut op = CalOp::new(op_id.into(), ACCOUNT, CalOpKind::Put, uid.into());
+        op.calendar_href = Some(WORK.into());
+        op.href = Some(href.into());
+        op.if_match = Some("\"before\"".into());
+        op.ics_file = Some(format!("{op_id}.ics"));
+        ops.push(op);
+    }
+    f.stores
+        .config
+        .write(move |tx| {
+            for op in &ops {
+                executor::insert(tx, op)?;
+            }
+            tx.execute_batch(
+                "CREATE TRIGGER disk_full BEFORE UPDATE OF state ON cal_op \
+                 WHEN NEW.state != 'running' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    run_due(&f).await;
+    assert!(
+        f.connector.dav.resource(MEET).unwrap().1.contains("Edited"),
+        "s-1's write landed"
+    );
+    for op_id in ["s-1", "s-2"] {
+        assert_eq!(
+            op_state(&f, op_id).await,
+            "running",
+            "{op_id} was not saved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(format!("{op_id}.ics"))).unwrap(),
+            edit,
+            "{op_id} keeps its file"
+        );
+        assert!(!dir.join(format!("{op_id}.conflict.ics")).exists());
+    }
+
+    f.stores
+        .config
+        .write(|tx| Ok(tx.execute_batch("DROP TRIGGER disk_full")?))
+        .await
+        .unwrap();
+    executor::recover(&f.stores).await;
+    run_due(&f).await;
+    assert_eq!(
+        op_state(&f, "s-1").await,
+        "done",
+        "the re-run finds its write"
+    );
+    assert!(!dir.join("s-1.ics").exists());
+    assert_eq!(op_state(&f, "s-2").await, "failed");
+    assert!(!dir.join("s-2.ics").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("s-2.conflict.ics")).unwrap(),
+        edit,
+        "the rejected edit is kept"
+    );
+}
+
 #[tokio::test]
 async fn a_cancelled_invitation_of_an_edit_reads_cancelled() {
     let f = fixture(Scheduling::default()).await;
@@ -1973,6 +2421,112 @@ async fn a_rerun_over_a_changed_copy_is_not_done() {
         "a reminder edit that did not land is not done"
     );
     f.engine.shutdown().await;
+}
+
+const MOVED: &str = "/home/other/meet.ics";
+
+/// Queues a move of [`MEET`] (seen with ETag `"before"`) to `OTHER` whose
+/// first MOVE answers 503; `between` then changes the server before the
+/// op runs again.
+async fn retried_move(f: &Fixture, op_id: &str, between: impl FnOnce(&Fixture)) {
+    f.engine.shutdown().await;
+    f.connector.dav.put(
+        "meet.ics",
+        "\"before\"",
+        &vevent(0, "20261101T120000Z", "ACCEPTED", None),
+    );
+    let mut op = CalOp::new(op_id.into(), ACCOUNT, CalOpKind::Move, UID.into());
+    op.calendar_href = Some(WORK.into());
+    op.href = Some(MEET.into());
+    op.dest_href = Some(super::fake::OTHER.into());
+    op.if_match = Some("\"before\"".into());
+    f.stores
+        .config
+        .write(move |tx| Ok(executor::insert(tx, &op)?))
+        .await
+        .unwrap();
+    f.connector.dav.fail_next(
+        "move",
+        DavError::Status {
+            status: 503,
+            url: url(MEET),
+        },
+    );
+    run_due(f).await;
+    assert_eq!(op_state(f, op_id).await, "pending", "a 503 is retried");
+    between(f);
+    let id = op_id.to_owned();
+    f.stores
+        .config
+        .write(move |tx| Ok(tx.execute("UPDATE cal_op SET next_at = 0 WHERE op_id = ?1", [id])?))
+        .await
+        .unwrap();
+    run_due(f).await;
+}
+
+#[tokio::test]
+async fn a_retried_move_keeps_a_source_changed_since() {
+    let original = vevent(0, "20261101T120000Z", "ACCEPTED", None);
+    let edited = original.replace("Review", "Edited elsewhere");
+    for (op_id, at_destination, source) in [
+        // A copy of the old source landed; the source was then edited.
+        ("m-1", original.clone(), edited.clone()),
+        // Something else holds the destination name.
+        (
+            "m-2",
+            original.replace(UID, "someone-else"),
+            original.clone(),
+        ),
+    ] {
+        let f = fixture(Scheduling::default()).await;
+        retried_move(&f, op_id, |f| {
+            f.connector
+                .dav
+                .put_in(super::fake::OTHER, "meet.ics", "\"copy\"", &at_destination);
+            if source != original {
+                f.connector.dav.put("meet.ics", "\"edited\"", &source);
+            }
+        })
+        .await;
+        assert_eq!(
+            f.connector.dav.resource(MEET).map(|(_, d)| d),
+            Some(source),
+            "{op_id}: the source is kept"
+        );
+        assert_eq!(op_state(&f, op_id).await, "failed", "{op_id}");
+        assert_eq!(
+            f.op(op_id).await.calendar.unwrap().conflict,
+            Some(CalConflictDto::ServerWon),
+            "{op_id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_retried_move_finishes_an_unchanged_source() {
+    let f = fixture(Scheduling::default()).await;
+    retried_move(&f, "m-3", |f| {
+        let (_, data) = f.connector.dav.resource(MEET).unwrap();
+        f.connector
+            .dav
+            .put_in(super::fake::OTHER, "meet.ics", "\"copy\"", &data);
+    })
+    .await;
+    assert_eq!(op_state(&f, "m-3").await, "done");
+    assert!(
+        f.connector.dav.resource(MEET).is_none(),
+        "the source is gone"
+    );
+    assert!(f.connector.dav.resource(MOVED).is_some());
+    let op = f
+        .stores
+        .config
+        .read(|c| Ok(executor::load_one(c, "m-3")?))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(op.href.as_deref(), Some(MOVED));
+    assert_eq!(op.calendar_href.as_deref(), Some(super::fake::OTHER));
 }
 
 #[tokio::test]

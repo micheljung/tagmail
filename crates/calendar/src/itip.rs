@@ -264,6 +264,41 @@ pub fn apply_update(
     Ok(out.to_string())
 }
 
+/// [`apply_update`] for a published event (PUBLISH or a plain `.ics`): no
+/// VEVENT ends up with a SEQUENCE or DTSTAMP above the stored one's (that
+/// of the same RECURRENCE-ID, else the master's), so whoever published it
+/// cannot make the organizer's later updates read as already applied.
+pub fn apply_published(stored_ics: &[u8], incoming: &[u8], me: &str) -> Result<String, ItipError> {
+    let stored = parse(stored_ics)?;
+    let uid = stored_uid(&stored);
+    let held: HashMap<Option<OffsetDateTime>, (u32, Option<OffsetDateTime>)> = stored
+        .events
+        .iter()
+        .filter(|event| event.uid == uid)
+        .map(|event| {
+            let key = instance(event.recurrence_id.as_ref());
+            (key, (event.sequence, event.dtstamp))
+        })
+        .collect();
+    let master = held.get(&None).copied();
+    let mut out = parse(apply_update(stored_ics, incoming, me)?.as_bytes())?;
+    for (event, &id) in out.events.iter().zip(&out.components) {
+        let key = instance(event.recurrence_id.as_ref());
+        let ceiling = held.get(&key).copied().or(master);
+        let Some((sequence, stamp)) = ceiling.filter(|_| event.uid == uid) else {
+            continue;
+        };
+        let component = &mut out.raw.components[index(id)];
+        if event.sequence > sequence {
+            set_property(component, sequence_entry(i64::from(sequence)));
+        }
+        if let Some(stamp) = stamp.filter(|s| event.dtstamp.is_none_or(|d| d > *s)) {
+            set_property(component, dtstamp(stamp));
+        }
+    }
+    Ok(out.raw.to_string())
+}
+
 /// The stored object with `STATUS:CANCELLED` on every VEVENT the CANCEL
 /// names: the whole series when it has no RECURRENCE-ID, otherwise only
 /// that instance, added as an override built from the master if needed.

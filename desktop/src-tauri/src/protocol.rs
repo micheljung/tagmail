@@ -220,10 +220,10 @@ impl<B: Backend> Shell<B> {
                 },
                 Err(resp) => resp,
             },
-            (&Method::POST, "unpair") => {
-                backend.unpair().await;
-                return None;
-            }
+            (&Method::POST, "unpair") => match backend.unpair().await {
+                Ok(()) => return None,
+                Err(resp) => resp,
+            },
             (&Method::GET, "settings") => api::Response::json(200, &backend.settings()),
             (&Method::PATCH, "settings") => match parse::<DesktopSettingsPatchDto>(body) {
                 Ok(patch) => match backend.update_settings(patch) {

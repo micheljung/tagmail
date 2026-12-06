@@ -22,10 +22,11 @@ function item(patch: Partial<OutboxItemDto>): OutboxItemDto {
 function setup(rows: OutboxItemDto[]) {
 	const shown: { text: string; actions: string[] }[] = [];
 	const retryOutbox = vi.fn((id: number) => Promise.resolve(item({ id, status: 'queued' })));
+	const cancelOutbox = vi.fn((id: number) => Promise.resolve(item({ id })));
 	const api: OutboxApi = {
 		send: (body: { opId: string }) => Promise.resolve({ opId: body.opId, status: 'queued' }),
 		outbox: () => Promise.resolve(rows),
-		cancelOutbox: (id: number) => Promise.resolve(item({ id })),
+		cancelOutbox,
 		retryOutbox
 	};
 	const outbox = new Outbox(
@@ -43,7 +44,7 @@ function setup(rows: OutboxItemDto[]) {
 			next: 'e:1',
 			more: false
 		});
-	return { outbox, retryOutbox, shown, event };
+	return { outbox, retryOutbox, cancelOutbox, shown, event };
 }
 
 describe('Outbox', () => {
@@ -70,6 +71,23 @@ describe('Outbox', () => {
 		await outbox.retry(outbox.failed[0]);
 		expect(retryOutbox).toHaveBeenCalledWith(7);
 		expect(outbox.failed).toEqual([]);
+	});
+
+	it('asks before resending a message the server may have delivered', async () => {
+		const { outbox, shown, event } = setup([item({})]);
+		await outbox.send(3, 'Hi');
+		event('upsert', { status: 'unknown', error: 'timed out' });
+		expect(outbox.failed).toMatchObject([{ status: 'unknown', error: 'timed out' }]);
+		expect(shown.at(-1)).toEqual({ text: '“Hi” may not have been sent', actions: ['Retry'] });
+	});
+
+	it('cancels a stuck send on the server, so no device sends it later', async () => {
+		const { outbox, event, cancelOutbox } = setup([item({})]);
+		await outbox.send(3, 'Hi');
+		event('upsert', { status: 'unknown', error: 'timed out' });
+		await outbox.cancel(outbox.failed[0]);
+		expect(cancelOutbox).toHaveBeenCalledWith(7);
+		expect(outbox.items).toEqual([]);
 	});
 
 	it('restores unsent items from an earlier visit', async () => {

@@ -65,6 +65,11 @@ pub trait ImapSession: Send {
     /// with a `NONEXISTENT` code for one that is already gone.
     fn delete_mailbox(&mut self, name: &str) -> impl Future<Output = Result<()>> + Send;
 
+    /// Renames `from` to `to` with its messages and sub-folders. A server
+    /// answers NO with `NONEXISTENT` when `from` is gone and with
+    /// `ALREADYEXISTS` when `to` exists.
+    fn rename_mailbox(&mut self, from: &str, to: &str) -> impl Future<Output = Result<()>> + Send;
+
     /// The prefix of the personal namespace (RFC 2342), e.g. `INBOX.`;
     /// `None` without NAMESPACE.
     fn personal_namespace(&mut self) -> impl Future<Output = Result<Option<String>>> + Send;
@@ -728,6 +733,15 @@ impl ImapSession for TokioSession {
     async fn delete_mailbox(&mut self, name: &str) -> Result<()> {
         self.run(CommandBody::Delete {
             mailbox: Self::mailbox(name)?,
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn rename_mailbox(&mut self, from: &str, to: &str) -> Result<()> {
+        self.run(CommandBody::Rename {
+            from: Self::mailbox(from)?,
+            to: Self::mailbox(to)?,
         })
         .await?;
         Ok(())

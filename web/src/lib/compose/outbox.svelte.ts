@@ -51,8 +51,9 @@ export class Outbox {
 		this.#uuid = uuid;
 	}
 
+	/** Failed sends and those the server may have delivered (`unknown`). */
 	get failed(): Sending[] {
-		return this.items.filter((i) => i.status === 'failed');
+		return this.items.filter((i) => stuck(i.status));
 	}
 
 	async send(draftId: number, subject: string): Promise<void> {
@@ -84,7 +85,7 @@ export class Outbox {
 	}
 
 	async cancel(item: Sending): Promise<void> {
-		if (item.id === null || item.status !== 'queued') return;
+		if (item.id === null || !(item.status === 'queued' || stuck(item.status))) return;
 		try {
 			await this.#api.cancelOutbox(item.id);
 			this.items = this.items.filter((i) => i.opId !== item.opId);
@@ -132,7 +133,7 @@ export class Outbox {
 			const known = this.items.find((i) => i.opId === row.opId);
 			if (known) {
 				this.#update(row.opId, { id: row.id, status: row.status, error: row.error });
-			} else if (row.status === 'failed' || row.status === 'queued' || row.status === 'sending') {
+			} else if (stuck(row.status) || row.status === 'queued' || row.status === 'sending') {
 				this.items = [
 					...this.items,
 					{
@@ -182,8 +183,13 @@ export class Outbox {
 		if (!before) return;
 		const after = { ...before, ...patch };
 		this.items = this.items.map((i) => (i.opId === opId ? after : i));
-		if (after.status === 'failed' && before.status !== 'failed') {
-			this.#notify.show(`Couldn't send “${after.subject || '(no subject)'}”`, {
+		if (stuck(after.status) && before.status !== after.status) {
+			const subject = after.subject || '(no subject)';
+			const text =
+				after.status === 'unknown'
+					? `“${subject}” may not have been sent`
+					: `Couldn't send “${subject}”`;
+			this.#notify.show(text, {
 				tone: 'error',
 				key: `send:${opId}`,
 				duration: 0,
@@ -194,11 +200,16 @@ export class Outbox {
 			this.#notify.show('Message sent', { key: `send:${opId}` });
 		} else if (
 			(before.id === null && after.id !== null) ||
-			(before.status !== after.status && after.status !== 'failed')
+			(before.status !== after.status && !stuck(after.status))
 		) {
 			this.#progress(after);
 		}
 	}
+}
+
+/** Waits for the user: failed, or possibly delivered and not resent on its own. */
+function stuck(status: OutboxStateDto): boolean {
+	return status === 'failed' || status === 'unknown';
 }
 
 function message(e: unknown): string {

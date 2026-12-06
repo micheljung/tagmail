@@ -92,11 +92,14 @@
 					<div class="what">
 						<strong>Send “{item.subject || '(no subject)'}”</strong>
 						<span>
-							<span class="badge">Failed</span>
+							<span class="badge">{item.status === 'unknown' ? 'Not confirmed' : 'Failed'}</span>
 							{#if item.error}<span class="err">{item.error}</span>{/if}
 						</span>
 					</div>
 					<button class="btn" onclick={() => void outbox.retry(item)}>Retry</button>
+					{#if item.id !== null}
+						<button class="btn ghost" onclick={() => void outbox.cancel(item)}>Cancel</button>
+					{/if}
 					<button class="btn ghost" onclick={() => outbox.dismiss(item)}>Discard</button>
 				</li>
 			{/each}

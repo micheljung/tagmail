@@ -1048,7 +1048,296 @@ async fn folder_jobs_go_with_their_account() {
 
 #[test]
 fn schema_constants_count_the_migrations() {
-    assert_eq!((CONFIG_SCHEMA, CACHE_SCHEMA), (16, 9));
+    assert_eq!((CONFIG_SCHEMA, CACHE_SCHEMA), (19, 9));
+}
+
+#[tokio::test]
+async fn config_v17_adds_the_unknown_outbox_state() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("config.db");
+    {
+        let conn = open_raw(&path);
+        for sql in [
+            include_str!("../migrations/config/V1__init.sql"),
+            include_str!("../migrations/config/V2__image_sender.sql"),
+            include_str!("../migrations/config/V3__compose.sql"),
+            include_str!("../migrations/config/V4__outbox_file.sql"),
+            include_str!("../migrations/config/V5__multi_account.sql"),
+            include_str!("../migrations/config/V6__default_identity.sql"),
+            include_str!("../migrations/config/V7__draft_client_id.sql"),
+            include_str!("../migrations/config/V8__push_subscription.sql"),
+            include_str!("../migrations/config/V9__caldav.sql"),
+            include_str!("../migrations/config/V10__cal_op.sql"),
+            include_str!("../migrations/config/V11__cal_op_dtstamp.sql"),
+            include_str!("../migrations/config/V12__oauth.sql"),
+            include_str!("../migrations/config/V13__personal_namespace.sql"),
+            include_str!("../migrations/config/V14__folder_job.sql"),
+            include_str!("../migrations/config/V15__contacts.sql"),
+            include_str!("../migrations/config/V16__carddav.sql"),
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 16).unwrap();
+        conn.execute_batch(
+            "INSERT INTO account (id, name, imap_host, imap_port, imap_tls, smtp_host, \
+             smtp_port, smtp_tls, username, secret_ct, secret_nonce) \
+             VALUES (1, 'a', 'i', 993, 'tls', 's', 465, 'tls', 'u', x'00', x'00'); \
+             INSERT INTO outbox (id, op_id, account_id, msgid_hdr, sender, recipients, \
+             subject, state, mime_file) VALUES \
+             (1, 'a', 1, 'a@x', 'u@x', '[]', 'A', 'sending', 'a.eml'), \
+             (2, 'b', 1, 'b@x', 'u@x', '[]', 'B', 'queued', 'b.eml'), \
+             (9, 'c', 1, 'c@x', 'u@x', '[]', 'C', 'failed', NULL); \
+             DELETE FROM outbox WHERE id = 9;",
+        )
+        .unwrap();
+    }
+    let db = ConfigDb::open(&path).unwrap();
+    assert_eq!(user_version(&db).await, CONFIG_SCHEMA);
+    let rows = db
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT op_id, state, mime_file, data_at IS NOT NULL FROM outbox ORDER BY id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, bool>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (
+                "a".to_owned(),
+                "sending".to_owned(),
+                Some("a.eml".to_owned()),
+                true
+            ),
+            (
+                "b".to_owned(),
+                "queued".to_owned(),
+                Some("b.eml".to_owned()),
+                false
+            ),
+        ],
+        "an old 'sending' item counts as past DATA"
+    );
+    let id = db
+        .write(|c| {
+            c.execute(
+                "INSERT INTO outbox (op_id, account_id, msgid_hdr, sender, recipients, subject, \
+                 state) VALUES ('d', 1, 'd@x', 'u@x', '[]', 'D', 'unknown')",
+                [],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+        .await
+        .unwrap();
+    assert_eq!(id, 10, "ids of removed items are not reused");
+    integrity(&db).await;
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn config_v18_keeps_op_seen_and_adds_the_cancelled_send_kind() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("config.db");
+    {
+        let conn = open_raw(&path);
+        for sql in [
+            include_str!("../migrations/config/V1__init.sql"),
+            include_str!("../migrations/config/V2__image_sender.sql"),
+            include_str!("../migrations/config/V3__compose.sql"),
+            include_str!("../migrations/config/V4__outbox_file.sql"),
+            include_str!("../migrations/config/V5__multi_account.sql"),
+            include_str!("../migrations/config/V6__default_identity.sql"),
+            include_str!("../migrations/config/V7__draft_client_id.sql"),
+            include_str!("../migrations/config/V8__push_subscription.sql"),
+            include_str!("../migrations/config/V9__caldav.sql"),
+            include_str!("../migrations/config/V10__cal_op.sql"),
+            include_str!("../migrations/config/V11__cal_op_dtstamp.sql"),
+            include_str!("../migrations/config/V12__oauth.sql"),
+            include_str!("../migrations/config/V13__personal_namespace.sql"),
+            include_str!("../migrations/config/V14__folder_job.sql"),
+            include_str!("../migrations/config/V15__contacts.sql"),
+            include_str!("../migrations/config/V16__carddav.sql"),
+            include_str!("../migrations/config/V17__outbox_unknown.sql"),
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 17).unwrap();
+        conn.execute_batch(
+            "INSERT INTO op_seen (op_id, account_id, kind, seen_at) VALUES \
+             ('m1', 1, 'mail', 7), ('c1', 1, 'cal', 8), ('k1', 2, 'contact', 9);",
+        )
+        .unwrap();
+    }
+    let db = ConfigDb::open(&path).unwrap();
+    assert_eq!(user_version(&db).await, CONFIG_SCHEMA);
+    let seen = db
+        .read(|c| {
+            let mut stmt =
+                c.prepare("SELECT op_id, account_id, kind, seen_at FROM op_seen ORDER BY op_id")?;
+            Ok(stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        seen,
+        [
+            ("c1".to_owned(), 1, "cal".to_owned(), 8),
+            ("k1".to_owned(), 2, "contact".to_owned(), 9),
+            ("m1".to_owned(), 1, "mail".to_owned(), 7),
+        ]
+    );
+    let insert = |kind: &'static str| {
+        db.write(move |c| {
+            Ok(c.execute(
+                "INSERT INTO op_seen (op_id, account_id, kind) VALUES (?1, 1, ?1)",
+                [kind],
+            )?)
+        })
+    };
+    insert("send_cancelled").await.unwrap();
+    assert!(insert("other").await.is_err(), "unknown kind accepted");
+    integrity(&db).await;
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn config_v19_keeps_uploads_and_never_reuses_their_ids() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("config.db");
+    {
+        let conn = open_raw(&path);
+        for sql in [
+            include_str!("../migrations/config/V1__init.sql"),
+            include_str!("../migrations/config/V2__image_sender.sql"),
+            include_str!("../migrations/config/V3__compose.sql"),
+            include_str!("../migrations/config/V4__outbox_file.sql"),
+            include_str!("../migrations/config/V5__multi_account.sql"),
+            include_str!("../migrations/config/V6__default_identity.sql"),
+            include_str!("../migrations/config/V7__draft_client_id.sql"),
+            include_str!("../migrations/config/V8__push_subscription.sql"),
+            include_str!("../migrations/config/V9__caldav.sql"),
+            include_str!("../migrations/config/V10__cal_op.sql"),
+            include_str!("../migrations/config/V11__cal_op_dtstamp.sql"),
+            include_str!("../migrations/config/V12__oauth.sql"),
+            include_str!("../migrations/config/V13__personal_namespace.sql"),
+            include_str!("../migrations/config/V14__folder_job.sql"),
+            include_str!("../migrations/config/V15__contacts.sql"),
+            include_str!("../migrations/config/V16__carddav.sql"),
+            include_str!("../migrations/config/V17__outbox_unknown.sql"),
+            include_str!("../migrations/config/V18__send_cancelled.sql"),
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 18).unwrap();
+        conn.execute_batch(
+            "INSERT INTO upload (id, name, content_type, size, created_at) VALUES \
+             (1, 'a.txt', 'text/plain', 1, 7), (2, 'b.pdf', 'application/pdf', 2, 8), \
+             (5, 'c.png', 'image/png', 3, 9);",
+        )
+        .unwrap();
+    }
+    let db = ConfigDb::open(&path).unwrap();
+    assert_eq!(user_version(&db).await, CONFIG_SCHEMA);
+    let rows = db
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT id, draft_id, name, content_type, size, created_at FROM upload \
+                 ORDER BY id",
+            )?;
+            Ok(stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (1, None, "a.txt".to_owned(), "text/plain".to_owned(), 1, 7),
+            (
+                2,
+                None,
+                "b.pdf".to_owned(),
+                "application/pdf".to_owned(),
+                2,
+                8
+            ),
+            (5, None, "c.png".to_owned(), "image/png".to_owned(), 3, 9),
+        ]
+    );
+    let (fk, index) = db
+        .read(|c| {
+            let fk: (String, String, String) = c.query_row(
+                "SELECT \"table\", \"from\", on_delete FROM pragma_foreign_key_list('upload')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let index: String =
+                c.query_row("SELECT name FROM pragma_index_list('upload')", [], |r| {
+                    r.get(0)
+                })?;
+            Ok((fk, index))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        fk,
+        (
+            "draft".to_owned(),
+            "draft_id".to_owned(),
+            "SET NULL".to_owned()
+        )
+    );
+    assert_eq!(index, "upload_draft");
+    let ids = db
+        .write(|c| {
+            let mut ids = Vec::new();
+            for _ in 0..2 {
+                let highest: i64 = c.query_row("SELECT max(id) FROM upload", [], |r| r.get(0))?;
+                c.execute("DELETE FROM upload WHERE id = ?1", [highest])?;
+                c.execute(
+                    "INSERT INTO upload (name, content_type, size) VALUES ('n', 'text/plain', 1)",
+                    [],
+                )?;
+                ids.push(c.last_insert_rowid());
+            }
+            Ok(ids)
+        })
+        .await
+        .unwrap();
+    assert_eq!(ids, [6, 7], "the id of a removed upload is not reused");
+    integrity(&db).await;
+    db.close().await.unwrap();
 }
 
 #[tokio::test]

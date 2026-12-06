@@ -102,7 +102,9 @@ impl Replica {
             Err(ComposeError::Unavailable(_)) => return Ok(false),
             Err(e) => return Err(e),
         };
-        let Some(item) = item.filter(|i| i.status == OutboxStateDto::Failed) else {
+        let Some(item) =
+            item.filter(|i| matches!(i.status, OutboxStateDto::Failed | OutboxStateDto::Unknown))
+        else {
             return Ok(false);
         };
         let builder = self
@@ -460,8 +462,17 @@ impl Replica {
                 Ok(())
             }
             OutboxStateDto::Sent => self.finish(o).await,
-            OutboxStateDto::Failed => {
-                let error = error.unwrap_or_else(|| "sending failed".to_owned());
+            // The replica has no state of its own for a send the server
+            // may have delivered; `failed` offers the same Retry and
+            // Cancel, and the server's error says what happened.
+            OutboxStateDto::Failed | OutboxStateDto::Unknown => {
+                let error = error.unwrap_or_else(|| {
+                    if status == OutboxStateDto::Unknown {
+                        "sending broke off; the message may have been delivered".to_owned()
+                    } else {
+                        "sending failed".to_owned()
+                    }
+                });
                 self.set_outbox(o, OutboxState::Failed, Some(&error), None)
                     .await
             }
@@ -490,7 +501,19 @@ impl Replica {
                     {
                         Ok(status) => self.apply_status(&o, status.status, None).await?,
                         Err(e) if halts(&e) => return Err(e.into()),
-                        Err(e) => tracing::debug!(op = %o.op_id, error = %e, "send status unknown"),
+                        // Refused, e.g. cancelled on another device: the
+                        // item fails here too instead of being posted again
+                        // on every flush.
+                        Err(e) => match rejected(&e) {
+                            Some(body) => {
+                                let message = body.message.clone();
+                                self.set_outbox(&o, OutboxState::Failed, Some(&message), None)
+                                    .await?
+                            }
+                            None => {
+                                tracing::debug!(op = %o.op_id, error = %e, "send status unknown")
+                            }
+                        },
                     }
                 }
             }

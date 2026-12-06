@@ -386,7 +386,7 @@ fn internal(e: Error) -> WriteError {
     WriteError::internal(e)
 }
 
-fn op_path(op_id: &str) -> String {
+pub(crate) fn op_path(op_id: &str) -> String {
     format!(
         "api/ops/{}",
         percent_encoding::utf8_percent_encode(op_id, percent_encoding::NON_ALPHANUMERIC)
@@ -394,7 +394,7 @@ fn op_path(op_id: &str) -> String {
 }
 
 /// A failed retry or discard on the server, as the SPA should see it.
-fn server_error(e: ClientError) -> WriteError {
+pub(crate) fn server_error(e: ClientError) -> WriteError {
     match e {
         ClientError::Api { status: 404, body } => WriteError::NotFound(body.message),
         ClientError::Api { status, body } if (400..500).contains(&status) => {

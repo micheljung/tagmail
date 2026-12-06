@@ -219,6 +219,16 @@ pub struct FakeServer {
     /// A DELETE removes the mailbox, then the connection drops before the
     /// answer arrives.
     pub drop_after_delete: bool,
+    /// Every RENAME the server performed: old and new name, in order.
+    pub renamed: Vec<(String, String)>,
+    /// RENAMEs fail with NO, like a server that refuses them.
+    pub fail_renames: bool,
+    /// A RENAME renames the mailbox, then the connection drops before the
+    /// answer arrives.
+    pub drop_after_rename: bool,
+    /// Messages another client appends to a mailbox right after the next
+    /// STATUS of it has answered; consumed by that STATUS.
+    pub append_after_status: Vec<(String, FakeMsg)>,
     /// EXPUNGEs fail like a dropped connection, before removing anything.
     pub fail_expunges: bool,
     /// The password a login must present; any when `None`.
@@ -310,6 +320,10 @@ pub fn server(caps: &[&str]) -> Shared {
         noselect: Vec::new(),
         deleted: Vec::new(),
         drop_after_delete: false,
+        renamed: Vec::new(),
+        fail_renames: false,
+        drop_after_rename: false,
+        append_after_status: Vec::new(),
         fail_expunges: false,
         password: None,
         logins: 0,
@@ -682,6 +696,45 @@ impl ImapSession for FakeSession {
         Ok(())
     }
 
+    async fn rename_mailbox(&mut self, from: &str, to: &str) -> Result<()> {
+        let mut server = self.server();
+        if server.fail_renames {
+            return Err(Error::No {
+                code: None,
+                text: "rename refused".into(),
+            });
+        }
+        if !server.mailboxes.iter().any(|m| m.name == from) {
+            return Err(Error::No {
+                code: Some("NONEXISTENT".into()),
+                text: from.into(),
+            });
+        }
+        if server.mailboxes.iter().any(|m| m.name == to) {
+            return Err(Error::No {
+                code: Some("ALREADYEXISTS".into()),
+                text: to.into(),
+            });
+        }
+        // Sub-folders move along, as RFC 3501 6.3.5 has it.
+        let delimiter = server.delimiter;
+        let prefix = format!("{from}{delimiter}");
+        for m in &mut server.mailboxes {
+            if m.name == from {
+                m.name = to.to_owned();
+            } else if let Some(rest) = m.name.strip_prefix(&prefix) {
+                m.name = format!("{to}{delimiter}{rest}");
+            }
+        }
+        server.renamed.push((from.to_owned(), to.to_owned()));
+        if server.drop_after_rename {
+            drop(server);
+            self.broken = true;
+            return Err(closed());
+        }
+        Ok(())
+    }
+
     async fn select(&mut self, name: &str, options: SelectOptions) -> Result<SelectedMailbox> {
         let server = lock(&self.server);
         let mb = server
@@ -729,7 +782,7 @@ impl ImapSession for FakeSession {
     }
 
     async fn status(&mut self, name: &str) -> Result<MailboxStatus> {
-        let server = self.server();
+        let mut server = self.server();
         let mb = server
             .mailboxes
             .iter()
@@ -739,6 +792,13 @@ impl ImapSession for FakeSession {
                 code: Some("NONEXISTENT".into()),
                 text: name.into(),
             })?;
+        let (late, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut server.append_after_status)
+            .into_iter()
+            .partition(|(to, _)| to == name);
+        server.append_after_status = rest;
+        for (to, msg) in late {
+            server.append(&to, msg);
+        }
         drop(server);
         Ok(MailboxStatus {
             messages: Some(u32::try_from(mb.msgs.len()).unwrap_or(u32::MAX)),
@@ -1372,5 +1432,29 @@ mod tests {
         assert_eq!(names, ["INBOX", "Sent", "Archive"]);
         let err = session.delete_mailbox("Work").await.unwrap_err();
         assert!(matches!(err, Error::No { code: Some(c), .. } if c == "NONEXISTENT"));
+    }
+
+    #[tokio::test]
+    async fn rename_mailbox_moves_children_and_keeps_messages() {
+        let srv = server(CAPS);
+        {
+            let mut s = lock(&srv);
+            s.add_mailbox("Work", None, 400);
+            s.add_mailbox("Work/Sub", None, 401);
+            s.append("Work", FakeMsg::new("w@x", "s", "a@x", "b@x", 1));
+        }
+        let mut session = FakeConnector(srv.clone()).session();
+        session.rename_mailbox("Work", "Old").await.unwrap();
+        let st = session.status("Old").await.unwrap();
+        assert_eq!(
+            (st.messages, st.uid_validity),
+            (Some(1), Some(UidValidity(400)))
+        );
+        assert_eq!(session.status("Old/Sub").await.unwrap().messages, Some(0));
+        let err = session.rename_mailbox("Work", "New").await.unwrap_err();
+        assert!(matches!(err, Error::No { code: Some(c), .. } if c == "NONEXISTENT"));
+        let err = session.rename_mailbox("Old", "Sent").await.unwrap_err();
+        assert!(matches!(err, Error::No { code: Some(c), .. } if c == "ALREADYEXISTS"));
+        assert_eq!(lock(&srv).renamed, [("Work".into(), "Old".into())]);
     }
 }

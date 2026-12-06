@@ -17,8 +17,8 @@ use tagmail_api_core::dto::AddressDto;
 use tagmail_api_core::{BoxFuture, ChangeFeed};
 use tagmail_core::{AccountId, SpecialUse};
 use tagmail_engine::{
-    AccountSettings, ConnectorFactory, Engine, EngineConfig, SmtpError, SmtpSender, SmtpServer,
-    Stores,
+    AccountSettings, BeforeData, ConnectorFactory, Engine, EngineConfig, SmtpError, SmtpSender,
+    SmtpServer, Stores,
 };
 use tagmail_imap::*;
 use tagmail_store::rusqlite::params;
@@ -86,6 +86,9 @@ impl ImapSession for SinkSession {
     }
     async fn delete_mailbox(&mut self, _: &str) -> Result<()> {
         unsupported("DELETE")
+    }
+    async fn rename_mailbox(&mut self, _: &str, _: &str) -> Result<()> {
+        unsupported("RENAME")
     }
     async fn personal_namespace(&mut self) -> Result<Option<String>> {
         unsupported("NAMESPACE")
@@ -246,9 +249,11 @@ impl SmtpSender for SinkSmtp {
         _: String,
         _: Vec<String>,
         message: PathBuf,
+        before_data: BeforeData,
     ) -> BoxFuture<std::result::Result<(), SmtpError>> {
         let bytes = self.bytes.clone();
         Box::pin(async move {
+            before_data().await?;
             let mut file = tokio::fs::File::open(message).await.unwrap();
             let mut buf = vec![0u8; CHUNK];
             loop {

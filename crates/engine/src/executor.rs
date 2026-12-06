@@ -367,7 +367,10 @@ impl<F: ConnectorFactory> Engine<F> {
                     "UPDATE pending_op SET state = 'pending' WHERE state = 'running'",
                     [],
                 )?;
-                tx.execute("DELETE FROM op_seen WHERE seen_at < ?1", [cutoff])?;
+                tx.execute(
+                    "DELETE FROM op_seen WHERE seen_at < ?1 AND kind <> ?2",
+                    params![cutoff, crate::compose::SEND_CANCELLED],
+                )?;
                 tx.execute(
                     "DELETE FROM pending_op WHERE state = 'done' AND created_at < ?1",
                     [cutoff],
