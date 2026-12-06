@@ -87,6 +87,9 @@ impl ImapSession for SinkSession {
     async fn delete_mailbox(&mut self, _: &str) -> Result<()> {
         unsupported("DELETE")
     }
+    async fn rename_mailbox(&mut self, _: &str, _: &str) -> Result<()> {
+        unsupported("RENAME")
+    }
     async fn personal_namespace(&mut self) -> Result<Option<String>> {
         unsupported("NAMESPACE")
     }

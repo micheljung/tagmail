@@ -687,7 +687,10 @@
 				{/if}
 				<p class="help">
 					Messages flagged \Deleted move to Archive still flagged. Horde and Thunderbird show the
-					label as a keyword (tag). If the folder changes while it is converted, it is kept.
+					label as a keyword (tag). If mail arrives in the folder while it is converted, the folder
+					and that mail are kept. Right before the delete the folder is renamed for a moment; mail
+					filed into it then goes where your server puts mail for a missing folder, usually the
+					inbox.
 				</p>
 				{#if convertError && !convertError.field}
 					<p class="error" role="alert">{convertError.text}</p>
