@@ -1312,16 +1312,75 @@ impl Exec<'_> {
     }
 }
 
-/// Records `outcome` on `op`.
-fn settle(dir: &Path, op: &mut CalOp, outcome: Outcome) {
+/// What settling an op leaves to do with its files. The state names the
+/// files to keep, so they change only once that state is saved: a crash or
+/// a failed write before then leaves the op its file to run again with.
+enum Files {
+    Keep,
+    /// A done op's files.
+    Remove(Vec<String>),
+    /// A rejected edit `from`, copied to `to` before the state that names
+    /// `to` is saved; `from` goes once it is.
+    Conflict {
+        from: String,
+        to: String,
+    },
+}
+
+impl Files {
+    /// Before the state is saved: copies a rejected edit to its conflict
+    /// name. On failure the edit stays where it is.
+    fn prepare(self, dir: &Path, op: &mut CalOp) -> Self {
+        let Files::Conflict { from, to } = self else {
+            return self;
+        };
+        let copied = std::fs::copy(dir.join(&from), dir.join(&to))
+            .and_then(|_| std::fs::File::open(dir.join(&to))?.sync_all());
+        match copied {
+            Ok(()) => Files::Conflict { from, to },
+            Err(e) => {
+                tracing::warn!(op = %op.op_id, error = %e, "cannot keep a rejected edit");
+                let _ = std::fs::remove_file(dir.join(&to));
+                op.conflict_ics_file = None;
+                op.ics_file = Some(from);
+                Files::Keep
+            }
+        }
+    }
+
+    /// After the state is saved (`saved`) or not.
+    fn finish(self, dir: &Path, saved: bool) {
+        match (self, saved) {
+            (Files::Keep, _) | (Files::Remove(_), false) => {}
+            (Files::Remove(names), true) => {
+                for name in names {
+                    let _ = std::fs::remove_file(dir.join(name));
+                }
+            }
+            (Files::Conflict { from, .. }, true) => {
+                let _ = std::fs::remove_file(dir.join(from));
+            }
+            (Files::Conflict { to, .. }, false) => {
+                let _ = std::fs::remove_file(dir.join(to));
+            }
+        }
+    }
+}
+
+/// Records `outcome` on `op`; what to do with its files once that is
+/// saved.
+fn settle(op: &mut CalOp, outcome: Outcome) -> Files {
     match outcome {
         Outcome::Done => {
             op.state = OpState::Done;
             op.error = None;
             op.next_at = None;
-            remove_files(dir, op);
-            op.ics_file = None;
-            op.conflict_ics_file = None;
+            Files::Remove(
+                [op.ics_file.take(), op.conflict_ics_file.take()]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+            )
         }
         Outcome::Retry(error) => {
             op.attempts += 1;
@@ -1334,12 +1393,14 @@ fn settle(dir: &Path, op: &mut CalOp, outcome: Outcome) {
                 op.next_at = Some(now_secs().saturating_add(wait));
             }
             op.error = Some(error);
+            Files::Keep
         }
         Outcome::Failed(error) => {
             op.attempts += 1;
             op.state = OpState::Failed;
             op.next_at = None;
             op.error = Some(error);
+            Files::Keep
         }
         Outcome::ServerWon(etag) => {
             op.attempts += 1;
@@ -1348,17 +1409,15 @@ fn settle(dir: &Path, op: &mut CalOp, outcome: Outcome) {
             op.error =
                 Some("the event changed on the server; re-apply or discard this edit".to_owned());
             op.server_won = true;
-            if let Some(name) = op.ics_file.take() {
-                let conflict = format!("{}.{CONFLICT_EXTENSION}", op.op_id);
-                match std::fs::rename(dir.join(&name), dir.join(&conflict)) {
-                    Ok(()) => op.conflict_ics_file = Some(conflict),
-                    Err(e) => {
-                        tracing::warn!(op = %op.op_id, error = %e, "cannot keep a rejected edit");
-                        op.ics_file = Some(name);
-                    }
-                }
-            }
             op.if_match = etag;
+            match op.ics_file.take() {
+                Some(from) => {
+                    let to = format!("{}.{CONFLICT_EXTENSION}", op.op_id);
+                    op.conflict_ics_file = Some(to.clone());
+                    Files::Conflict { from, to }
+                }
+                None => Files::Keep,
+            }
         }
     }
 }
@@ -1420,7 +1479,7 @@ pub(crate) async fn run_account(
         };
         let outcome = exec.run(&mut op).await;
         tracing::info!(op = %op.op_id, kind = op.kind.as_str(), outcome = ?outcome, "calendar op ran");
-        settle(&dir, &mut op, outcome);
+        let files = settle(&mut op, outcome).prepare(&dir, &mut op);
         let row = op.clone();
         let saved = stores
             .config
@@ -1433,6 +1492,7 @@ pub(crate) async fn run_account(
                 })
             })
             .await;
+        files.finish(&dir, saved.is_ok());
         match saved {
             Ok(released) => replied |= released > 0,
             Err(e) => tracing::error!(op = %op.op_id, error = %e, "cannot record a calendar op"),
@@ -1514,9 +1574,8 @@ fn held(conn: &Connection, op_id: &str) -> rusqlite::Result<Vec<i64>> {
 /// failure.
 pub(crate) async fn defer(stores: &Stores, ops: Vec<CalOp>, error: &str) {
     tracing::warn!(error, ops = ops.len(), "calendar ops wait");
-    let dir = ics_dir(stores);
     for mut op in ops {
-        settle(&dir, &mut op, Outcome::Retry(error.to_owned()));
+        settle(&mut op, Outcome::Retry(error.to_owned()));
         let row = op.clone();
         if let Err(e) = stores
             .config

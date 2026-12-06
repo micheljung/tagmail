@@ -1876,6 +1876,109 @@ async fn a_rerun_after_its_write_landed_is_done() {
     f.engine.shutdown().await;
 }
 
+/// Runs the due calendar ops once, outside the runner.
+async fn run_due(f: &Fixture) {
+    let ops = executor::due(&f.stores).await.unwrap();
+    let account = super::load(&f.stores, ACCOUNT).await.unwrap().unwrap();
+    executor::run_account(&f.stores, &f.connector.dav, &account, ops).await;
+}
+
+async fn op_state(f: &Fixture, op_id: &str) -> String {
+    let id = op_id.to_owned();
+    f.stores
+        .config
+        .read(move |c| {
+            Ok(
+                c.query_row("SELECT state FROM cal_op WHERE op_id = ?1", [id], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_op_keeps_its_file_until_its_state_is_saved() {
+    let f = fixture(Scheduling::default()).await;
+    f.engine.shutdown().await;
+    let edit = vevent(1, "20261102T120000Z", "ACCEPTED", None).replace("Review", "Edited");
+    f.connector.dav.put(
+        "meet.ics",
+        "\"before\"",
+        &vevent(0, "20261101T120000Z", "ACCEPTED", None),
+    );
+    f.connector
+        .dav
+        .put("lost.ics", "\"theirs\"", &edit.replace("Edited", "Theirs"));
+    let dir = executor::ics_dir(&f.stores);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut ops = Vec::new();
+    for (op_id, uid, href) in [("s-1", "u-1", MEET), ("s-2", "u-2", "/home/work/lost.ics")] {
+        std::fs::write(dir.join(format!("{op_id}.ics")), &edit).unwrap();
+        let mut op = CalOp::new(op_id.into(), ACCOUNT, CalOpKind::Put, uid.into());
+        op.calendar_href = Some(WORK.into());
+        op.href = Some(href.into());
+        op.if_match = Some("\"before\"".into());
+        op.ics_file = Some(format!("{op_id}.ics"));
+        ops.push(op);
+    }
+    f.stores
+        .config
+        .write(move |tx| {
+            for op in &ops {
+                executor::insert(tx, op)?;
+            }
+            tx.execute_batch(
+                "CREATE TRIGGER disk_full BEFORE UPDATE OF state ON cal_op \
+                 WHEN NEW.state != 'running' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    run_due(&f).await;
+    assert!(
+        f.connector.dav.resource(MEET).unwrap().1.contains("Edited"),
+        "s-1's write landed"
+    );
+    for op_id in ["s-1", "s-2"] {
+        assert_eq!(
+            op_state(&f, op_id).await,
+            "running",
+            "{op_id} was not saved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(format!("{op_id}.ics"))).unwrap(),
+            edit,
+            "{op_id} keeps its file"
+        );
+        assert!(!dir.join(format!("{op_id}.conflict.ics")).exists());
+    }
+
+    f.stores
+        .config
+        .write(|tx| Ok(tx.execute_batch("DROP TRIGGER disk_full")?))
+        .await
+        .unwrap();
+    executor::recover(&f.stores).await;
+    run_due(&f).await;
+    assert_eq!(
+        op_state(&f, "s-1").await,
+        "done",
+        "the re-run finds its write"
+    );
+    assert!(!dir.join("s-1.ics").exists());
+    assert_eq!(op_state(&f, "s-2").await, "failed");
+    assert!(!dir.join("s-2.ics").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("s-2.conflict.ics")).unwrap(),
+        edit,
+        "the rejected edit is kept"
+    );
+}
+
 #[tokio::test]
 async fn a_cancelled_invitation_of_an_edit_reads_cancelled() {
     let f = fixture(Scheduling::default()).await;
