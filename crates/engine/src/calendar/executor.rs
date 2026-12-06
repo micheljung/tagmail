@@ -633,6 +633,62 @@ fn newer_than(invite: &Calendar, uid: &str, stored: &str) -> bool {
     !itip_auth::already_applied(false, incoming, &held)
 }
 
+/// What an import of `object` writes over the server copy `stored` of
+/// `uid`: the incoming version merged as an update, which keeps my
+/// PARTSTAT; `None` when the copy has this or a newer version. The copy's
+/// ORGANIZER stays authoritative: another one is written only over the
+/// copy the owner confirmed replacing (`pinned`, its ETag).
+fn imported_over(
+    stored: &Resource,
+    object: &str,
+    uid: &str,
+    me: &str,
+    pinned: Option<&str>,
+) -> Result<Option<String>, String> {
+    let incoming = tagmail_calendar::parse(object.as_bytes())
+        .map_err(|e| format!("the calendar cannot be read: {e}"))?;
+    let held = tagmail_calendar::parse(stored.data.as_bytes())
+        .map_err(|e| format!("{uid} in the calendar cannot be read: {e}"))?;
+    let of_uid = |c: &Calendar| -> Vec<tagmail_calendar::Event> {
+        c.events.iter().filter(|e| e.uid == uid).cloned().collect()
+    };
+    let (theirs, ours) = (of_uid(&incoming), of_uid(&held));
+    let newest = |events: &[tagmail_calendar::Event]| {
+        events
+            .iter()
+            .max_by_key(|e| (e.recurrence_id.is_none(), e.sequence, e.dtstamp))
+            .map(|e| (e.sequence, e.dtstamp.map(OffsetDateTime::unix_timestamp)))
+    };
+    if let (Some((sequence, dtstamp)), Some(held)) = (newest(&theirs), newest(&ours)) {
+        let held = itip_auth::StoredVersion {
+            sequence: held.0,
+            dtstamp: held.1,
+            cancelled: false,
+            partstat: None,
+            organizer: None,
+        };
+        let version = itip_auth::IncomingVersion { sequence, dtstamp };
+        if itip_auth::already_applied(false, version, &held) {
+            return Ok(None);
+        }
+    }
+    let organizer = |events: &[tagmail_calendar::Event]| {
+        itip_auth::uid_organizer(&events.iter().collect::<Vec<_>>()).cloned()
+    };
+    let same = itip_auth::same_organizer(
+        organizer(&ours).as_ref().map(|o| o.address.as_str()),
+        organizer(&theirs).as_ref(),
+    );
+    if !same && (pinned.is_none() || pinned != stored.etag.as_deref()) {
+        return Err(format!(
+            "{uid} is in the calendar with another organizer; it was not replaced"
+        ));
+    }
+    tagmail_calendar::apply_update(stored.data.as_bytes(), object.as_bytes(), me)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
 /// The server copy after a write, as [`Exec::refresh`] found it.
 #[derive(Debug)]
 enum Refreshed {
@@ -959,8 +1015,8 @@ impl Exec<'_> {
         Outcome::Failed("the event kept changing on the server; try again".to_owned())
     }
 
-    /// Puts every event of the calendar part, updating a UID the server
-    /// already has in place.
+    /// Puts every event of the calendar part; a UID the server already has
+    /// is updated in place as [`imported_over`] allows.
     async fn import(&mut self, op: &mut CalOp) -> Outcome {
         let text = match read_ics(&self.dir(), op.ics_file.as_deref()) {
             Ok(text) => text,
@@ -974,24 +1030,39 @@ impl Exec<'_> {
             return Outcome::Failed("no calendar to import into".to_owned());
         };
         let calendars = self.urls(op.calendar_href.as_deref());
+        let me = op.attendee.clone().unwrap_or_default();
         for (uid, object) in objects {
             let mut uid_retried = false;
             let mut written = false;
+            let pinned = op.if_match.as_deref().filter(|_| uid == op.uid);
             for _ in 0..MAX_REBASES {
                 let found = match self.dav.find_by_uid(&calendars, &uid).await {
                     Ok(found) => found,
                     Err(e) => return failure(e),
                 };
-                let (url, condition) = match found {
-                    Some(m) => (
-                        m.resource.href,
-                        m.resource
+                let (url, condition, body) = match found {
+                    Some(m) => {
+                        let body = match imported_over(&m.resource, &object, &uid, &me, pinned) {
+                            Ok(Some(body)) => body,
+                            Ok(None) => {
+                                written = true;
+                                break;
+                            }
+                            Err(e) => return Outcome::Failed(e),
+                        };
+                        let condition = m
+                            .resource
                             .etag
-                            .map_or(PutCondition::Overwrite, PutCondition::IfMatch),
+                            .map_or(PutCondition::Overwrite, PutCondition::IfMatch);
+                        (m.resource.href, condition, body)
+                    }
+                    None => (
+                        new_resource(&calendar, &uid),
+                        PutCondition::Create,
+                        object.clone(),
                     ),
-                    None => (new_resource(&calendar, &uid), PutCondition::Create),
                 };
-                match self.dav.put(&url, &object, condition).await {
+                match self.dav.put(&url, &body, condition).await {
                     Ok(_) => {
                         self.refresh(&url).await;
                         written = true;

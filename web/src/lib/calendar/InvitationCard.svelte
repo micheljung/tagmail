@@ -107,7 +107,8 @@
 		return {
 			opId,
 			messageId: String(messageId),
-			...(explicit ? { accountId: explicit.accountId, calendarHref: explicit.href } : {})
+			...(explicit ? { accountId: explicit.accountId, calendarHref: explicit.href } : {}),
+			...allowance()
 		};
 	}
 
@@ -158,7 +159,10 @@
 		});
 	}
 
-	const addToCalendar = () => void submit((opId) => api.importInvitation(importRequest(opId)));
+	const addToCalendar = () =>
+		confirmed('Add to calendar', () => {
+			void submit((opId) => api.importInvitation(importRequest(opId)));
+		});
 
 	const updateCalendar = () =>
 		confirmed('Update calendar', () => {

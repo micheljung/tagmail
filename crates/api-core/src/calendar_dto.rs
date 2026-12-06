@@ -28,8 +28,9 @@ pub struct InvitationDto {
     /// `null` until the account's CalDAV server is known.
     pub scheduling: Option<SchedulingDto>,
     pub auto_apply: AutoApplyDto,
-    /// The update names another ORGANIZER than the stored event: never
-    /// applied without asking, and `/apply` needs `allowOrganizerChange`.
+    /// The update (or a published event) names another ORGANIZER than the
+    /// stored event: never applied without asking, and `/apply` and
+    /// `/import` need `allowOrganizerChange`.
     pub organizer_changed: bool,
 }
 
@@ -468,6 +469,11 @@ pub struct CalImportDto {
     #[serde(default)]
     #[ts(optional)]
     pub calendar_href: Option<String>,
+    /// Replaces a stored event that names another ORGANIZER; without it
+    /// such an import answers 422.
+    #[serde(default)]
+    #[ts(optional)]
+    pub allow_organizer_change: Option<bool>,
 }
 
 /// `POST /api/calendar/apply`: applies an updated invitation or a
