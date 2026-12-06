@@ -329,10 +329,47 @@ async function statusWithEngineError(req: IncomingMessage, res: ServerResponse, 
 	});
 }
 
+/** Entities `GET /api/changes` serves only with the matching `include` (api-core `change_filter`). */
+const CALENDAR_ENTITIES = new Set(['calendar', 'event', 'cal_op', 'reminder']);
+const CONTACT_ENTITIES = new Set(['contact', 'address_book', 'contact_op']);
+/** Most changes the log keeps; older cursors are gone. */
+const CHANGE_LOG_LIMIT = 10_000;
+/** Pushed changes, oldest first, for `GET /api/changes`. */
+const changeLog: { seq: number; entity: string }[] = [];
+/** Cursors below this seq are gone. */
+let changeLogFloor = seq;
+
+function resetChangeLog() {
+	changeLog.length = 0;
+	changeLogFloor = seq;
+}
+
+/** `GET /api/changes?since=`: one page with every logged change after `since`. */
+function changesSince(res: ServerResponse, url: URL) {
+	const m = /^([0-9a-f]{16}):(0|[1-9]\d*)$/.exec(url.searchParams.get('since') ?? '');
+	if (!m) return error(res, 400, 'bad_request', 'since is not a cursor');
+	const since = Number(m[2]);
+	if (m[1] !== EPOCH || since < changeLogFloor || since > seq) {
+		return error(res, 410, 'gone', 'the change feed moved on; reload');
+	}
+	const include = url.searchParams.getAll('include').flatMap((v) => v.split(','));
+	const changes = changeLog.filter(
+		(c) =>
+			c.seq > since &&
+			(include.includes('calendar') || !CALENDAR_ENTITIES.has(c.entity)) &&
+			(include.includes('contacts') || !CONTACT_ENTITIES.has(c.entity))
+	);
+	return send(res, 200, { changes, next: cursor(), more: false });
+}
+
 function pushChanges(changes: unknown[]) {
 	if (changes.length === 0) return;
 	seq++;
 	changes = changes.map((c) => ({ ...(c as object), seq }));
+	changeLog.push(...(changes as { seq: number; entity: string }[]));
+	if (changeLog.length > CHANGE_LOG_LIMIT) {
+		changeLogFloor = changeLog.splice(0, changeLog.length - CHANGE_LOG_LIMIT).at(-1)!.seq;
+	}
 	const data = JSON.stringify({ changes, next: cursor(), more: false });
 	for (const client of sseClients)
 		client.write(`event: changes\nid: ${cursor()}\ndata: ${data}\n\n`);
@@ -528,6 +565,7 @@ async function api(req: IncomingMessage, res: ServerResponse, url: URL) {
 		});
 		return res.end(html);
 	}
+	if (path === '/api/changes' && method === 'GET') return changesSince(res, url);
 	if (path === '/api/events') {
 		res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
 		res.write(': connected\n\n');
@@ -566,6 +604,7 @@ async function mock(req: IncomingMessage, res: ServerResponse, url: URL) {
 		resetFolders();
 		resetCalendar();
 		resetContacts();
+		resetChangeLog();
 		return send(res, 204, '');
 	}
 	if (url.pathname === '/__mock/reset' && req.method === 'POST') {
@@ -587,6 +626,7 @@ async function mock(req: IncomingMessage, res: ServerResponse, url: URL) {
 		resetFolders();
 		resetCalendar();
 		resetContacts();
+		resetChangeLog();
 		return send(res, 204, '');
 	}
 	if (url.pathname === '/__mock/fresh-install' && req.method === 'POST') {

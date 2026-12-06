@@ -42,7 +42,8 @@ export class LabelJobs {
 			reset: async () => {
 				await this.load();
 				return undefined;
-			}
+			},
+			resync: () => void this.load()
 		});
 	}
 

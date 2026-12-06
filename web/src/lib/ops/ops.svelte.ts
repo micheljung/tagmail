@@ -312,11 +312,39 @@ export class OpsStore {
 
 	/** Picks up ops other tabs or an earlier visit left unsynced. */
 	async load(): Promise<void> {
+		this.#take(await this.#unsettled());
+	}
+
+	/**
+	 * After the stream opened: like `load`, and finishes the ops the server
+	 * knew before the request but lists no more, as their `done` change would;
+	 * they settled before the stream could report it.
+	 */
+	async resync(): Promise<void> {
+		const before = [...this.#ops.values()]
+			.filter((op) => op.serverKnown && op.status !== 'sending')
+			.map((op) => op.opId);
+		const listed = await this.#unsettled();
+		this.#take(listed);
+		const open = new Set(listed.map((dto) => dto.opId));
+		for (const opId of before) {
+			const op = this.#ops.get(opId);
+			if (!op || open.has(opId) || op.status === 'sending') continue;
+			this.#remember(opId);
+			this.#done(op);
+		}
+	}
+
+	async #unsettled(): Promise<OpDto[]> {
 		const [pending, failed] = await Promise.all([
 			this.#host.api.ops('pending'),
 			this.#host.api.ops('failed')
 		]);
-		for (const dto of [...pending, ...failed]) {
+		return [...pending, ...failed];
+	}
+
+	#take(listed: OpDto[]): void {
+		for (const dto of listed) {
 			const known = this.#ops.get(dto.opId);
 			if (known) {
 				known.serverKnown = true;

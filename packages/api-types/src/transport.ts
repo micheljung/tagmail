@@ -1,8 +1,12 @@
 import type { ChangesDto } from './generated/ChangesDto';
 import type { ApiErrorDto } from './generated/ApiErrorDto';
 
-/** Pushed events: SSE on the web, Tauri `emit` on the desktop. */
+/**
+ * Pushed events: SSE on the web, Tauri `emit` on the desktop. `open`: the
+ * stream is subscribed, every change after this point will be pushed.
+ */
 export type ApiEvent =
+	| { type: 'open' }
 	| { type: 'changes'; id: string; data: ChangesDto }
 	| { type: 'reset'; data: ApiErrorDto };
 

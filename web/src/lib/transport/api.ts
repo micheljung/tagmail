@@ -24,6 +24,7 @@ import type {
 	CarddavDiscoveryDto,
 	CarddavSettingsDto,
 	CarddavSettingsInputDto,
+	ChangesDto,
 	ConfirmHostDto,
 	ContactImportDto,
 	ContactImportResultDto,
@@ -200,6 +201,11 @@ export class Api {
 			cursor: resp.headers.get(CURSOR_HEADER) ?? '',
 			partial: resp.headers.get(PARTIAL_HEADER) === 'offline'
 		};
+	}
+
+	/** Mail changes after the `<epoch>:<seq>` cursor `since`; a `410` `ApiError` once it is gone. */
+	changes(since: string, signal?: AbortSignal): Promise<ChangesDto> {
+		return this.#json<ChangesDto>(`/api/changes?since=${encodeURIComponent(since)}`, { signal });
 	}
 
 	/** Asks the engine to sync the view's accounts now (`202`, no completion signal). */

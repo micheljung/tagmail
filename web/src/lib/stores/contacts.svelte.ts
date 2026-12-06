@@ -66,6 +66,11 @@ export class ContactsStore {
 	/** Bumped by every load and by `clear()`; an older load's answer is dropped. */
 	#generation = 0;
 	#loading: Promise<void> | null = null;
+
+	/** A load is on its way. */
+	get loading(): boolean {
+		return this.#loading !== null;
+	}
 	/** Change pages that arrived while a load ran; applied on top of its answer. */
 	#buffered: ChangesDto[] | null = null;
 	#failedAt = -Infinity;
@@ -122,8 +127,12 @@ export class ContactsStore {
 		return this.loaded ? Promise.resolve() : this.load();
 	}
 
-	/** Fetches the contacts and address books again (joining a running fetch). */
-	load(): Promise<void> {
+	/**
+	 * Fetches the contacts and address books again (joining a running fetch).
+	 * `fresh`: a running fetch may predate the caller's need, so fetch again after it.
+	 */
+	load(fresh = false): Promise<void> {
+		if (fresh && this.#loading) return this.#loading.catch(() => undefined).then(() => this.load());
 		if (this.#loading) return this.#loading;
 		const generation = ++this.#generation;
 		this.#buffered = [];

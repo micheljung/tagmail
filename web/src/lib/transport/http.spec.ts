@@ -78,6 +78,17 @@ describe('HttpTransport.events', () => {
 		expect(events).toEqual([{ type: 'changes', id: '00ab:9', data: page }]);
 	});
 
+	it('reports each opening of the stream until unsubscribed', () => {
+		const { transport, sources } = setup();
+		const events: ApiEvent[] = [];
+		const stop = transport.events(undefined, (e) => events.push(e));
+		sources[0].emit('open');
+		sources[0].emit('open');
+		stop();
+		sources[0].emit('open');
+		expect(events).toEqual([{ type: 'open' }, { type: 'open' }]);
+	});
+
 	it('closes the stream on reset', () => {
 		const { transport, sources } = setup();
 		const events: ApiEvent[] = [];

@@ -90,6 +90,31 @@ describe('Outbox', () => {
 		expect(outbox.items).toEqual([]);
 	});
 
+	it('joins a running load, or fetches again after it when asked for fresh rows', async () => {
+		const answers: ((rows: OutboxItemDto[]) => void)[] = [];
+		const outbox = new Outbox(
+			{
+				send: () => Promise.reject(new Error('unused')),
+				outbox: () => new Promise((resolve) => answers.push(resolve)),
+				cancelOutbox: () => Promise.reject(new Error('unused')),
+				retryOutbox: () => Promise.reject(new Error('unused'))
+			},
+			{ show: () => 0, dismissKey: () => {} },
+			() => {},
+			() => 'send-1'
+		);
+		const first = outbox.load();
+		void outbox.load();
+		const fresh = outbox.load(true);
+		expect(answers).toHaveLength(1);
+		answers[0]([]);
+		await first;
+		await vi.waitFor(() => expect(answers).toHaveLength(2));
+		answers[1]([item({ status: 'failed', error: 'SMTP 554' })]);
+		await fresh;
+		expect(outbox.failed).toMatchObject([{ opId: 'send-1' }]);
+	});
+
 	it('restores unsent items from an earlier visit', async () => {
 		const { outbox } = setup([
 			item({ status: 'failed', error: 'x' }),
