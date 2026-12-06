@@ -757,6 +757,10 @@ async function calendarOpsApi(
 			refuse('calendarHref', 'accountId and calendarHref go together');
 			return true;
 		}
+		if (invitation.stored && body.replaceExisting !== true) {
+			refuse('replaceExisting', 'the calendar already has this event');
+			return true;
+		}
 		if (body.calendarHref !== undefined) {
 			const chosen = calendars.find(
 				(c) => c.accountId === body.accountId && c.href === body.calendarHref

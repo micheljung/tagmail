@@ -258,15 +258,16 @@ async fn organizer_kept(
 }
 
 /// Refuses an import over a stored event that has this or a newer
-/// version, or that names another ORGANIZER unless the owner allowed it
-/// for the first UID (`first`). The ETag of the stored copy the owner
-/// allowed replacing, which pins the import to that copy.
+/// version, or that the owner did not confirm replacing: only the first
+/// UID's (`first`) can be, with `replace`, and with `allowed` too when it
+/// names another ORGANIZER. The ETag of the stored copy the owner
+/// confirmed replacing, which pins the import to that copy.
 async fn import_checked(
     stores: &Stores,
     target: AccountId,
     calendar: &Calendar,
     first: &str,
-    allowed: bool,
+    (allowed, replace): (bool, bool),
 ) -> WriteResult<Option<String>> {
     let mut pinned = None;
     let mut uids: Vec<&str> = Vec::new();
@@ -309,15 +310,24 @@ async fn import_checked(
             copy.event.organizer.as_deref(),
             itip_auth::uid_organizer(&events),
         );
-        if changed {
-            if !allowed || uid != first {
-                return Err(invalid(
-                    "allowOrganizerChange",
-                    "the calendar has this event with another organizer",
-                ));
-            }
-            pinned = copy.event.etag;
+        if uid != first {
+            return Err(WriteError::Conflict(format!(
+                "{uid} is already in the calendar; it was not replaced"
+            )));
         }
+        if changed && !allowed {
+            return Err(invalid(
+                "allowOrganizerChange",
+                "the calendar has this event with another organizer",
+            ));
+        }
+        if !replace {
+            return Err(invalid(
+                "replaceExisting",
+                "the calendar already has this event",
+            ));
+        }
+        pinned = copy.event.etag;
     }
     Ok(pinned)
 }
@@ -572,6 +582,7 @@ impl<F: ConnectorFactory> Engine<F> {
                 part,
                 calendar,
                 allow_organizer_change,
+                replace_existing,
             } => {
                 let parts = parsed(&req.source, part);
                 let Some((text, cal)) = parts.into_iter().next() else {
@@ -605,8 +616,8 @@ impl<F: ConnectorFactory> Engine<F> {
                         None => return Err(invalid("calendarHref", "no_calendar")),
                     },
                 };
-                let pinned =
-                    import_checked(&stores, target, &cal, &uid, allow_organizer_change).await?;
+                let confirmed = (allow_organizer_change, replace_existing);
+                let pinned = import_checked(&stores, target, &cal, &uid, confirmed).await?;
                 let mut op = CalOp::new(req.op_id, account, CalOpKind::Import, uid);
                 op.target = target;
                 op.calendar_href = Some(href);

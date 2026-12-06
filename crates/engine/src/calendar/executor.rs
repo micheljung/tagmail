@@ -635,10 +635,10 @@ fn newer_than(invite: &Calendar, uid: &str, stored: &str) -> bool {
 }
 
 /// What an import of `object` writes over the server copy `stored` of
-/// `uid`: the incoming version merged as an update, which keeps my
-/// PARTSTAT; `None` when the copy has this or a newer version. The copy's
-/// ORGANIZER stays authoritative: another one is written only over the
-/// copy the owner confirmed replacing (`pinned`, its ETag).
+/// `uid`: the incoming version merged as a published update, which keeps
+/// my PARTSTAT and the copy's SEQUENCE; `None` when the copy has this or a
+/// newer version. Only the copy the owner confirmed replacing (`pinned`,
+/// its ETag) is written over.
 fn imported_over(
     stored: &Resource,
     object: &str,
@@ -650,17 +650,14 @@ fn imported_over(
         .map_err(|e| format!("the calendar cannot be read: {e}"))?;
     let held = tagmail_calendar::parse(stored.data.as_bytes())
         .map_err(|e| format!("{uid} in the calendar cannot be read: {e}"))?;
-    let of_uid = |c: &Calendar| -> Vec<tagmail_calendar::Event> {
-        c.events.iter().filter(|e| e.uid == uid).cloned().collect()
-    };
-    let (theirs, ours) = (of_uid(&incoming), of_uid(&held));
-    let newest = |events: &[tagmail_calendar::Event]| {
-        events
+    let newest = |c: &Calendar| {
+        c.events
             .iter()
+            .filter(|e| e.uid == uid)
             .max_by_key(|e| (e.recurrence_id.is_none(), e.sequence, e.dtstamp))
             .map(|e| (e.sequence, e.dtstamp.map(OffsetDateTime::unix_timestamp)))
     };
-    if let (Some((sequence, dtstamp)), Some(held)) = (newest(&theirs), newest(&ours)) {
+    if let (Some((sequence, dtstamp)), Some(held)) = (newest(&incoming), newest(&held)) {
         let held = itip_auth::StoredVersion {
             sequence: held.0,
             dtstamp: held.1,
@@ -673,19 +670,12 @@ fn imported_over(
             return Ok(None);
         }
     }
-    let organizer = |events: &[tagmail_calendar::Event]| {
-        itip_auth::uid_organizer(&events.iter().collect::<Vec<_>>()).cloned()
-    };
-    let same = itip_auth::same_organizer(
-        organizer(&ours).as_ref().map(|o| o.address.as_str()),
-        organizer(&theirs).as_ref(),
-    );
-    if !same && (pinned.is_none() || pinned != stored.etag.as_deref()) {
+    if pinned.is_none() || pinned != stored.etag.as_deref() {
         return Err(format!(
-            "{uid} is in the calendar with another organizer; it was not replaced"
+            "{uid} is in the calendar and replacing this copy was not confirmed"
         ));
     }
-    tagmail_calendar::apply_update(stored.data.as_bytes(), object.as_bytes(), me)
+    tagmail_calendar::apply_published(stored.data.as_bytes(), object.as_bytes(), me)
         .map(Some)
         .map_err(|e| e.to_string())
 }

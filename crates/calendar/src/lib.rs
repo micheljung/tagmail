@@ -20,7 +20,10 @@ pub use edit::{
 };
 pub use error::{EventError, ItipError, ParseError};
 pub use expand::Expansion;
-pub use itip::{apply_cancel, apply_update, for_import, reply, schedule_status, set_my_partstat};
+pub use itip::{
+    apply_cancel, apply_published, apply_update, for_import, reply, schedule_status,
+    set_my_partstat,
+};
 pub use model::{
     Attendee, Calendar, Event, EventStatus, EventTime, Frequency, Method, Occurrence, Organizer,
     ParticipationRole, ParticipationStatus, Recurrence, WeekdayNum,

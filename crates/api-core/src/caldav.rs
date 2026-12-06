@@ -91,6 +91,8 @@ pub enum CalAction {
         /// The owner accepts replacing a stored event of the first UID
         /// that names another organizer.
         allow_organizer_change: bool,
+        /// The owner accepts replacing the stored event of the first UID.
+        replace_existing: bool,
     },
     Apply {
         /// The owner accepts that the update names another organizer.
@@ -425,6 +427,7 @@ mod handlers {
                         part: d.part_id,
                         calendar,
                         allow_organizer_change: d.allow_organizer_change.unwrap_or(false),
+                        replace_existing: d.replace_existing.unwrap_or(false),
                     };
                     Some((d.op_id, d.message_id, action))
                 }),
