@@ -268,6 +268,28 @@ impl Durable {
         )? == 1)
     }
 
+    /// Recorded before a flush sends the op: the server may hold it from
+    /// then on, even if its answer is lost.
+    pub fn mark_posted(&self, op_id: &str) -> Result<()> {
+        self.conn()
+            .execute("UPDATE intent SET posted = 1 WHERE op_id = ?1", [op_id])?;
+        Ok(())
+    }
+
+    /// Whether this server may hold the op, so a discard must delete it
+    /// there.
+    pub fn intent_maybe_on_server(&self, op_id: &str) -> Result<bool> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT posted = 1 AND other_server = 0 FROM intent WHERE op_id = ?1",
+                [op_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
     pub fn remove_intent(&self, op_id: &str) -> Result<bool> {
         Ok(self
             .conn()

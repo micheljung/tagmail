@@ -16,6 +16,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/durable/V4__cal_intent.sql"),
     include_str!("../migrations/durable/V5__cal_intent_server.sql"),
     include_str!("../migrations/durable/V6__cal_intent_edit.sql"),
+    include_str!("../migrations/durable/V7__intent_posted.sql"),
 ];
 
 pub const BOUND_SERVER_KEY: &str = "bound_server";
@@ -288,6 +289,22 @@ mod tests {
             .unwrap();
         assert_eq!(mail, 2);
         assert_eq!(next_op_seq(&durable.conn()).unwrap(), 5);
+    }
+
+    #[test]
+    fn an_upgrade_treats_queued_intents_as_maybe_on_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replica-durable.db");
+        at_version(&path, 6)
+            .execute_batch(
+                "INSERT INTO intent (op_id, seq, kind, account_id, email_ids, created_at, state)
+                 VALUES ('m-1', 1, 'archive', 1, '[]', 0, 'pending');",
+            )
+            .unwrap();
+
+        let durable = Durable::open(&path).unwrap();
+
+        assert!(durable.intent_maybe_on_server("m-1").unwrap());
     }
 
     #[test]
