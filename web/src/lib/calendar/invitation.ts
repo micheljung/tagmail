@@ -1,4 +1,5 @@
 import type {
+	InvitationDto,
 	InvitationEventDto,
 	InvitationMethodDto,
 	RecurrenceDto,
@@ -189,4 +190,18 @@ export function senderWarning(method: InvitationMethodDto, auth: SenderAuthDto):
 
 export function visibleAttendees<T>(attendees: readonly T[], expanded: boolean): T[] {
 	return expanded ? [...attendees] : attendees.slice(0, ATTENDEE_COLLAPSE_LIMIT);
+}
+
+/**
+ * What "Add to calendar" sends once the owner confirmed it: a stored copy
+ * is replaced only with `replaceExisting`, and one naming another organizer
+ * only with `allowOrganizerChange` too. Empty when there is nothing to ask.
+ */
+export function importConfirmation(
+	invitation: Pick<InvitationDto, 'stored' | 'organizerChanged'>
+): { replaceExisting?: true; allowOrganizerChange?: true } {
+	return {
+		...(invitation.stored ? { replaceExisting: true } : {}),
+		...(invitation.organizerChanged ? { allowOrganizerChange: true } : {})
+	};
 }

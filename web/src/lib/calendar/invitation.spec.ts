@@ -2,13 +2,14 @@ import { describe, expect, it } from 'vitest';
 import {
 	ATTENDEE_COLLAPSE_LIMIT,
 	eventWhen,
+	importConfirmation,
 	isHttpUrl,
 	linkify,
 	recurrenceSummary,
 	senderWarning,
 	visibleAttendees
 } from './invitation';
-import type { InvitationEventDto, RecurrenceDto } from './types';
+import type { InvitationEventDto, RecurrenceDto, StoredEventDto } from './types';
 
 const event = (change: Partial<InvitationEventDto>): InvitationEventDto => ({
 	uid: 'u1',
@@ -202,5 +203,26 @@ describe('visibleAttendees', () => {
 	it('collapses to the limit and expands to all', () => {
 		expect(visibleAttendees(many, false)).toHaveLength(ATTENDEE_COLLAPSE_LIMIT);
 		expect(visibleAttendees(many, true)).toHaveLength(many.length);
+	});
+});
+
+describe('importConfirmation', () => {
+	const stored = {} as StoredEventDto;
+
+	it('asks nothing for an event the calendar does not have yet', () => {
+		expect(importConfirmation({ stored: null, organizerChanged: false })).toEqual({});
+	});
+
+	it('confirms replacing a stored event even from the same organizer', () => {
+		expect(importConfirmation({ stored, organizerChanged: false })).toEqual({
+			replaceExisting: true
+		});
+	});
+
+	it('also confirms another organizer', () => {
+		expect(importConfirmation({ stored, organizerChanged: true })).toEqual({
+			replaceExisting: true,
+			allowOrganizerChange: true
+		});
 	});
 });

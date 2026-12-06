@@ -17,4 +17,9 @@ accountId?: number, calendarHref?: string,
  * Replaces a stored event that names another ORGANIZER; without it
  * such an import answers 422.
  */
-allowOrganizerChange?: boolean, };
+allowOrganizerChange?: boolean, 
+/**
+ * Replaces the stored event of the first UID, whoever organizes it;
+ * without it an import over a stored event answers 422.
+ */
+replaceExisting?: boolean, };

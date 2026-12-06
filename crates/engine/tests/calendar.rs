@@ -813,12 +813,26 @@ async fn import_updates_existing_uid_after_lookup() {
     let (org, me) = (organizer(test), account.email());
     let uid = common::cal_flow::unique_uid(test);
     put_object(cal.user, "elsewhere.ics", &invite(&uid, &org, &me).stored()).await;
+    account.cached(&uid).await;
     let newer = update(&uid, &org, &me, "");
     let message = account.deliver(&newer.mail("Newer"), "Newer").await;
+    let (status, refused) = account
+        .call(
+            tagmail_api_core::Method::Post,
+            "/api/calendar/import",
+            &json!({ "opId": "x-0", "messageId": message.to_string() }),
+        )
+        .await;
+    assert_eq!(status, 422, "{refused}");
+    assert_eq!(refused["field"], "replaceExisting");
     account
         .submit(
             "import",
-            json!({ "opId": "x-1", "messageId": message.to_string() }),
+            json!({
+                "opId": "x-1",
+                "messageId": message.to_string(),
+                "replaceExisting": true
+            }),
         )
         .await;
     assert_eq!(account.settled("x-1").await.status, OpStatusDto::Done);

@@ -1027,7 +1027,8 @@ async fn organizer_takeover_is_not_auto_applied() {
     created(f.engine.submit(answer(true)).await.unwrap());
 }
 
-fn import(op_id: &str, ics: &str, allow: bool) -> CalRequest {
+/// An import of `ics`; `confirmed` is (allowOrganizerChange, replaceExisting).
+fn import(op_id: &str, ics: &str, (allow, replace): (bool, bool)) -> CalRequest {
     CalRequest {
         op_id: op_id.into(),
         account: ACCOUNT,
@@ -1037,7 +1038,15 @@ fn import(op_id: &str, ics: &str, allow: bool) -> CalRequest {
             part: None,
             calendar: None,
             allow_organizer_change: allow,
+            replace_existing: replace,
         },
+    }
+}
+
+fn refused_field(refused: &WriteError) -> Option<&str> {
+    match refused {
+        WriteError::Invalid { field, .. } => Some(field),
+        _ => None,
     }
 }
 
@@ -1051,18 +1060,25 @@ async fn importing_over_another_organizers_event_needs_confirmation() {
     let hijack = vevent(999, "20261102T120000Z", "NEEDS-ACTION", Some("PUBLISH"))
         .replace(&format!("mailto:{BOSS}"), "mailto:thief@example.com")
         .replace("Review", "Hijacked");
-    let refused = f
-        .engine
-        .submit(import("i-1", &hijack, false))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&refused, WriteError::Invalid { field, .. } if field == "allowOrganizerChange"),
-        "{refused}"
-    );
+    for (op_id, confirmed, field) in [
+        ("i-0", (false, true), "allowOrganizerChange"),
+        ("i-1", (true, false), "replaceExisting"),
+    ] {
+        let refused = f
+            .engine
+            .submit(import(op_id, &hijack, confirmed))
+            .await
+            .unwrap_err();
+        assert_eq!(refused_field(&refused), Some(field), "{refused}");
+    }
     assert_eq!(f.connector.dav.resource(STORED), Some(before));
 
-    let confirmed = created(f.engine.submit(import("i-2", &hijack, true)).await.unwrap());
+    let confirmed = created(
+        f.engine
+            .submit(import("i-2", &hijack, (true, true)))
+            .await
+            .unwrap(),
+    );
     let done = f.settled(&confirmed.op_id).await;
     assert_eq!(done.status, OpStatusDto::Done, "{:?}", done.error);
     let stored = f.connector.dav.resource(STORED).unwrap().1;
@@ -1079,7 +1095,7 @@ async fn an_import_keeps_the_server_copys_organizer_when_it_runs() {
         vevent(1, "20261102T120000Z", "NEEDS-ACTION", Some("PUBLISH")).replace("Review", "Moved");
     let op = created(
         f.engine
-            .submit(import("i-1", &update, false))
+            .submit(import("i-1", &update, (false, true)))
             .await
             .unwrap(),
     );
@@ -1104,7 +1120,7 @@ async fn importing_a_newer_version_from_the_same_organizer_updates_the_event() {
     let same = vevent(0, "20261101T120000Z", "NEEDS-ACTION", Some("PUBLISH"));
     let refused = f
         .engine
-        .submit(import("i-0", &same, false))
+        .submit(import("i-0", &same, (false, true)))
         .await
         .unwrap_err();
     assert!(matches!(refused, WriteError::Conflict(_)), "{refused}");
@@ -1113,7 +1129,7 @@ async fn importing_a_newer_version_from_the_same_organizer_updates_the_event() {
         vevent(1, "20261102T120000Z", "NEEDS-ACTION", Some("PUBLISH")).replace("Review", "Moved");
     let op = created(
         f.engine
-            .submit(import("i-1", &update, false))
+            .submit(import("i-1", &update, (false, true)))
             .await
             .unwrap(),
     );
@@ -1126,13 +1142,97 @@ async fn importing_a_newer_version_from_the_same_organizer_updates_the_event() {
 }
 
 #[tokio::test]
+async fn a_published_copy_needs_confirmation_and_cannot_block_the_organizers_updates() {
+    let f = fixture(Scheduling::default()).await;
+    synced_with_answered_event(&f).await;
+    let before = f.connector.dav.resource(STORED).unwrap();
+    let sticky = vevent(999, "20261102T120000Z", "NEEDS-ACTION", Some("PUBLISH"))
+        .replace("Review", "Published");
+    let refused = f
+        .engine
+        .submit(import("i-1", &sticky, (false, false)))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused_field(&refused),
+        Some("replaceExisting"),
+        "{refused}"
+    );
+    assert_eq!(f.connector.dav.resource(STORED), Some(before));
+
+    let op = created(
+        f.engine
+            .submit(import("i-2", &sticky, (false, true)))
+            .await
+            .unwrap(),
+    );
+    let done = f.settled(&op.op_id).await;
+    assert_eq!(done.status, OpStatusDto::Done, "{:?}", done.error);
+    let stored = f.connector.dav.resource(STORED).unwrap().1;
+    assert!(stored.contains("Published"), "{stored}");
+    assert!(stored.contains("SEQUENCE:0\r\n"), "{stored}");
+    assert!(stored.contains("DTSTAMP:20261101T120000Z"), "{stored}");
+    f.engine.shutdown().await;
+
+    let update =
+        vevent(1, "20261103T120000Z", "NEEDS-ACTION", Some("REQUEST")).replace("Review", "Moved");
+    let mail = FakeMail(Mutex::new(Some(message(&update, "REQUEST", Some(PASS)))));
+    queue_invite(&f).await;
+    invite::process_inbox(&f.stores, &mail).await;
+    let ids = applies(&f).await;
+    assert_eq!(
+        ids.len(),
+        1,
+        "the organizer's update is not already applied"
+    );
+    f.engine.start_calendar_on(Arc::new(f.connector.clone()));
+    let done = f.settled(&ids[0]).await;
+    assert_eq!(done.status, OpStatusDto::Done, "{:?}", done.error);
+    let stored = f.connector.dav.resource(STORED).unwrap().1;
+    assert!(
+        stored.contains("Moved") && stored.contains("SEQUENCE:1\r\n"),
+        "{stored}"
+    );
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stored_event_after_the_first_uid_is_not_replaced() {
+    let f = fixture(Scheduling::default()).await;
+    synced_with_answered_event(&f).await;
+    let before = f.connector.dav.resource(STORED).unwrap();
+    let event = |ics: &str| {
+        let start = ics.find("BEGIN:VEVENT").unwrap();
+        let end = ics.find("END:VCALENDAR").unwrap();
+        ics[start..end].to_owned()
+    };
+    let known = vevent(1, "20261102T120000Z", "NEEDS-ACTION", Some("PUBLISH"));
+    let fresh = known.replace(&format!("UID:{UID}"), "UID:new-1");
+    let both = fresh.replace("END:VCALENDAR", &format!("{}END:VCALENDAR", event(&known)));
+    let refused = f
+        .engine
+        .submit(import("i-1", &both, (true, true)))
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, WriteError::Conflict(_)), "{refused}");
+    assert_eq!(f.connector.dav.resource(STORED), Some(before));
+    assert_eq!(f.connector.dav.resource("/home/work/new-1.ics"), None);
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_first_import_adds_the_event() {
     let f = fixture(Scheduling::default()).await;
     synced_with_answered_event(&f).await;
     let fresh = vevent(0, "20261101T120000Z", "NEEDS-ACTION", Some("PUBLISH"))
         .replace(&format!("UID:{UID}"), "UID:new-1")
         .replace(&format!("mailto:{BOSS}"), "mailto:other@example.com");
-    let op = created(f.engine.submit(import("i-1", &fresh, false)).await.unwrap());
+    let op = created(
+        f.engine
+            .submit(import("i-1", &fresh, (false, false)))
+            .await
+            .unwrap(),
+    );
     let done = f.settled(&op.op_id).await;
     assert_eq!(done.status, OpStatusDto::Done, "{:?}", done.error);
     let added = f.connector.dav.resource("/home/work/new-1.ics").unwrap().1;

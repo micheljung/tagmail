@@ -474,6 +474,11 @@ pub struct CalImportDto {
     #[serde(default)]
     #[ts(optional)]
     pub allow_organizer_change: Option<bool>,
+    /// Replaces the stored event of the first UID, whoever organizes it;
+    /// without it an import over a stored event answers 422.
+    #[serde(default)]
+    #[ts(optional)]
+    pub replace_existing: Option<bool>,
 }
 
 /// `POST /api/calendar/apply`: applies an updated invitation or a
