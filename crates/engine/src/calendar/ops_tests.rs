@@ -690,6 +690,70 @@ async fn put_412_server_wins_and_keeps_rejected_ics() {
     f.engine.shutdown().await;
 }
 
+/// The hourly outbox sweep takes its known-name snapshot before a Retry
+/// renames an old conflict file back to `<op>.ics`, and sweeps after.
+#[tokio::test]
+async fn a_sweep_with_an_older_snapshot_keeps_a_retried_old_edit() {
+    let f = fixture(Scheduling::default()).await;
+    let server_copy = vevent(3, "20261103T120000Z", "ACCEPTED", None);
+    f.connector.dav.put("meet.ics", "\"new\"", &server_copy);
+    f.engine.shutdown().await;
+    let edit = vevent(2, "20261102T120000Z", "ACCEPTED", None).replace("Review", "Edited");
+    let dir = executor::ics_dir(&f.stores);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("p-1.ics"), &edit).unwrap();
+    let mut op = CalOp::new("p-1".into(), ACCOUNT, CalOpKind::Put, UID.into());
+    op.calendar_href = Some(WORK.into());
+    op.href = Some("/home/work/meet.ics".into());
+    op.if_match = Some("\"old\"".into());
+    op.ics_file = Some("p-1.ics".into());
+    f.stores
+        .config
+        .write(move |tx| Ok(executor::insert(tx, &op)?))
+        .await
+        .unwrap();
+    f.engine.start_calendar_on(Arc::new(f.connector.clone()));
+    let failed = f.settled("p-1").await;
+    assert_eq!(
+        failed.calendar.as_ref().unwrap().conflict,
+        Some(CalConflictDto::ServerWon)
+    );
+    f.engine.shutdown().await;
+
+    let grace = EngineConfig::default().upload_grace;
+    let old = std::time::SystemTime::now() - grace - Duration::from_secs(3600);
+    let back_date = |name: &str| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(name))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    };
+    back_date("p-1.conflict.ics");
+    std::fs::write(dir.join("orphan.ics"), "orphan").unwrap();
+    back_date("orphan.ics");
+    let snapshot = ["p-1.conflict.ics".to_owned()].into_iter().collect();
+
+    f.engine.retry_cal_op("p-1".into()).await.unwrap().unwrap();
+    crate::outbox::sweep(&dir, &snapshot, grace);
+
+    assert!(!dir.join("orphan.ics").exists(), "a real orphan is removed");
+    assert_eq!(std::fs::read_to_string(dir.join("p-1.ics")).unwrap(), edit);
+    f.engine.start_calendar_on(Arc::new(f.connector.clone()));
+    let done = f.settled("p-1").await;
+    assert_eq!(done.status, OpStatusDto::Done, "{:?}", done.error);
+    assert!(
+        f.connector
+            .dav
+            .resource("/home/work/meet.ics")
+            .unwrap()
+            .1
+            .contains("Edited")
+    );
+    f.engine.shutdown().await;
+}
+
 #[tokio::test]
 async fn no_calendar_still_sends_reply() {
     let f = fixture(Scheduling::default()).await;
