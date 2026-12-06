@@ -8,6 +8,8 @@ edition = "2024"
 rust-version = "1.100"
 license = "AGPL-3.0-only"
 repository = "https://github.com/micheljung/tagmail"
+homepage = "https://github.com/micheljung/tagmail"
+description = "Gmail-like client for your own IMAP mail"
 publish = false
 
 [workspace.dependencies]
