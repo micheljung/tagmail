@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.tagmail.desktop</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-only</project_license>
+  <name>Tagmail</name>
+  <summary>Gmail-like client for your own IMAP mail</summary>
+  <description>
+    <p>Tagmail is a self-hosted, single-user email client with a Gmail-like interface for any IMAP server.</p>
+    <p>A small Rust server syncs your accounts and serves one web app, which also runs as this desktop app. Your mail stays on your own server.</p>
+  </description>
+  <url type="homepage">https://github.com/micheljung/tagmail</url>
+  <developer id="dev.tagmail"><name>Michel Jung</name></developer>
+  <url type="vcs-browser">https://github.com/micheljung/tagmail</url>
+  <url type="bugtracker">https://github.com/micheljung/tagmail/issues</url>
+  <launchable type="desktop-id">Tagmail.desktop</launchable>
+  <provides>
+    <binary>tagmail-desktop</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+</component>
