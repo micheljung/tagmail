@@ -37,7 +37,8 @@
     "linux": {
       "deb": {
         "files": {
-          "/usr/share/metainfo/dev.tagmail.desktop.metainfo.xml": "linux/dev.tagmail.desktop.metainfo.xml"
+          "/usr/share/metainfo/dev.tagmail.desktop.metainfo.xml": "linux/dev.tagmail.desktop.metainfo.xml",
+          "/usr/share/doc/tagmail/copyright": "linux/copyright"
         }
       }
     }
