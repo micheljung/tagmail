@@ -524,7 +524,17 @@ pub(crate) async fn job_step<S: ImapSession>(
         (Phase::Pending, Kind::Convert) => pending_convert(s, ctx, config, job, configured).await,
         (Phase::Transfer, _) => transfer(s, ctx, config, job, chunk.max(1)).await,
         (Phase::Verify, _) => verify(s, job).await,
-        (Phase::Delete, _) => delete(s, ctx, config, job).await,
+        (Phase::Delete, _) => {
+            // `finish` runs here, not inside `delete`: its sync future would
+            // be embedded once per exit of `delete` and, in a debug build,
+            // overflow a test thread's stack.
+            let job = delete(s, ctx, config, job).await?;
+            if job.phase == Phase::Done {
+                finish(s, ctx, job).await
+            } else {
+                Ok(job)
+            }
+        }
         _ => Ok(job),
     }
 }
@@ -915,7 +925,7 @@ async fn delete<S: ImapSession>(
         let st = match s.status(&job.mailbox).await {
             Ok(st) => st,
             // Gone already: our DELETE ran but its answer was lost.
-            Err(e) if nonexistent(&e) => return finish(s, ctx, job).await,
+            Err(e) if nonexistent(&e) => return Ok(gone(job)),
             Err(e) => return Err(e.into()),
         };
         if recreated(
@@ -941,7 +951,7 @@ async fn delete<S: ImapSession>(
         }
         match s.rename_mailbox(&job.mailbox, &parked).await {
             Ok(()) => {}
-            Err(e) if nonexistent(&e) => return finish(s, ctx, job).await,
+            Err(e) if nonexistent(&e) => return Ok(gone(job)),
             Err(e @ tagmail_imap::Error::No { .. }) => {
                 return Ok(end(
                     job,
@@ -957,7 +967,7 @@ async fn delete<S: ImapSession>(
     }
     let st = match s.status(&parked).await {
         Ok(st) => st,
-        Err(e) if nonexistent(&e) => return finish(s, ctx, job).await,
+        Err(e) if nonexistent(&e) => return Ok(gone(job)),
         Err(e) => return Err(e.into()),
     };
     let messages = st.messages.ok_or_else(|| missing("MESSAGES"))?;
@@ -992,7 +1002,7 @@ async fn delete<S: ImapSession>(
         messages,
         "folder deleted"
     );
-    finish(s, ctx, job).await
+    Ok(gone(job))
 }
 
 /// Renames the parked folder back to its name. Empty when it was; else
@@ -1012,6 +1022,12 @@ async fn unpark<S: ImapSession>(s: &mut S, job: &Job, parked: &str, shown: &str)
     }
 }
 
+/// [`delete`]'s answer when the folder is gone: the job is `done` once
+/// [`finish`] has run.
+fn gone(job: Job) -> Job {
+    advance(job, Phase::Done)
+}
+
 /// The folder is gone: a LIST so the cache drops it, and a sync of a
 /// convert's destination.
 async fn finish<S: ImapSession>(s: &mut S, ctx: &Ctx, mut job: Job) -> Result<Job> {
@@ -1029,7 +1045,7 @@ async fn finish<S: ImapSession>(s: &mut S, ctx: &Ctx, mut job: Job) -> Result<Jo
         }
     }
     job.error = None;
-    Ok(advance(job, Phase::Done))
+    Ok(job)
 }
 
 fn step_job<'a, F: ConnectorFactory>(
