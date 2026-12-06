@@ -159,6 +159,143 @@ async fn an_unchanged_ctag_skips_the_listing() {
     assert_eq!(dav.calls(), ["list_addressbooks", "list_etags"]);
 }
 
+/// The stored (CTag, sync token) of [`BOOK`].
+async fn sync_state(cache: &CacheDb) -> (Option<String>, Option<String>) {
+    let book = cache
+        .read(|c| contacts::addressbook(c, ACCOUNT, BOOK))
+        .await
+        .unwrap()
+        .unwrap();
+    (book.ctag, book.sync_token)
+}
+
+/// Puts Ada, Bob and Cy on the server with fixed etags.
+fn three_cards(dav: &FakeCardDav) {
+    dav.put("ada.vcf", "\"1\"", &vcard("ada", "Ada", "ada@example.com"));
+    dav.put("bob.vcf", "\"2\"", &vcard("bob", "Bob", "bob@example.com"));
+    dav.put("cy.vcf", "\"3\"", &vcard("cy", "Cy", "cy@example.com"));
+}
+
+#[tokio::test]
+async fn an_empty_or_partial_listing_keeps_the_contacts_and_lists_again() {
+    let c = cache();
+    let dav = FakeCardDav::default();
+    dav.book(Some("c1"), None);
+    three_cards(&dav);
+    let mut broken = BrokenReports::new();
+    sync(&c.db, &c.config, &dav, &mut broken).await;
+    assert_eq!(names(&c.db).await, ["Ada", "Bob", "Cy"]);
+
+    // The CTag changes and the listing comes back empty.
+    dav.book(Some("c2"), None);
+    for name in ["ada.vcf", "bob.vcf", "cy.vcf"] {
+        dav.remove(name);
+    }
+    sync(&c.db, &c.config, &dav, &mut broken).await;
+    assert_eq!(names(&c.db).await, ["Ada", "Bob", "Cy"], "nothing removed");
+    assert_eq!(sync_state(&c.db).await, (None, None), "no CTag recorded");
+
+    // The next poll lists again and finds them all.
+    three_cards(&dav);
+    dav.clear_calls();
+    assert_eq!(sync(&c.db, &c.config, &dav, &mut broken).await, 0);
+    assert_eq!(dav.calls(), ["list_addressbooks", "list_etags"]);
+    assert_eq!(names(&c.db).await, ["Ada", "Bob", "Cy"]);
+    assert_eq!(sync_state(&c.db).await, (Some("c2".into()), None));
+
+    // A partial listing (two of three gone) is doubted the same way.
+    dav.book(Some("c3"), None);
+    dav.remove("ada.vcf");
+    dav.remove("bob.vcf");
+    sync(&c.db, &c.config, &dav, &mut broken).await;
+    assert_eq!(names(&c.db).await, ["Ada", "Bob", "Cy"]);
+    three_cards(&dav);
+    sync(&c.db, &c.config, &dav, &mut broken).await;
+    assert_eq!(names(&c.db).await, ["Ada", "Bob", "Cy"]);
+    assert_eq!(sync_state(&c.db).await, (Some("c3".into()), None));
+
+    // A single deletion out of three goes through at once.
+    dav.book(Some("c4"), None);
+    dav.remove("cy.vcf");
+    sync(&c.db, &c.config, &dav, &mut broken).await;
+    assert_eq!(names(&c.db).await, ["Ada", "Bob"]);
+    assert_eq!(sync_state(&c.db).await, (Some("c4".into()), None));
+}
+
+#[tokio::test]
+async fn an_address_book_emptied_on_the_server_empties_after_a_second_listing() {
+    let c = cache();
+    let dav = FakeCardDav::default();
+    dav.book(Some("c1"), Some("t1"));
+    dav.put("ada.vcf", "\"1\"", &vcard("ada", "Ada", "ada@example.com"));
+    dav.put("bob.vcf", "\"2\"", &vcard("bob", "Bob", "bob@example.com"));
+    let mut broken = BrokenReports::new();
+    sync(&c.db, &c.config, &dav, &mut broken).await;
+    assert_eq!(
+        sync_state(&c.db).await,
+        (Some("c1".into()), Some("t1".into()))
+    );
+
+    // The token expired and the book is empty now: doubted once, keeping
+    // the stored token.
+    dav.book(Some("c2"), Some("t2"));
+    dav.remove("ada.vcf");
+    dav.remove("bob.vcf");
+    dav.page(Err(DavError::InvalidSyncToken));
+    sync(&c.db, &c.config, &dav, &mut broken).await;
+    assert_eq!(names(&c.db).await, ["Ada", "Bob"]);
+    assert_eq!(sync_state(&c.db).await, (None, Some("t1".into())));
+
+    // The second listing confirms it.
+    dav.page(Err(DavError::InvalidSyncToken));
+    dav.clear_calls();
+    assert_eq!(sync(&c.db, &c.config, &dav, &mut broken).await, 2);
+    assert_eq!(
+        dav.calls(),
+        ["list_addressbooks", "sync_collection:t1", "list_etags"]
+    );
+    assert!(rows(&c.db).await.is_empty());
+    assert_eq!(
+        sync_state(&c.db).await,
+        (Some("c2".into()), Some("t2".into()))
+    );
+
+    // And the book stays settled.
+    dav.page(Ok(page("t2", &[], &[], false)));
+    dav.clear_calls();
+    assert_eq!(sync(&c.db, &c.config, &dav, &mut broken).await, 0);
+    assert_eq!(dav.calls(), ["list_addressbooks", "sync_collection:t2"]);
+}
+
+#[tokio::test]
+async fn a_changed_card_missing_from_the_multiget_keeps_the_sync_token() {
+    let c = cache();
+    let dav = FakeCardDav::default();
+    dav.book(None, Some("t1"));
+    dav.put("a.vcf", "\"a.vcf\"", &vcard("a", "Ann", "a@example.com"));
+    let mut broken = BrokenReports::new();
+    sync(&c.db, &c.config, &dav, &mut broken).await;
+    assert_eq!(sync_state(&c.db).await.1.as_deref(), Some("t1"));
+
+    // The report lists b.vcf, the multiget does not return it.
+    dav.page(Ok(page("t2", &["b.vcf"], &[], false)));
+    sync(&c.db, &c.config, &dav, &mut broken).await;
+    assert_eq!(names(&c.db).await, ["Ann"]);
+    assert_eq!(sync_state(&c.db).await.1.as_deref(), Some("t1"));
+
+    // From the kept token the next report lists it again.
+    dav.put("b.vcf", "\"b.vcf\"", &vcard("b", "Ben", "b@example.com"));
+    dav.page(Ok(page("t2", &["b.vcf"], &[], false)));
+    dav.clear_calls();
+    sync(&c.db, &c.config, &dav, &mut broken).await;
+    assert_eq!(
+        dav.calls(),
+        ["list_addressbooks", "sync_collection:t1", "multiget:1"]
+    );
+    assert_eq!(names(&c.db).await, ["Ann", "Ben"]);
+    assert_eq!(sync_state(&c.db).await.1.as_deref(), Some("t2"));
+}
+
 fn page(token: &str, changed: &[&str], removed: &[&str], truncated: bool) -> SyncPage {
     SyncPage {
         sync_token: Some(token.into()),
