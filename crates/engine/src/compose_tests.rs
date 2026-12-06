@@ -953,6 +953,27 @@ async fn attachment_caps_are_enforced_and_orphans_cleaned() {
     f.engine.shutdown().await;
 }
 
+/// The file of a removed upload is deleted after its row's transaction
+/// commits; an upload added in between must not get the same id and file.
+#[tokio::test]
+async fn a_new_upload_never_takes_the_id_of_a_removed_one() {
+    let f = fixture(None, FakeSmtp::default()).await;
+    let old = f.upload("old", b"old", 3).await;
+    f.config
+        .write(move |tx| Ok(tx.execute("DELETE FROM upload WHERE id = ?1", [old])?))
+        .await
+        .unwrap();
+    let new = f.upload("new", b"new", 3).await;
+    assert!(new > old, "upload id {old} reused");
+    let uploads = f.dir.path().join("uploads");
+    crate::compose::remove_upload_files(&uploads, &[old]);
+    assert_eq!(
+        std::fs::read(uploads.join(new.to_string())).unwrap(),
+        b"new"
+    );
+    f.engine.shutdown().await;
+}
+
 #[tokio::test]
 async fn forwarding_flags_the_original() {
     let f = fixture(Some(true), FakeSmtp::default()).await;

@@ -1048,7 +1048,7 @@ async fn folder_jobs_go_with_their_account() {
 
 #[test]
 fn schema_constants_count_the_migrations() {
-    assert_eq!((CONFIG_SCHEMA, CACHE_SCHEMA), (18, 9));
+    assert_eq!((CONFIG_SCHEMA, CACHE_SCHEMA), (19, 9));
 }
 
 #[tokio::test]
@@ -1217,6 +1217,125 @@ async fn config_v18_keeps_op_seen_and_adds_the_cancelled_send_kind() {
     };
     insert("send_cancelled").await.unwrap();
     assert!(insert("other").await.is_err(), "unknown kind accepted");
+    integrity(&db).await;
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn config_v19_keeps_uploads_and_never_reuses_their_ids() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("config.db");
+    {
+        let conn = open_raw(&path);
+        for sql in [
+            include_str!("../migrations/config/V1__init.sql"),
+            include_str!("../migrations/config/V2__image_sender.sql"),
+            include_str!("../migrations/config/V3__compose.sql"),
+            include_str!("../migrations/config/V4__outbox_file.sql"),
+            include_str!("../migrations/config/V5__multi_account.sql"),
+            include_str!("../migrations/config/V6__default_identity.sql"),
+            include_str!("../migrations/config/V7__draft_client_id.sql"),
+            include_str!("../migrations/config/V8__push_subscription.sql"),
+            include_str!("../migrations/config/V9__caldav.sql"),
+            include_str!("../migrations/config/V10__cal_op.sql"),
+            include_str!("../migrations/config/V11__cal_op_dtstamp.sql"),
+            include_str!("../migrations/config/V12__oauth.sql"),
+            include_str!("../migrations/config/V13__personal_namespace.sql"),
+            include_str!("../migrations/config/V14__folder_job.sql"),
+            include_str!("../migrations/config/V15__contacts.sql"),
+            include_str!("../migrations/config/V16__carddav.sql"),
+            include_str!("../migrations/config/V17__outbox_unknown.sql"),
+            include_str!("../migrations/config/V18__send_cancelled.sql"),
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 18).unwrap();
+        conn.execute_batch(
+            "INSERT INTO upload (id, name, content_type, size, created_at) VALUES \
+             (1, 'a.txt', 'text/plain', 1, 7), (2, 'b.pdf', 'application/pdf', 2, 8), \
+             (5, 'c.png', 'image/png', 3, 9);",
+        )
+        .unwrap();
+    }
+    let db = ConfigDb::open(&path).unwrap();
+    assert_eq!(user_version(&db).await, CONFIG_SCHEMA);
+    let rows = db
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT id, draft_id, name, content_type, size, created_at FROM upload \
+                 ORDER BY id",
+            )?;
+            Ok(stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (1, None, "a.txt".to_owned(), "text/plain".to_owned(), 1, 7),
+            (
+                2,
+                None,
+                "b.pdf".to_owned(),
+                "application/pdf".to_owned(),
+                2,
+                8
+            ),
+            (5, None, "c.png".to_owned(), "image/png".to_owned(), 3, 9),
+        ]
+    );
+    let (fk, index) = db
+        .read(|c| {
+            let fk: (String, String, String) = c.query_row(
+                "SELECT \"table\", \"from\", on_delete FROM pragma_foreign_key_list('upload')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let index: String =
+                c.query_row("SELECT name FROM pragma_index_list('upload')", [], |r| {
+                    r.get(0)
+                })?;
+            Ok((fk, index))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        fk,
+        (
+            "draft".to_owned(),
+            "draft_id".to_owned(),
+            "SET NULL".to_owned()
+        )
+    );
+    assert_eq!(index, "upload_draft");
+    let ids = db
+        .write(|c| {
+            let mut ids = Vec::new();
+            for _ in 0..2 {
+                let highest: i64 = c.query_row("SELECT max(id) FROM upload", [], |r| r.get(0))?;
+                c.execute("DELETE FROM upload WHERE id = ?1", [highest])?;
+                c.execute(
+                    "INSERT INTO upload (name, content_type, size) VALUES ('n', 'text/plain', 1)",
+                    [],
+                )?;
+                ids.push(c.last_insert_rowid());
+            }
+            Ok(ids)
+        })
+        .await
+        .unwrap();
+    assert_eq!(ids, [6, 7], "the id of a removed upload is not reused");
     integrity(&db).await;
     db.close().await.unwrap();
 }
