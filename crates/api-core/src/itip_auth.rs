@@ -442,7 +442,9 @@ pub struct UpdateDecision {
 /// runner applies it (answered stored event, SEQUENCE ≥ and newer DTSTAMP,
 /// same organizer, verified sender, recent, not past, a calendar to write
 /// to, not only overrides), `manual` when only "Update calendar" does,
-/// `none` when there is nothing to apply.
+/// `none` when there is nothing to apply. A published event (or one
+/// without METHOD) is only imported by hand: `none`, but it reports another
+/// organizer than the stored copy's.
 pub fn decide(check: &UpdateCheck<'_>) -> UpdateDecision {
     let decided = |auto_apply, organizer_changed| UpdateDecision {
         auto_apply,
@@ -452,6 +454,12 @@ pub fn decide(check: &UpdateCheck<'_>) -> UpdateDecision {
         Some(Method::Request) => false,
         Some(Method::Cancel) => true,
         Some(Method::Reply) => return decided(decide_reply(check), false),
+        Some(Method::Publish) | None => {
+            let changed = check
+                .stored
+                .is_some_and(|s| !same_organizer(s.organizer.as_deref(), check.organizer));
+            return decided(AutoApplyDto::None, changed);
+        }
         _ => return decided(AutoApplyDto::None, false),
     };
     let Some(stored) = check.stored else {
@@ -850,6 +858,25 @@ mod tests {
             (takeover.auto_apply, takeover.organizer_changed),
             (AutoApplyDto::Manual, true)
         );
+        for method in [Some(&Method::Publish), None] {
+            let published = |organizer, stored| {
+                decide(&UpdateCheck {
+                    method,
+                    organizer,
+                    stored,
+                    ..check.clone()
+                })
+            };
+            assert_eq!(
+                published(Some(&thief), Some(&stored)),
+                UpdateDecision {
+                    auto_apply: AutoApplyDto::None,
+                    organizer_changed: true
+                }
+            );
+            assert!(!published(Some(&boss), Some(&stored)).organizer_changed);
+            assert!(!published(Some(&thief), None).organizer_changed);
+        }
         let same = IncomingVersion {
             sequence: 1,
             dtstamp: Some(100),

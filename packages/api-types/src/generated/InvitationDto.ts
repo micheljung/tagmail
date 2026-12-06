@@ -38,7 +38,8 @@ target: CalendarTargetDto | null,
  */
 scheduling: SchedulingDto | null, autoApply: AutoApplyDto, 
 /**
- * The update names another ORGANIZER than the stored event: never
- * applied without asking, and `/apply` needs `allowOrganizerChange`.
+ * The update (or a published event) names another ORGANIZER than the
+ * stored event: never applied without asking, and `/apply` and
+ * `/import` need `allowOrganizerChange`.
  */
 organizerChanged: boolean, };

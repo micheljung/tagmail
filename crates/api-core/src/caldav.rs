@@ -88,6 +88,9 @@ pub enum CalAction {
         part: Option<u32>,
         /// (account, calendar href); `None` for the invitation's target.
         calendar: Option<(AccountId, String)>,
+        /// The owner accepts replacing a stored event of the first UID
+        /// that names another organizer.
+        allow_organizer_change: bool,
     },
     Apply {
         /// The owner accepts that the update names another organizer.
@@ -421,6 +424,7 @@ mod handlers {
                     let action = CalAction::Import {
                         part: d.part_id,
                         calendar,
+                        allow_organizer_change: d.allow_organizer_change.unwrap_or(false),
                     };
                     Some((d.op_id, d.message_id, action))
                 }),

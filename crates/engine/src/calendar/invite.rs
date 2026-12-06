@@ -257,6 +257,71 @@ async fn organizer_kept(
     Ok(())
 }
 
+/// Refuses an import over a stored event that has this or a newer
+/// version, or that names another ORGANIZER unless the owner allowed it
+/// for the first UID (`first`). The ETag of the stored copy the owner
+/// allowed replacing, which pins the import to that copy.
+async fn import_checked(
+    stores: &Stores,
+    target: AccountId,
+    calendar: &Calendar,
+    first: &str,
+    allowed: bool,
+) -> WriteResult<Option<String>> {
+    let mut pinned = None;
+    let mut uids: Vec<&str> = Vec::new();
+    for event in &calendar.events {
+        if !uids.contains(&event.uid.as_str()) {
+            uids.push(&event.uid);
+        }
+    }
+    for uid in uids {
+        let owned = uid.to_owned();
+        let stored = stores
+            .cache
+            .read(move |c| calendar::events_by_uid(c, &[target], &owned))
+            .await
+            .map_err(WriteError::internal)?;
+        let Some(copy) = stored.into_iter().next() else {
+            continue;
+        };
+        let events: Vec<&Event> = calendar.events.iter().filter(|e| e.uid == uid).collect();
+        let newest = events
+            .iter()
+            .max_by_key(|e| (e.recurrence_id.is_none(), e.sequence, e.dtstamp));
+        let held = itip_auth::StoredVersion {
+            sequence: copy.event.sequence,
+            dtstamp: copy.event.dtstamp,
+            cancelled: false,
+            partstat: None,
+            organizer: None,
+        };
+        let incoming = newest.map(|e| itip_auth::IncomingVersion {
+            sequence: e.sequence,
+            dtstamp: e.dtstamp.map(OffsetDateTime::unix_timestamp),
+        });
+        if incoming.is_none_or(|v| itip_auth::already_applied(false, v, &held)) {
+            return Err(WriteError::Conflict(format!(
+                "{uid} is in the calendar in this or a newer version"
+            )));
+        }
+        let changed = !itip_auth::same_organizer(
+            copy.event.organizer.as_deref(),
+            itip_auth::uid_organizer(&events),
+        );
+        if changed {
+            if !allowed || uid != first {
+                return Err(invalid(
+                    "allowOrganizerChange",
+                    "the calendar has this event with another organizer",
+                ));
+            }
+            pinned = copy.event.etag;
+        }
+    }
+    Ok(pinned)
+}
+
 fn partstat_text(p: RsvpPartstatDto) -> &'static str {
     match p {
         RsvpPartstatDto::Accepted => "ACCEPTED",
@@ -503,7 +568,11 @@ impl<F: ConnectorFactory> Engine<F> {
                 };
                 (op, text, reply)
             }
-            CalAction::Import { part, calendar } => {
+            CalAction::Import {
+                part,
+                calendar,
+                allow_organizer_change,
+            } => {
                 let parts = parsed(&req.source, part);
                 let Some((text, cal)) = parts.into_iter().next() else {
                     return Err(invalid("partId", "no readable calendar part"));
@@ -536,9 +605,20 @@ impl<F: ConnectorFactory> Engine<F> {
                         None => return Err(invalid("calendarHref", "no_calendar")),
                     },
                 };
+                let pinned =
+                    import_checked(&stores, target, &cal, &uid, allow_organizer_change).await?;
                 let mut op = CalOp::new(req.op_id, account, CalOpKind::Import, uid);
                 op.target = target;
                 op.calendar_href = Some(href);
+                op.if_match = pinned;
+                op.attendee = addresses
+                    .iter()
+                    .find(|(_, a)| {
+                        cal.events
+                            .iter()
+                            .any(|e| e.attendees.iter().any(|x| x.is_address(a)))
+                    })
+                    .map(|(_, a)| a.clone());
                 (op, text, None)
             }
             CalAction::Apply {
