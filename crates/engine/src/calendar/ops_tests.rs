@@ -754,6 +754,100 @@ async fn a_sweep_with_an_older_snapshot_keeps_a_retried_old_edit() {
     f.engine.shutdown().await;
 }
 
+/// `p-1`, failed with a server-won edit kept in `p-1.conflict.ics`, and
+/// the runner stopped; the edit and the ics dir.
+async fn a_server_won_edit(f: &Fixture) -> (String, std::path::PathBuf) {
+    let server_copy = vevent(3, "20261103T120000Z", "ACCEPTED", None);
+    f.connector.dav.put("meet.ics", "\"new\"", &server_copy);
+    f.engine.shutdown().await;
+    let edit = vevent(2, "20261102T120000Z", "ACCEPTED", None).replace("Review", "Edited");
+    let dir = executor::ics_dir(&f.stores);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("p-1.ics"), &edit).unwrap();
+    let mut op = CalOp::new("p-1".into(), ACCOUNT, CalOpKind::Put, UID.into());
+    op.calendar_href = Some(WORK.into());
+    op.href = Some("/home/work/meet.ics".into());
+    op.if_match = Some("\"old\"".into());
+    op.ics_file = Some("p-1.ics".into());
+    f.stores
+        .config
+        .write(move |tx| Ok(executor::insert(tx, &op)?))
+        .await
+        .unwrap();
+    f.engine.start_calendar_on(Arc::new(f.connector.clone()));
+    let failed = f.settled("p-1").await;
+    assert_eq!(
+        failed.calendar.as_ref().unwrap().conflict,
+        Some(CalConflictDto::ServerWon)
+    );
+    f.engine.shutdown().await;
+    (edit, dir)
+}
+
+/// Runs the retried `p-1` to done with the edit.
+async fn the_retried_edit_lands(f: &Fixture) {
+    f.engine.start_calendar_on(Arc::new(f.connector.clone()));
+    let done = f.settled("p-1").await;
+    assert_eq!(done.status, OpStatusDto::Done, "{:?}", done.error);
+    assert!(
+        f.connector
+            .dav
+            .resource("/home/work/meet.ics")
+            .unwrap()
+            .1
+            .contains("Edited")
+    );
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_retry_keeps_the_conflict_file_until_its_state_is_saved() {
+    let f = fixture(Scheduling::default()).await;
+    let (edit, dir) = a_server_won_edit(&f).await;
+    f.stores
+        .config
+        .write(|tx| {
+            Ok(tx.execute_batch(
+                "CREATE TRIGGER disk_full BEFORE UPDATE OF state ON cal_op \
+                 WHEN NEW.state = 'pending' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+            )?)
+        })
+        .await
+        .unwrap();
+
+    assert!(f.engine.retry_cal_op("p-1".into()).await.is_err());
+    assert_eq!(op_state(&f, "p-1").await, "failed");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("p-1.conflict.ics")).unwrap(),
+        edit,
+        "the file the state names is kept"
+    );
+    assert!(!dir.join("p-1.ics").exists(), "the unsaved copy is removed");
+
+    f.stores
+        .config
+        .write(|tx| Ok(tx.execute_batch("DROP TRIGGER disk_full")?))
+        .await
+        .unwrap();
+    f.engine.retry_cal_op("p-1".into()).await.unwrap().unwrap();
+    assert!(!dir.join("p-1.conflict.ics").exists());
+    assert_eq!(std::fs::read_to_string(dir.join("p-1.ics")).unwrap(), edit);
+    the_retried_edit_lands(&f).await;
+}
+
+/// A Retry that moved the conflict file to `<op>.ics` but did not save
+/// its state (an older build) leaves the edit under `<op>.ics` only.
+#[tokio::test]
+async fn a_retry_finds_an_edit_already_moved_back() {
+    let f = fixture(Scheduling::default()).await;
+    let (edit, dir) = a_server_won_edit(&f).await;
+    std::fs::rename(dir.join("p-1.conflict.ics"), dir.join("p-1.ics")).unwrap();
+
+    f.engine.retry_cal_op("p-1".into()).await.unwrap().unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("p-1.ics")).unwrap(), edit);
+    the_retried_edit_lands(&f).await;
+}
+
 #[tokio::test]
 async fn no_calendar_still_sends_reply() {
     let f = fixture(Scheduling::default()).await;

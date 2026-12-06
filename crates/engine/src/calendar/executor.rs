@@ -11,6 +11,7 @@
 //! over the server copy's ETag) or discarded.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::Value;
 use tagmail_api_core::WriteError;
@@ -1798,9 +1799,15 @@ impl<F: crate::supervisor::ConnectorFactory> crate::supervisor::Engine<F> {
         let stores = &self.inner.stores;
         let dir = ics_dir(stores);
         let id = op_id.clone();
+        // The conflict file a fresh `<op>.ics` was copied from: it goes
+        // once the state naming `<op>.ics` is saved, the copy if it is not.
+        let copied = Arc::new(Mutex::new(None::<String>));
+        let copy = copied.clone();
+        let written = dir.clone();
         let retried = stores
             .config
             .write(move |tx| {
+                let dir = written;
                 let Some(mut op) = load_one(tx, &id)? else {
                     return Ok(None);
                 };
@@ -1816,15 +1823,30 @@ impl<F: crate::supervisor::ConnectorFactory> crate::supervisor::Engine<F> {
                     op.server_won = false;
                     if let Some(conflict) = op.conflict_ics_file.take() {
                         let name = format!("{}.{ICS_EXTENSION}", op.op_id);
-                        // Fresh mtime before the rename: a rename keeps the
-                        // old one, and an outbox sweep whose snapshot still
-                        // lists only the conflict name would remove an old
-                        // `<op>.ics` as unknown.
-                        std::fs::OpenOptions::new()
-                            .write(true)
-                            .open(dir.join(&conflict))?
-                            .set_modified(std::time::SystemTime::now())?;
-                        std::fs::rename(dir.join(&conflict), dir.join(&name))?;
+                        match std::fs::File::open(dir.join(&conflict)) {
+                            // A fresh file, so a fresh mtime: an outbox
+                            // sweep whose snapshot still lists only the
+                            // conflict name keeps it within the grace.
+                            Ok(mut source) => {
+                                *copy.lock().unwrap_or_else(PoisonError::into_inner) =
+                                    Some(conflict);
+                                let mut target = std::fs::File::create(dir.join(&name))?;
+                                std::io::copy(&mut source, &mut target)?;
+                                target.sync_all()?;
+                            }
+                            // An earlier Retry moved it to `<op>.ics` but
+                            // its state was not saved: keep that file.
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::NotFound
+                                    && dir.join(&name).is_file() =>
+                            {
+                                std::fs::OpenOptions::new()
+                                    .write(true)
+                                    .open(dir.join(&name))?
+                                    .set_modified(std::time::SystemTime::now())?;
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
                         op.ics_file = Some(name);
                     }
                 }
@@ -1835,8 +1857,15 @@ impl<F: crate::supervisor::ConnectorFactory> crate::supervisor::Engine<F> {
                 save_state(tx, &op)?;
                 Ok(Some(true))
             })
-            .await
-            .map_err(WriteError::internal)?;
+            .await;
+        if let Some(conflict) = copied.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let stale = match retried {
+                Ok(Some(true)) => conflict,
+                _ => format!("{op_id}.{ICS_EXTENSION}"),
+            };
+            let _ = std::fs::remove_file(dir.join(stale));
+        }
+        let retried = retried.map_err(WriteError::internal)?;
         match retried {
             None => return Ok(None),
             Some(false) => {
