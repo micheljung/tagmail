@@ -23,7 +23,7 @@ use crate::store::{
 };
 use crate::writes::WriteService;
 
-pub const API_VERSION: ApiVersion = ApiVersion { major: 1, minor: 5 };
+pub const API_VERSION: ApiVersion = ApiVersion { major: 1, minor: 6 };
 pub const MIN_CLIENT: ApiVersion = ApiVersion { major: 1, minor: 0 };
 /// Optional features of this build, as `VersionDto.features` reports them.
 pub const FEATURES: &[&str] = &[
