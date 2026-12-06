@@ -28,7 +28,19 @@
     ],
     "category": "Productivity",
     "shortDescription": "Gmail-like client for your own IMAP mail",
-    "license": "AGPL-3.0-only"
+    "license": "AGPL-3.0-only",
+    "licenseFile": "../../LICENSE",
+    "homepage": "https://github.com/micheljung/tagmail",
+    "publisher": "Michel Jung",
+    "copyright": "Copyright (C) Michel Jung",
+    "longDescription": "Tagmail is a self-hosted, single-user email client with a Gmail-like interface for any IMAP server. A small Rust server syncs your accounts and serves one web app, which also runs as this desktop app. Mail stays on your own server, organised with labels and fast search.",
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/share/metainfo/dev.tagmail.desktop.metainfo.xml": "linux/dev.tagmail.desktop.metainfo.xml"
+        }
+      }
+    }
   },
   "plugins": {
     "deep-link": {
