@@ -174,6 +174,9 @@ impl ImapSession for Counted {
     async fn delete_mailbox(&mut self, name: &str) -> Result<()> {
         self.inner.delete_mailbox(name).await
     }
+    async fn rename_mailbox(&mut self, from: &str, to: &str) -> Result<()> {
+        self.inner.rename_mailbox(from, to).await
+    }
     async fn personal_namespace(&mut self) -> Result<Option<String>> {
         self.inner.personal_namespace().await
     }

@@ -176,6 +176,11 @@ impl H {
         lock(&self.srv).deleted.clone()
     }
 
+    /// The private name the job renames `name` to before deleting it.
+    fn parked(&self, name: &str) -> String {
+        folders::parked_name(name, self.job)
+    }
+
     async fn cached(&self, name: &'static str) -> bool {
         self.t
             .query("SELECT name FROM mailbox", |r| r.get::<_, String>(0))
@@ -204,7 +209,9 @@ async fn delete_job_deletes_a_housekeeping_folder() {
     let job = h.step().await;
     assert_eq!((job.phase, job.error), (Phase::Done, None));
     assert!(!h.exists("Templates"));
-    assert_eq!(h.deleted(), ["Templates"]);
+    let parked = h.parked("Templates");
+    assert_eq!(lock(&h.srv).renamed, [("Templates".into(), parked.clone())]);
+    assert_eq!(h.deleted(), [parked], "renamed first, then deleted");
     assert!(!h.cached("Templates").await, "the LIST drops the cache row");
 }
 
@@ -314,7 +321,7 @@ async fn a_delete_the_server_performed_before_a_crash_is_done_on_resume() {
     h.crash();
     let job = h.step().await;
     assert_eq!((job.phase, job.error), (Phase::Done, None));
-    assert_eq!(h.deleted(), ["Templates"], "no second DELETE");
+    assert_eq!(h.deleted(), [h.parked("Templates")], "no second DELETE");
     assert!(!h.cached("Templates").await);
 }
 
@@ -352,6 +359,186 @@ async fn a_uidvalidity_change_fails_the_job_and_keeps_the_folder() {
     assert!(job.error.unwrap().contains("UIDVALIDITY"));
     assert!(h.exists("Templates"));
     assert!(h.deleted().is_empty());
+}
+
+#[tokio::test]
+async fn mail_appended_between_status_and_delete_is_kept() {
+    // A convert (nothing may be left) and a delete (the confirmed count).
+    for (kind, folder, n, label) in [
+        (Kind::Convert, "Projects", 1, Some("Projects")),
+        (Kind::Delete, "Templates", 2, None),
+    ] {
+        let mut h = harness(CAPS, folder, n, |_| {}).await;
+        h.enqueue(kind, folder, u32::try_from(n).unwrap(), label)
+            .await;
+        let job = loop {
+            let job = h.step().await;
+            if job.phase == Phase::Delete {
+                break job;
+            }
+        };
+        assert!(job.progress.parked.is_none(), "{folder}");
+        // Another client (or a Sieve `fileinto`) files a message right
+        // after the last STATUS of the folder under its own name.
+        lock(&h.srv)
+            .append_after_status
+            .push((folder.into(), msg("late@x")));
+        let job = h.step().await;
+        assert_eq!(job.phase, Phase::Failed, "{folder}");
+        // A convert's folder is empty by now; a delete's still holds `n`.
+        let left = if kind == Kind::Convert { 1 } else { n + 1 };
+        let want = format!("changed: the server has {left} messages");
+        assert_eq!(job.error.as_deref(), Some(want.as_str()), "{folder}");
+        assert!(h.exists(folder), "{folder}: renamed back");
+        assert!(!h.exists(&h.parked(folder)), "{folder}");
+        assert!(h.ids(folder).contains(&"late@x".to_owned()), "{folder}");
+        assert!(h.deleted().is_empty(), "{folder}: no DELETE");
+        assert_eq!(
+            lock(&h.srv).renamed,
+            [
+                (folder.to_owned(), h.parked(folder)),
+                (h.parked(folder), folder.to_owned())
+            ],
+            "{folder}"
+        );
+        assert!(lock(&h.srv).append_after_status.is_empty(), "{folder}");
+    }
+    let mut h = harness(CAPS, "Projects", 1, |_| {}).await;
+    h.enqueue(Kind::Convert, "Projects", 1, Some("Projects"))
+        .await;
+    lock(&h.srv)
+        .append_after_status
+        .push(("Projects".into(), msg("late@x")));
+    let job = h.run().await;
+    // The verify step's STATUS sees nothing yet; the message lands right
+    // after it, and the delete step's own STATUS catches it.
+    assert_eq!(job.phase, Phase::Failed);
+    assert_eq!(h.ids("Projects"), ["late@x"]);
+    assert_eq!(h.ids("Archive"), ["m0@x"]);
+}
+
+#[tokio::test]
+async fn a_delete_job_resumes_after_a_crash_at_each_rename_step() {
+    // The RENAME ran, its answer was lost: the resumed step finds the
+    // folder under its private name and deletes it there.
+    let mut h = harness(CAPS, "Templates", 2, |_| {}).await;
+    h.enqueue(Kind::Delete, "Templates", 2, None).await;
+    assert_eq!(h.step().await.phase, Phase::Delete);
+    lock(&h.srv).drop_after_rename = true;
+    let job = h.step().await;
+    assert_eq!((job.phase, job.attempts), (Phase::Delete, 1));
+    let parked = h.parked("Templates");
+    assert_eq!(job.progress.parked.as_deref(), Some(parked.as_str()));
+    assert!(h.exists(&parked) && !h.exists("Templates"));
+    lock(&h.srv).drop_after_rename = false;
+    h.crash();
+    let job = h.step().await;
+    assert_eq!((job.phase, job.error), (Phase::Done, None));
+    assert_eq!(lock(&h.srv).renamed.len(), 1, "no second RENAME");
+    assert_eq!(h.deleted(), [parked]);
+
+    // Renamed, then mail arrived before the crash: the resumed step
+    // renames it back and fails with everything kept.
+    let mut h = harness(CAPS, "Templates", 2, |_| {}).await;
+    h.enqueue(Kind::Delete, "Templates", 2, None).await;
+    assert_eq!(h.step().await.phase, Phase::Delete);
+    lock(&h.srv).drop_after_rename = true;
+    assert_eq!(h.step().await.phase, Phase::Delete);
+    let parked = h.parked("Templates");
+    {
+        let mut s = lock(&h.srv);
+        s.drop_after_rename = false;
+        s.append(&parked, msg("late@x"));
+    }
+    h.crash();
+    let job = h.step().await;
+    assert_eq!(job.phase, Phase::Failed);
+    assert_eq!(
+        job.error.as_deref(),
+        Some("changed: the server has 3 messages")
+    );
+    assert_eq!(h.ids("Templates"), ["late@x", "m0@x", "m1@x"]);
+    assert!(!h.exists(&parked));
+    assert!(h.deleted().is_empty());
+
+    // The private name was saved but the folder is under its old name
+    // (the RENAME never ran, or it was renamed back before the crash):
+    // the resumed step checks it again from the start.
+    let mut h = harness(CAPS, "Templates", 2, |_| {}).await;
+    h.enqueue(Kind::Delete, "Templates", 2, None).await;
+    assert_eq!(h.step().await.phase, Phase::Delete);
+    lock(&h.srv).drop_after_rename = true;
+    assert_eq!(h.step().await.phase, Phase::Delete);
+    let parked = h.parked("Templates");
+    {
+        let mut s = lock(&h.srv);
+        s.drop_after_rename = false;
+        s.mailbox(&parked).name = "Templates".into();
+    }
+    h.crash();
+    let job = h.step().await;
+    assert_eq!((job.phase, job.error), (Phase::Done, None));
+    assert_eq!(h.deleted(), [parked]);
+    assert!(!h.exists("Templates"));
+}
+
+#[tokio::test]
+async fn a_folder_re_created_under_its_old_name_keeps_both() {
+    // Renamed, then a filter re-created the old name (`fileinto :create`)
+    // and mail reached the parked folder before the crash: neither folder
+    // is deleted and the job names where the mail is.
+    let mut h = harness(CAPS, "Templates", 1, |_| {}).await;
+    h.enqueue(Kind::Delete, "Templates", 1, None).await;
+    assert_eq!(h.step().await.phase, Phase::Delete);
+    lock(&h.srv).drop_after_rename = true;
+    assert_eq!(h.step().await.phase, Phase::Delete);
+    let parked = h.parked("Templates");
+    {
+        let mut s = lock(&h.srv);
+        s.drop_after_rename = false;
+        s.append(&parked, msg("late@x"));
+        s.add_mailbox("Templates", None, 900);
+        s.append("Templates", msg("filed@x"));
+    }
+    h.crash();
+    let job = h.step().await;
+    assert_eq!(job.phase, Phase::Failed);
+    let error = job.error.unwrap();
+    assert!(
+        error.starts_with("2 messages arrived while the folder was being deleted"),
+        "{error}"
+    );
+    assert!(error.contains(&format!("kept as {parked}")), "{error}");
+    assert_eq!(h.ids(&parked), ["late@x", "m0@x"]);
+    assert_eq!(h.ids("Templates"), ["filed@x"]);
+    assert!(h.deleted().is_empty());
+}
+
+#[tokio::test]
+async fn a_server_that_refuses_rename_deletes_nothing() {
+    let mut h = harness(CAPS, "Templates", 1, |_| {}).await;
+    h.enqueue(Kind::Delete, "Templates", 1, None).await;
+    assert_eq!(h.step().await.phase, Phase::Delete);
+    lock(&h.srv).fail_renames = true;
+    let job = h.step().await;
+    assert_eq!(job.phase, Phase::Failed);
+    let error = job.error.unwrap();
+    assert!(error.contains("refused to rename"), "{error}");
+    assert!(error.ends_with("nothing was deleted"), "{error}");
+    assert_eq!(h.ids("Templates"), ["m0@x"]);
+    assert!(h.deleted().is_empty());
+
+    // A folder already holding the private name is never taken for ours.
+    let mut h = harness(CAPS, "Templates", 1, |_| {}).await;
+    h.enqueue(Kind::Delete, "Templates", 1, None).await;
+    let parked = h.parked("Templates");
+    lock(&h.srv).add_mailbox(&parked, None, 901);
+    assert_eq!(h.step().await.phase, Phase::Delete);
+    let job = h.step().await;
+    assert_eq!(job.phase, Phase::Failed);
+    assert!(job.error.unwrap().contains("already exists"));
+    assert!(h.exists("Templates") && h.exists(&parked));
+    assert!(h.deleted().is_empty() && lock(&h.srv).renamed.is_empty());
 }
 
 /// Where [`convert_resumes_after_a_crash_at_each_phase_boundary`] crashes.
@@ -413,7 +600,7 @@ async fn convert_resumes_after_a_crash_at_each_phase_boundary() {
         assert!(!h.exists("Projects"), "{boundary:?}");
         assert_eq!(h.ids("Archive"), ids(5), "{boundary:?}: each message once");
         assert_eq!(h.tagged("Archive", &kw("Projects")), 5, "{boundary:?}");
-        assert_eq!(h.deleted(), ["Projects"], "{boundary:?}");
+        assert_eq!(h.deleted(), [h.parked("Projects")], "{boundary:?}");
         assert!(!h.cached("Projects").await, "{boundary:?}");
     }
 }

@@ -613,6 +613,25 @@ async fn delete_mailbox_sends_delete_and_reports_no() {
 }
 
 #[tokio::test]
+async fn rename_mailbox_sends_rename_and_reports_no() {
+    let steps = with(
+        login(""),
+        vec![
+            cmd("RENAME Old New", &["{tag} OK renamed"]),
+            cmd(
+                "RENAME Old Taken",
+                &["{tag} NO [ALREADYEXISTS] mailbox exists"],
+            ),
+        ],
+    );
+    let (mut s, server) = session(steps, &config()).await;
+    s.rename_mailbox("Old", "New").await.unwrap();
+    let err = s.rename_mailbox("Old", "Taken").await.unwrap_err();
+    server.await.unwrap();
+    assert!(matches!(err, Error::No { code: Some(c), .. } if c == "ALREADYEXISTS"));
+}
+
+#[tokio::test]
 async fn chunked_body_fetch_streams_and_caps() {
     let mut cfg = config();
     cfg.body_chunk = 4;

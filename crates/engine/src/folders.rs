@@ -91,6 +91,10 @@ pub(crate) struct Progress {
     /// The destination's UIDVALIDITY the COPYUID pairs belong to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dest_uidvalidity: Option<u32>,
+    /// The private name the folder is renamed to right before its DELETE
+    /// ([`parked_name`]), saved before the RENAME is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked: Option<String>,
 }
 
 impl Progress {
@@ -520,7 +524,7 @@ pub(crate) async fn job_step<S: ImapSession>(
         (Phase::Pending, Kind::Convert) => pending_convert(s, ctx, config, job, configured).await,
         (Phase::Transfer, _) => transfer(s, ctx, config, job, chunk.max(1)).await,
         (Phase::Verify, _) => verify(s, job).await,
-        (Phase::Delete, _) => delete(s, ctx, job).await,
+        (Phase::Delete, _) => delete(s, ctx, config, job).await,
         _ => Ok(job),
     }
 }
@@ -652,6 +656,7 @@ async fn pending_convert<S: ImapSession>(
         copyuids: Vec::new(),
         keyword: Some(keyword.as_str().to_owned()),
         dest_uidvalidity: Some(examined.uid_validity.0),
+        parked: None,
     };
     Ok(advance(job, Phase::Transfer))
 }
@@ -843,18 +848,56 @@ async fn verify<S: ImapSession>(s: &mut S, job: Job) -> Result<Job> {
     Ok(advance(job, Phase::Delete))
 }
 
-/// STATUS and DELETE back to back, then a LIST so the cache drops the
-/// folder.
-async fn delete<S: ImapSession>(s: &mut S, ctx: &Ctx, mut job: Job) -> Result<Job> {
+/// The private name a folder is renamed to right before its DELETE: a
+/// sibling (same parent, same namespace) that no client or server-side
+/// filter files mail into. Spelled in ASCII, so appending it to the
+/// display path gives the display path of the renamed folder.
+pub(crate) fn parked_name(mailbox: &str, job: i64) -> String {
+    format!("{mailbox} (deleting {job})")
+}
+
+/// Deletes the folder without deleting mail that arrives meanwhile. IMAP
+/// has no conditional DELETE, so the folder is first renamed to
+/// [`parked_name`]: from then on, mail filed under its old name is refused
+/// (or lands in a folder re-created under that name) instead of joining
+/// it. The renamed folder is re-checked and deleted only if it still holds
+/// what the job expects; else it is renamed back and the job fails with
+/// all its mail kept. Then a LIST so the cache drops the folder.
+///
+/// Every step resumes: the private name is saved before the RENAME, so a
+/// restart finds the folder under its old name (no RENAME yet, or renamed
+/// back), under the private name (renamed), or under neither (the DELETE
+/// ran but its answer was lost). The residual window is a client that
+/// names the private folder itself between its STATUS and the DELETE.
+async fn delete<S: ImapSession>(
+    s: &mut S,
+    ctx: &Ctx,
+    config: &ConfigDb,
+    mut job: Job,
+) -> Result<Job> {
     let listed = s.list().await?;
-    if let Some(child) = child_of(&listed, &job.mailbox) {
+    let parked = parked_name(&job.mailbox, job.id);
+    let shown = parked_name(&job.path, job.id);
+    let listed_has = |name: &str| listed.iter().any(|m| m.name == name);
+    // The private name was checked free before it was saved: when it
+    // exists now, our RENAME ran.
+    let renamed = job.progress.parked.as_deref() == Some(parked.as_str()) && listed_has(&parked);
+    let current = if renamed { &parked } else { &job.mailbox };
+    if let Some(child) = child_of(&listed, current) {
+        let kept = if renamed {
+            unpark(s, &job, &parked, &shown).await?
+        } else {
+            String::new()
+        };
         return Ok(end(
             job,
             Phase::Kept,
-            format!("the folder has sub-folders ({child}); nothing was deleted"),
+            format!("the folder has sub-folders ({child}); nothing was deleted{kept}"),
         ));
     }
-    if s.selected() == Some(job.mailbox.as_str()) {
+    if s.selected()
+        .is_some_and(|n| n == job.mailbox || n == parked)
+    {
         s.select(
             "INBOX",
             SelectOptions {
@@ -864,37 +907,114 @@ async fn delete<S: ImapSession>(s: &mut S, ctx: &Ctx, mut job: Job) -> Result<Jo
         )
         .await?;
     }
-    // Accepted residual race: a message another client appends between
-    // this STATUS and the DELETE (one round trip) is deleted with the
-    // folder. IMAP has no conditional DELETE; the dialog says so.
-    let st = match s.status(&job.mailbox).await {
-        Ok(st) => Some(st),
-        // Gone already: our DELETE ran but its answer was lost.
-        Err(e) if nonexistent(&e) => None,
-        Err(e) => return Err(e.into()),
+    let want = match job.kind {
+        Kind::Delete => job.expected,
+        Kind::Convert => 0,
     };
-    if let Some(st) = st {
+    if !renamed {
+        let st = match s.status(&job.mailbox).await {
+            Ok(st) => st,
+            // Gone already: our DELETE ran but its answer was lost.
+            Err(e) if nonexistent(&e) => return finish(s, ctx, job).await,
+            Err(e) => return Err(e.into()),
+        };
         if recreated(
             &job,
             st.uid_validity.ok_or_else(|| missing("UIDVALIDITY"))?.0,
         ) {
             return Ok(end(job, Phase::Failed, RECREATED));
         }
-        let want = match job.kind {
-            Kind::Delete => job.expected,
-            Kind::Convert => 0,
-        };
         let messages = st.messages.ok_or_else(|| missing("MESSAGES"))?;
         if messages != want {
             return Ok(end(job, Phase::Failed, changed(messages)));
         }
-        match s.delete_mailbox(&job.mailbox).await {
+        if job.progress.parked.is_none() {
+            if listed_has(&parked) {
+                return Ok(end(
+                    job,
+                    Phase::Failed,
+                    format!("refused: a folder named {shown} already exists; nothing was deleted"),
+                ));
+            }
+            job.progress.parked = Some(parked.clone());
+            save(config, ctx, &job).await?;
+        }
+        match s.rename_mailbox(&job.mailbox, &parked).await {
             Ok(()) => {}
-            Err(e) if nonexistent(&e) => {}
+            Err(e) if nonexistent(&e) => return finish(s, ctx, job).await,
+            Err(e @ tagmail_imap::Error::No { .. }) => {
+                return Ok(end(
+                    job,
+                    Phase::Failed,
+                    format!(
+                        "the server refused to rename the folder before deleting it ({e}); \
+                         nothing was deleted"
+                    ),
+                ));
+            }
             Err(e) => return Err(e.into()),
         }
-        tracing::info!(job = job.id, mailbox = job.mailbox, "folder deleted");
     }
+    let st = match s.status(&parked).await {
+        Ok(st) => st,
+        Err(e) if nonexistent(&e) => return finish(s, ctx, job).await,
+        Err(e) => return Err(e.into()),
+    };
+    let messages = st.messages.ok_or_else(|| missing("MESSAGES"))?;
+    if messages != want {
+        let kept = unpark(s, &job, &parked, &shown).await?;
+        let why = if kept.is_empty() {
+            changed(messages)
+        } else {
+            format!(
+                "{messages} messages arrived while the folder was being deleted; \
+                 nothing was deleted{kept}"
+            )
+        };
+        return Ok(end(job, Phase::Failed, why));
+    }
+    match s.delete_mailbox(&parked).await {
+        Ok(()) => {}
+        Err(e) if nonexistent(&e) => {}
+        Err(e @ tagmail_imap::Error::No { .. }) => {
+            let kept = unpark(s, &job, &parked, &shown).await?;
+            return Ok(end(
+                job,
+                Phase::Failed,
+                format!("the server refused the DELETE ({e}); nothing was deleted{kept}"),
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    tracing::info!(
+        job = job.id,
+        mailbox = job.mailbox,
+        messages,
+        "folder deleted"
+    );
+    finish(s, ctx, job).await
+}
+
+/// Renames the parked folder back to its name. Empty when it was; else
+/// where the folder and its mail are kept, for the job's message (a folder
+/// re-created under the old name meanwhile refuses the RENAME).
+async fn unpark<S: ImapSession>(s: &mut S, job: &Job, parked: &str, shown: &str) -> Result<String> {
+    match s.rename_mailbox(parked, &job.mailbox).await {
+        Ok(()) => Ok(String::new()),
+        Err(e @ tagmail_imap::Error::No { .. }) => {
+            tracing::warn!(job = job.id, parked, error = %e, "folder_job could not rename back");
+            Ok(format!(
+                "; the folder and its mail are kept as {shown}, because it could not be \
+                 renamed back ({e})"
+            ))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The folder is gone: a LIST so the cache drops it, and a sync of a
+/// convert's destination.
+async fn finish<S: ImapSession>(s: &mut S, ctx: &Ctx, mut job: Job) -> Result<Job> {
     let rows = sync::list(s, ctx).await?;
     if let Some(row) = job.destination.as_ref().and_then(|d| {
         rows.iter()
