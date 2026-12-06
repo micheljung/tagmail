@@ -501,7 +501,19 @@ impl Replica {
                     {
                         Ok(status) => self.apply_status(&o, status.status, None).await?,
                         Err(e) if halts(&e) => return Err(e.into()),
-                        Err(e) => tracing::debug!(op = %o.op_id, error = %e, "send status unknown"),
+                        // Refused, e.g. cancelled on another device: the
+                        // item fails here too instead of being posted again
+                        // on every flush.
+                        Err(e) => match rejected(&e) {
+                            Some(body) => {
+                                let message = body.message.clone();
+                                self.set_outbox(&o, OutboxState::Failed, Some(&message), None)
+                                    .await?
+                            }
+                            None => {
+                                tracing::debug!(op = %o.op_id, error = %e, "send status unknown")
+                            }
+                        },
                     }
                 }
             }

@@ -85,7 +85,7 @@ export class Outbox {
 	}
 
 	async cancel(item: Sending): Promise<void> {
-		if (item.id === null || item.status !== 'queued') return;
+		if (item.id === null || !(item.status === 'queued' || stuck(item.status))) return;
 		try {
 			await this.#api.cancelOutbox(item.id);
 			this.items = this.items.filter((i) => i.opId !== item.opId);

@@ -97,6 +97,9 @@
 						</span>
 					</div>
 					<button class="btn" onclick={() => void outbox.retry(item)}>Retry</button>
+					{#if item.id !== null}
+						<button class="btn ghost" onclick={() => void outbox.cancel(item)}>Cancel</button>
+					{/if}
 					<button class="btn ghost" onclick={() => outbox.dismiss(item)}>Discard</button>
 				</li>
 			{/each}
