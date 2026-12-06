@@ -44,6 +44,8 @@ const INSECURE_SERVER: &str =
     "an https address, e.g. https://mail.example.com (plain http only for localhost)";
 pub const INSECURE_WARNING: &str = "The stored server address uses plain http, so this device \
      stopped syncing with it. Pair again with an https address.";
+pub const NOT_REVOKED: &str = "The server could not be asked to revoke this device's access. \
+     Revoke it on the Devices page of the web app.";
 
 struct Running {
     replica: Arc<Replica>,
@@ -493,6 +495,46 @@ impl Desktop {
         })?;
         resp.json::<DeviceTokenDto>().await.map_err(internal)
     }
+
+    /// Revokes the stored device token on the stored server, as that device
+    /// (`POST /api/auth/logout`); `false` when a token is left that the
+    /// server may still accept.
+    async fn revoke_stored(&self) -> bool {
+        let token = match self.tokens.load() {
+            Ok(Some(token)) => token,
+            Ok(None) => return true,
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the device token to revoke it failed");
+                return false;
+            }
+        };
+        let server = match self.stored_server() {
+            Ok(Some(server)) => server,
+            Ok(None) => {
+                tracing::warn!("no usable server address to revoke the device token on");
+                return false;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the server address failed");
+                return false;
+            }
+        };
+        let revoked = async {
+            let client = ServerClient::new(&server, Some(token))?;
+            let request = client
+                .request(reqwest::Method::POST, "api/auth/logout")?
+                .timeout(REQUEST_TIMEOUT);
+            client.send(request).await
+        };
+        match revoked.await {
+            // Unauthorized: the server already refuses the token.
+            Ok(_) | Err(ClientError::Unauthorized) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, %server, "revoking the device token failed");
+                false
+            }
+        }
+    }
 }
 
 /// Mirrors a replica's phase into `desktop:status`, notes when it applied
@@ -651,6 +693,8 @@ impl Backend for Desktop {
         let token = Desktop::exchange(&url, code).await?;
         let previous = self.stored_server().map_err(internal)?;
         self.stop().await;
+        // The old token is replaced below; best effort, failures are logged.
+        self.revoke_stored().await;
         if previous.as_ref() != Some(&url) {
             self.layout.discard().map_err(internal)?;
         }
@@ -670,11 +714,10 @@ impl Backend for Desktop {
         Ok(self.status())
     }
 
-    async fn unpair(&self) {
+    async fn unpair(&self) -> Result<(), api::Response> {
         self.stop().await;
-        if let Err(e) = self.tokens.delete() {
-            tracing::warn!(error = %e, "removing the device token failed");
-        }
+        let revoked = self.revoke_stored().await;
+        let deleted = self.tokens.delete();
         if let Err(e) = self.durable.set_meta(SERVER_KEY, "") {
             tracing::warn!(error = %e, "forgetting the server failed");
         }
@@ -688,6 +731,31 @@ impl Backend for Desktop {
             tracing::warn!(error = %e, "removing the replica failed");
         }
         self.publish_status();
+        match deleted {
+            Ok(()) if revoked => Ok(()),
+            Ok(()) => Err(api::Response::error(
+                502,
+                "not_revoked",
+                format!(
+                    "This device is disconnected, but its access is not revoked. {NOT_REVOKED}"
+                ),
+            )),
+            Err(e) => {
+                tracing::error!(error = %e, "removing the device token failed");
+                let server = if revoked {
+                    "The server no longer accepts it."
+                } else {
+                    NOT_REVOKED
+                };
+                Err(api::Response::error(
+                    500,
+                    "token_not_removed",
+                    format!(
+                        "The device token could not be removed from this computer ({e}). {server}"
+                    ),
+                ))
+            }
+        }
     }
 
     fn settings(&self) -> DesktopSettingsDto {

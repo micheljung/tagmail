@@ -42,7 +42,8 @@ pub trait Backend: Send + Sync + 'static {
         code: String,
     ) -> impl Future<Output = Result<DesktopStatusDto, api::Response>> + Send;
 
-    fn unpair(&self) -> impl Future<Output = ()> + Send;
+    /// Disconnects even when it fails; the error tells what was left behind.
+    fn unpair(&self) -> impl Future<Output = Result<(), api::Response>> + Send;
 
     fn settings(&self) -> DesktopSettingsDto;
 
@@ -124,7 +125,9 @@ impl Backend for LocalBackend {
         ))
     }
 
-    async fn unpair(&self) {}
+    async fn unpair(&self) -> Result<(), api::Response> {
+        Ok(())
+    }
 
     fn settings(&self) -> DesktopSettingsDto {
         self.settings
