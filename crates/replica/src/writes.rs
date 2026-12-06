@@ -23,8 +23,8 @@ use tagmail_core::{
 };
 use tagmail_store::changes::{self, ChangeOp, Entity, NewChange};
 
-use crate::cal_intents::CalIntent;
-use crate::client::ClientError;
+use crate::cal_intents::{CalIntent, op_path, server_error};
+use crate::client::{ClientError, REQUEST_TIMEOUT};
 use crate::error::{Error, Result};
 use crate::intents::{Intent, IntentState, SENT_RECHECK_SECS};
 use crate::overlay;
@@ -340,6 +340,8 @@ impl Replica {
         if let Some(i) = self.durable().cal_intent(&op_id).map_err(internal)? {
             return self.discard_cal(i).await;
         }
+        // A flush must not post the op while it is being discarded.
+        let _guard = self.flush_lock().lock().await;
         let i = self
             .durable()
             .intent(&op_id)
@@ -349,6 +351,24 @@ impl Replica {
             return Err(WriteError::Conflict(
                 "the op already reached the server".into(),
             ));
+        }
+        // A sent op may be queued on the server although its answer was
+        // lost or never came; it would still run there.
+        if self
+            .durable()
+            .intent_maybe_on_server(&op_id)
+            .map_err(internal)?
+        {
+            let builder = self
+                .client()
+                .request(reqwest::Method::DELETE, &op_path(&op_id))
+                .map_err(server_error)?;
+            match self.client().send(builder.timeout(REQUEST_TIMEOUT)).await {
+                Ok(_)
+                | Err(ClientError::Api { status: 404, .. } | ClientError::Status { status: 404 }) =>
+                    {}
+                Err(e) => return Err(server_error(e)),
+            }
         }
         self.durable().remove_intent(&op_id).map_err(internal)?;
         self.refresh_overlay(Some(vec![i.clone()]), Vec::new())
@@ -396,6 +416,7 @@ impl Replica {
                 "label": i.label,
                 "mailbox": i.mailbox,
             });
+            durable.mark_posted(&i.op_id)?;
             match self.client().post_json::<_, OpDto>("api/ops", &body).await {
                 Ok(op) => {
                     let (state, error) = match op.status {
