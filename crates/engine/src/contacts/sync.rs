@@ -160,6 +160,15 @@ fn full_listing(cached: &HashMap<String, Option<String>>, changed: &HashSet<Stri
         || (!cached.is_empty() && cached.keys().all(|href| changed.contains(href)))
 }
 
+/// Whether an etag listing that drops `removed` of the `cached` resources
+/// is too large a loss to apply at once: more than half of them. An empty
+/// or partial 200 listing (a proxy that drops `Depth`, a server under load)
+/// looks like this; a real bulk delete waits one poll for the listing that
+/// confirms it, a smaller one (a few deletions) goes through at once.
+fn doubtful_removal(cached: usize, removed: usize) -> bool {
+    removed > 0 && removed * 2 > cached
+}
+
 /// How an address book was synced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -216,10 +225,12 @@ impl BookSync<'_> {
     }
 
     /// Fetches `changed` in multiget batches and writes each batch in one
-    /// transaction; returns how many resources were written or removed.
-    async fn fetch(&self, changed: Vec<Url>) -> SyncResult<usize> {
+    /// transaction; returns how many resources were written or removed, and
+    /// whether any came back missing (an error status or no vCard).
+    async fn fetch(&self, changed: Vec<Url>) -> SyncResult<(usize, bool)> {
         let book = self.row.id;
         let mut written = 0;
+        let mut missing = false;
         for chunk in changed.chunks(MULTIGET_BATCH) {
             let items = self.dav.multiget(&self.info.href, chunk).await?;
             let mut puts = Vec::new();
@@ -238,6 +249,7 @@ impl BookSync<'_> {
                 }
             }
             written += puts.len() + skipped.len() + gone.len();
+            missing |= !gone.is_empty();
             let now = self.now;
             let uids: Vec<String> = puts.iter().map(|c| c.uid.clone()).collect();
             let unsettled = self.unsettled.to_vec();
@@ -254,19 +266,22 @@ impl BookSync<'_> {
             .await?;
             self.relog(uids).await?;
         }
-        Ok(written)
+        Ok((written, missing))
     }
 
     /// Follows `sync-collection` pages from `token`. `None` when the
     /// answer cannot be trusted as a delta, so the etag listing must decide:
     /// a truncated page without a new token, more than [`MAX_SYNC_PAGES`]
-    /// pages, or what looks like a full listing.
-    async fn incremental(&self, token: &str) -> SyncResult<Option<usize>> {
+    /// pages, or what looks like a full listing. When a changed resource
+    /// came back missing, the stored token stays, so that the next report
+    /// lists it again.
+    async fn incremental(&self, start: &str) -> SyncResult<Option<usize>> {
         let book = self.row.id;
         let before = cached_etags(self.cache, book).await?;
         let mut changed = HashSet::new();
-        let mut token = token.to_owned();
+        let mut token = start.to_owned();
         let mut written = 0;
+        let mut missing = false;
         for _ in 0..MAX_SYNC_PAGES {
             let page = self
                 .dav
@@ -282,7 +297,9 @@ impl BookSync<'_> {
                 })
                 .await?;
             }
-            written += self.fetch(stale(page.changed, &cached)).await?;
+            let (fetched, gone) = self.fetch(stale(page.changed, &cached)).await?;
+            written += fetched;
+            missing |= gone;
             let next = page.sync_token.filter(|next| *next != token);
             match (page.truncated, next) {
                 (false, next) => {
@@ -290,7 +307,13 @@ impl BookSync<'_> {
                         tracing::info!(href = %self.info.href, "sync-collection answered a full listing");
                         return Ok(None);
                     }
-                    self.done(Some(next.unwrap_or(token))).await?;
+                    let token = if missing {
+                        tracing::info!(href = %self.info.href, "changed vCards missing from the multiget; keeping the sync token");
+                        start.to_owned()
+                    } else {
+                        next.unwrap_or(token)
+                    };
+                    self.done(self.info.ctag.clone(), Some(token)).await?;
                     return Ok(Some(written));
                 }
                 (true, Some(next)) => token = next,
@@ -303,6 +326,12 @@ impl BookSync<'_> {
     /// Diffs the etag listing against the cache. A token read with the
     /// address book list predates the listing, so changes made meanwhile
     /// are reported again by the next report.
+    ///
+    /// A listing that drops most cached cards ([`doubtful_removal`]) removes
+    /// nothing and records no CTag (the stored token stays), so the next
+    /// poll lists again; that listing, made with no CTag recorded, is
+    /// applied as it is and so confirms a real removal. A server without a
+    /// CTag is listed on every poll anyway.
     async fn full(&self, keep_token: bool) -> SyncResult<usize> {
         let book = self.row.id;
         let listed = self.dav.list_etags(&self.info.href).await?;
@@ -313,20 +342,34 @@ impl BookSync<'_> {
             .filter(|h| !present.contains(*h))
             .cloned()
             .collect();
-        let mut written = removed.len();
-        if !removed.is_empty() {
+        let relisting = self.row.ctag.is_none() && self.row.synced_at.is_some();
+        let doubtful = !relisting && doubtful_removal(cached.len(), removed.len());
+        let mut written = 0;
+        if doubtful {
+            tracing::warn!(
+                href = %self.info.href,
+                removed = removed.len(),
+                cached = cached.len(),
+                "the etag listing drops most cached contacts; listing again before removing them"
+            );
+        } else if !removed.is_empty() {
+            written += removed.len();
             write(self.cache, self.removing, self.row.account, move |tx| {
                 contacts::delete_contacts(tx, book, &removed)
             })
             .await?;
         }
-        written += self.fetch(stale(listed, &cached)).await?;
+        written += self.fetch(stale(listed, &cached)).await?.0;
+        if doubtful {
+            self.done(None, self.row.sync_token.clone()).await?;
+            return Ok(written);
+        }
         let token = if keep_token {
             self.info.sync_token.clone()
         } else {
             None
         };
-        self.done(token).await?;
+        self.done(self.info.ctag.clone(), token).await?;
         Ok(written)
     }
 
@@ -363,8 +406,8 @@ impl BookSync<'_> {
         Ok(())
     }
 
-    async fn done(&self, token: Option<String>) -> SyncResult<()> {
-        let (id, ctag, now) = (self.row.id, self.info.ctag.clone(), self.now);
+    async fn done(&self, ctag: Option<String>, token: Option<String>) -> SyncResult<()> {
+        let (id, now) = (self.row.id, self.now);
         write(self.cache, self.removing, self.row.account, move |tx| {
             contacts::set_sync_state(tx, id, ctag.as_deref(), token.as_deref(), now)
         })
