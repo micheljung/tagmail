@@ -15,9 +15,15 @@ async function open(page: Page, query: string) {
 	await page.goto(`/calendar?${query}`);
 }
 
+/** What the app sent, once the mock has applied it: a reload right after shows the edit. */
 async function edits(page: Page): Promise<CalEditDto[]> {
-	return ((await (await page.request.get('/__mock/caldav')).json()) as { edits: CalEditDto[] })
-		.edits;
+	const state = async () =>
+		(await (await page.request.get('/__mock/caldav')).json()) as {
+			edits: CalEditDto[];
+			pendingOps: number;
+		};
+	await expect.poll(async () => (await state()).pendingOps).toBe(0);
+	return (await state()).edits;
 }
 
 const editor = (page: Page) => page.getByRole('dialog', { name: /event/ });

@@ -23,6 +23,7 @@ import { ACCOUNT_A, currentIdentities } from './accounts.ts';
 import {
 	hasCalOp,
 	calOp,
+	pendingCalOps,
 	resetCalOps,
 	setCalOutcome,
 	startCalOp,
@@ -429,6 +430,7 @@ function applyInput(accountId: number, input: CaldavSettingsInputDto): void {
 export function caldavState() {
 	return {
 		edits,
+		pendingOps: pendingCalOps(),
 		settings: Object.fromEntries(caldav),
 		calendars,
 		puts,

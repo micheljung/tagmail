@@ -36,6 +36,9 @@ export function setCalOutcome(next: CalOutcome): void {
 export const hasCalOp = (opId: string): boolean => ops.has(opId);
 export const wasDiscarded = (opId: string): boolean => discarded.has(opId);
 export const calOp = (opId: string): OpDto | undefined => ops.get(opId)?.dto;
+/** Ops still waiting for `OP_DELAY_MS`: their edit is not in the events yet. */
+export const pendingCalOps = (): number =>
+	[...ops.values()].filter((o) => o.dto.status === 'pending').length;
 
 export function calOpList(status: string | null): OpDto[] {
 	return [...ops.values()]
