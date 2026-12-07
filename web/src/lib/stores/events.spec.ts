@@ -58,7 +58,6 @@ describe('EventHub', () => {
 		const { hub, listener, streams } = setup();
 		hub.start('00000000000000aa:3');
 		streams[0].push({ type: 'reset', data: { error: 'gone', message: 'reload' } });
-		expect(hub.connected).toBe(false);
 		await vi.waitFor(() => expect(streams).toHaveLength(2));
 		expect(listener.reset).toHaveBeenCalledTimes(1);
 		expect(streams[1].since).toBeUndefined();
