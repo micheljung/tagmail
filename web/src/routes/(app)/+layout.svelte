@@ -337,14 +337,6 @@
 				<span>{unsynced} unsynced</span>
 			</button>
 		{/if}
-		<span
-			class="live"
-			class:on={hub.connected}
-			role="status"
-			title={hub.connected ? 'Live updates on' : 'Live updates paused'}
-		>
-			<span class="sr-only">{hub.connected ? 'Live updates on' : 'Live updates paused'}</span>
-		</span>
 		<QuickSettings />
 	</header>
 	<div
@@ -519,21 +511,12 @@
 		color: var(--danger);
 	}
 
-	.unsynced + .live {
-		margin-left: 0;
-	}
-
-	.live {
-		width: 8px;
-		height: 8px;
+	.top > :global([data-quick-settings]) {
 		margin-left: auto;
-		border-radius: 50%;
-		background: var(--faint);
 	}
 
-	.live.on {
-		background: var(--ok);
-		box-shadow: 0 0 0 4px color-mix(in oklab, var(--ok) 20%, transparent);
+	.unsynced + :global([data-quick-settings]) {
+		margin-left: 0;
 	}
 
 	.side {
@@ -681,11 +664,6 @@
 
 		.menu {
 			display: grid;
-		}
-
-		.live {
-			flex: none;
-			margin: 0 4px;
 		}
 
 		.side {

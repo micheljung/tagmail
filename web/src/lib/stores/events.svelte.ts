@@ -13,8 +13,6 @@ export interface ChangeListener {
  * from a freshly loaded cursor after a reset.
  */
 export class EventHub {
-	connected = $state(false);
-
 	readonly #transport: ApiTransport;
 	readonly #listeners = new Set<ChangeListener>();
 	#stop: (() => void) | null = null;
@@ -34,14 +32,12 @@ export class EventHub {
 
 	start(since: string | undefined): void {
 		if (this.#stop) return;
-		this.connected = true;
 		this.#stop = this.#transport.events(since, (event) => {
 			if (event.type === 'changes') {
 				for (const l of this.#listeners) l.changes(event.data);
 				return;
 			}
 			this.#stop = null;
-			this.connected = false;
 			void this.#reset(event.data);
 		});
 	}
@@ -49,7 +45,6 @@ export class EventHub {
 	stop(): void {
 		this.#stop?.();
 		this.#stop = null;
-		this.connected = false;
 	}
 
 	async #reset(error: ApiErrorDto): Promise<void> {
