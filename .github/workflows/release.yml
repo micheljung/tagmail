@@ -320,6 +320,15 @@ jobs:
         run: |
           flags=()
           [ "$PRERELEASE" = true ] && flags+=(--prerelease)
+          # Name the previous release explicitly: GitHub otherwise picks the
+          # newest tag that is an ancestor of this one, which skips releases
+          # tagged off main and diffs against something much older.
+          prev=$(
+            { gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --jq '.[].ref' | sed 's|refs/tags/||' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$'
+              echo "$GITHUB_REF_NAME"; } | sort -uV | grep -x -B1 "$GITHUB_REF_NAME" | head -n 1
+          )
+          [ -n "$prev" ] && [ "$prev" != "$GITHUB_REF_NAME" ] && flags+=(--notes-start-tag "$prev")
+          echo "Release notes start at ${prev:-the default}"
           gh release create "$GITHUB_REF_NAME" dist/* --draft \
             --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
             --title "Tagmail ${GITHUB_REF_NAME#v}" "${flags[@]}"
