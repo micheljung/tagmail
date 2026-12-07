@@ -9,14 +9,13 @@
 	import { api, isDesktop } from '#lib/transport/index.ts';
 	import type { CarddavSettingsDto } from '@tagmail/api-types';
 	import { errorText } from '#lib/ui/errors.ts';
+	import { headerSearch } from '#lib/ui/headerSearch.svelte.ts';
 	import Icon from '#lib/ui/Icon.svelte';
 	import { onMount } from 'svelte';
 	import type { LayoutProps } from './$types';
 
 	let { children }: LayoutProps = $props();
 
-	let query = $state('');
-	let search = $state<HTMLInputElement>();
 	let listView = $state<ContactList>();
 	let transfer = $state<TransferMenu>();
 
@@ -60,13 +59,11 @@
 		// The desktop's event stream carries no contacts: it refetches on every visit.
 		const refresh = contacts.loaded && isDesktop() ? contacts.load() : contacts.ensure();
 		void refresh.catch(() => undefined);
-		return shortcuts.push((action) => {
+		// ArrowDown or Enter in the header's search moves into the list.
+		const focusResults = () => listView?.focusList() ?? false;
+		headerSearch.focusResults = focusResults;
+		const pop = shortcuts.push((action) => {
 			switch (action) {
-				case 'search':
-					if (!search) return false;
-					search.focus();
-					search.select();
-					return true;
 				case 'next':
 				case 'previous':
 					return stepContact(action === 'next' ? 1 : -1);
@@ -81,6 +78,10 @@
 					return false;
 			}
 		});
+		return () => {
+			pop();
+			if (headerSearch.focusResults === focusResults) headerSearch.focusResults = null;
+		};
 	});
 
 	function stepContact(delta: 1 | -1): boolean {
@@ -90,17 +91,6 @@
 		const next = order[at === -1 ? 0 : Math.max(0, Math.min(order.length - 1, at + delta))];
 		void goto(`/contacts/${next.id}${listQuery}`, { replace: current !== null, reset: false });
 		return true;
-	}
-
-	function onsearchkey(e: KeyboardEvent) {
-		if (e.key === 'ArrowDown') {
-			e.preventDefault();
-			listView?.focusList();
-		} else if (e.key === 'Escape' && query) {
-			e.preventDefault();
-			e.stopPropagation();
-			query = '';
-		}
 	}
 </script>
 
@@ -114,21 +104,6 @@
 					<span class="spacer"></span>
 					{#if contacts.configured}<TransferMenu bind:this={transfer} />{/if}
 				</div>
-				{#if !empty && !setup}
-					<label class="search">
-						<Icon name="search" size={18} />
-						<input
-							bind:this={search}
-							bind:value={query}
-							type="search"
-							placeholder="Search contacts"
-							aria-label="Search contacts"
-							autocomplete="off"
-							spellcheck="false"
-							onkeydown={onsearchkey}
-						/>
-					</label>
-				{/if}
 			</header>
 			{#each failing as f (f.accountId)}
 				<p class="failing" role="alert">
@@ -170,7 +145,7 @@
 			{:else if contacts.loaded}
 				<ContactList
 					bind:this={listView}
-					bind:query
+					bind:query={headerSearch.contacts}
 					contacts={contacts.shown}
 					{current}
 					{favoritesOnly}
@@ -259,33 +234,6 @@
 
 	.btn {
 		text-decoration: none;
-	}
-
-	.search {
-		display: flex;
-		align-items: center;
-		gap: 10px;
-		height: 40px;
-		padding: 0 14px;
-		border-radius: 999px;
-		background: var(--surface-2);
-		color: var(--muted);
-	}
-
-	.search:focus-within {
-		outline: 2px solid var(--accent);
-		outline-offset: -1px;
-		background: var(--surface);
-	}
-
-	.search input {
-		flex: 1;
-		min-width: 0;
-		height: 100%;
-		border: 0;
-		outline: none;
-		background: transparent;
-		color: var(--ink);
 	}
 
 	.empty {
@@ -390,8 +338,8 @@
 	}
 
 	@media (max-width: 720px) {
-		.search {
-			height: 44px;
+		header {
+			padding: 14px 8px 4px 16px;
 		}
 
 		.fab {

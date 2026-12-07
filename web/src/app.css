@@ -234,3 +234,8 @@ kbd {
 	clip-path: inset(50%);
 	white-space: nowrap;
 }
+
+/* A settings search result scrolls its section's heading into view with room above. */
+h2[id] {
+	scroll-margin-top: 16px;
+}

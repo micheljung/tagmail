@@ -62,7 +62,7 @@ export const HELP: readonly ShortcutHelp[] = [
 	{ keys: ['k'], action: 'previous', label: 'Newer conversation', group: 'Navigate' },
 	{ keys: ['o', 'Enter'], action: 'open', label: 'Open conversation', group: 'Navigate' },
 	{ keys: ['u'], action: 'back', label: 'Back to the list', group: 'Navigate' },
-	{ keys: ['/'], action: 'search', label: 'Search mail', group: 'Navigate' },
+	{ keys: ['/'], action: 'search', label: 'Search', group: 'Navigate' },
 	{ keys: ['g', 'i'], action: 'goInbox', label: 'Go to Inbox', group: 'Navigate' },
 	{ keys: ['g', 'l'], action: 'goLabel', label: 'Go to label', group: 'Navigate' },
 	{ keys: ['g', 'c'], action: 'goContacts', label: 'Go to contacts', group: 'Navigate' },

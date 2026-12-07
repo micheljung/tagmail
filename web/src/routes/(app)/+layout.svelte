@@ -38,6 +38,8 @@
 	import { withAccount } from '#lib/views.ts';
 	import { NAV_WIDTH_DEFAULT, NAV_WIDTH_MAX, NAV_WIDTH_MIN, clampNavWidth } from '#lib/prefs.ts';
 	import SearchBar from '#lib/ui/SearchBar.svelte';
+	import { appIndexNow, setAppIndex } from '#lib/ui/appHistory.ts';
+	import { headerSearch, scopeOf } from '#lib/ui/headerSearch.svelte.ts';
 	import { selectionBar } from '#lib/ui/selectionBar.svelte.ts';
 	import { onMount, tick } from 'svelte';
 	import type { LayoutProps } from './$types';
@@ -51,13 +53,6 @@
 	let compact = $state(false);
 	let menuButton: HTMLButtonElement | undefined = $state();
 	let navEl: HTMLDivElement | undefined = $state();
-	/**
-	 * `page.state.appIndex` of the current entry, so history.back() stays
-	 * inside the app. Each entry keeps its own index: popstate and replacing
-	 * navigations (which carry `page.state` over) restore it, and one to the
-	 * same URL keeps it, rather than count.
-	 */
-	let appIndex = 0;
 	let entered = false;
 
 	const PHONE_QUERY = '(max-width: 720px)';
@@ -94,8 +89,11 @@
 		prefs.setNavWidth(prefs.navWidth + step);
 	}
 	const onThread = $derived(page.url.pathname.startsWith('/thread/'));
-	const otherApp = $derived(/^\/(settings|calendar|contacts)(\/|$)/.test(page.url.pathname));
-	const onMailList = $derived(!onThread && !otherApp);
+	const scope = $derived(scopeOf(page.url.pathname));
+	const onMailList = $derived(!onThread && scope === 'mail');
+	/** One conversation or contact: on phones it brings its own Back and fills the screen. */
+	const single = $derived(onThread || /^\/contacts\/./.test(page.url.pathname));
+	const bare = $derived(compact && single);
 	let unsyncedOpen = $state(false);
 
 	/** A change still on its way after this long gets surfaced; quick ones never flash. */
@@ -118,23 +116,31 @@
 		page.url.pathname === '/search' ? (page.url.searchParams.get('q') ?? '') : ''
 	);
 
+	/*
+	 * Each history entry keeps its own `appIndex` (see appHistory.ts):
+	 * popstate and replacing navigations (which carry `page.state` over)
+	 * restore it, and one to the same URL keeps it, rather than count.
+	 */
 	afterNavigate((navigation) => {
 		const pushed = entered && navigation.type !== 'popstate';
 		entered = true;
 		const kept = page.state.appIndex;
 		if (kept !== undefined) {
-			appIndex = kept;
+			setAppIndex(kept);
 			return;
 		}
 		const reloaded = navigation.from?.url.href === navigation.to?.url.href;
+		let appIndex = appIndexNow();
 		if (!reloaded) appIndex = pushed ? appIndex + 1 : 0;
+		setAppIndex(appIndex);
 		void goto(page.url.href, { shallow: true, replace: true, state: { ...page.state, appIndex } });
 	});
 
-	function back() {
-		if (appIndex > 0) history.back();
-		else void navigate('/inbox');
-	}
+	// A filter typed for one section doesn't follow into the next.
+	$effect(() => {
+		void scope;
+		return () => headerSearch.reset();
+	});
 
 	function openDrawer() {
 		drawerOpen = true;
@@ -195,7 +201,8 @@
 					composer.open();
 					return true;
 				case 'search':
-					if (!search) return false;
+					// On phones a hidden header has no field to focus.
+					if (!search || bare || (compact && selectionBar.active)) return false;
 					search.focus();
 					return true;
 				case 'help':
@@ -300,32 +307,25 @@
 	class="shell"
 	class:drawer={drawerOpen}
 	class:selecting={selectionBar.active}
+	class:bare
 	style:--nav-w="{navWidth}px"
 >
-	<!-- On phones the list's selection bar takes the header's place. -->
-	<header class="top" inert={compact && drawerOpen} hidden={selectionBar.active}>
-		{#if compact && onThread}
-			<button class="menu" aria-label="Back" onclick={back}>
-				<Icon name="back" />
-			</button>
-		{:else}
-			<!-- On phones the nav's sign-in warning hides in the drawer; the dot points there. -->
-			<button
-				class="menu"
-				class:attention={accounts.authFailed.length > 0}
-				aria-label={accounts.authFailed.length > 0 ? 'Menu (sign-in failed)' : 'Menu'}
-				aria-expanded={drawerOpen}
-				aria-controls="nav"
-				bind:this={menuButton}
-				onclick={() => (drawerOpen ? void closeDrawer() : openDrawer())}
-			>
-				<Icon name="menu" />
-			</button>
-		{/if}
-		<div class="brand" class:solo={otherApp}><Logo /></div>
-		{#if !otherApp}
-			<SearchBar bind:this={search} {query} />
-		{/if}
+	<!-- On phones the list's selection bar, or a conversation's or contact's own bar, takes the header's place. -->
+	<header class="top" inert={compact && drawerOpen} hidden={selectionBar.active || bare}>
+		<!-- On phones the nav's sign-in warning hides in the drawer; the dot points there. -->
+		<button
+			class="menu"
+			class:attention={accounts.authFailed.length > 0}
+			aria-label={accounts.authFailed.length > 0 ? 'Menu (sign-in failed)' : 'Menu'}
+			aria-expanded={drawerOpen}
+			aria-controls="nav"
+			bind:this={menuButton}
+			onclick={() => (drawerOpen ? void closeDrawer() : openDrawer())}
+		>
+			<Icon name="menu" />
+		</button>
+		<div class="brand"><Logo /></div>
+		<SearchBar bind:this={search} {query} {scope} />
 		{#if unsynced > 0}
 			<button
 				class="unsynced"
@@ -632,8 +632,14 @@
 			padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left);
 		}
 
-		.selecting {
+		.selecting,
+		.bare {
 			grid-template-rows: minmax(0, 1fr);
+		}
+
+		/* Without the header, the page's own bar clears the notch. */
+		.bare main {
+			padding-top: env(safe-area-inset-top);
 		}
 
 		.top[hidden] {
@@ -643,6 +649,7 @@
 		/* Gmail's phone header: one rounded bar holding menu, search and settings. */
 		.top {
 			gap: 4px;
+			position: relative;
 			margin: calc(8px + env(safe-area-inset-top)) 12px 0;
 			padding: 0 4px;
 			border-radius: 28px;
@@ -650,18 +657,8 @@
 			box-shadow: 0 1px 3px rgb(20 23 28 / 0.12);
 		}
 
-		.brand:not(.solo) {
+		.brand {
 			display: none;
-		}
-
-		.brand.solo {
-			flex: 1;
-			width: auto;
-		}
-
-		.brand.solo :global(.logo) {
-			width: fit-content;
-			min-height: 44px;
 		}
 
 		.resize {

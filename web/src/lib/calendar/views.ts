@@ -1,4 +1,5 @@
 import type { CalendarDto, CalendarTargetDto, EventInstanceDto } from '@tagmail/api-types';
+import { fold } from '../contacts/contacts.ts';
 
 export type CalendarView = 'agenda' | 'day' | 'week' | 'month';
 
@@ -179,4 +180,25 @@ export function calendarColor(c: CalendarDto): string {
 /** A `<input type="color">` value: `#rrggbb`. */
 export function swatchValue(c: CalendarDto): string {
 	return /^#[0-9a-f]{6}/i.test(c.color ?? '') ? c.color!.slice(0, 7) : '#2350c8';
+}
+
+/**
+ * Events holding every word of `query` in their title, location or
+ * calendar name (`calendarName`), in time order and each listed once under
+ * the day it starts.
+ */
+export function searchEvents(
+	events: readonly EventInstanceDto[],
+	query: string,
+	calendarName: (e: EventInstanceDto) => string | undefined
+): { key: string; list: EventInstanceDto[] }[] {
+	const words = fold(query).split(/\s+/).filter(Boolean);
+	const days = new Map<string, EventInstanceDto[]>();
+	for (const e of [...events].sort((a, b) => a.start - b.start)) {
+		const text = fold([e.summary, e.location, calendarName(e)].filter(Boolean).join(' '));
+		if (!words.every((w) => text.includes(w))) continue;
+		const key = eventDays(e)[0];
+		days.set(key, [...(days.get(key) ?? []), e]);
+	}
+	return [...days].map(([key, list]) => ({ key, list }));
 }

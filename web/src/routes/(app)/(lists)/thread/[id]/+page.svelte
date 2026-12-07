@@ -15,6 +15,7 @@
 	import LabelChip from '#lib/ui/LabelChip.svelte';
 	import MessageCard from '#lib/ui/MessageCard.svelte';
 	import { errorText } from '#lib/ui/errors.ts';
+	import { appBack } from '#lib/ui/appHistory.ts';
 	import { navigate } from '#lib/ui/navigate.ts';
 	import { onMount, untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
@@ -192,6 +193,12 @@
 			href={lists.currentPath}
 			aria-label="Back to the list"
 			title="Back (u)"
+			onclick={(e) => {
+				// A phone's Back returns to the list it came from, scroll and all.
+				if (!prefs.phone) return;
+				e.preventDefault();
+				appBack(lists.currentPath);
+			}}
 		>
 			<Icon name="back" />
 		</a>
@@ -213,7 +220,7 @@
 			<span class="pos">{(position + 1).toLocaleString()} of {list.count.toLocaleString()}</span>
 		{/if}
 		<a
-			class="icon-btn"
+			class="icon-btn step"
 			href={newer !== undefined ? `/thread/${newer}` : undefined}
 			aria-disabled={newer === undefined}
 			aria-label="Newer conversation"
@@ -222,7 +229,7 @@
 			<Icon name="up" />
 		</a>
 		<a
-			class="icon-btn"
+			class="icon-btn step"
 			href={older !== undefined ? `/thread/${older}` : undefined}
 			aria-disabled={older === undefined}
 			aria-label="Older conversation"
@@ -485,7 +492,11 @@
 	}
 
 	@media (max-width: 720px) {
-		.back,
+		/* The app's header steps aside: this is the conversation's top bar. */
+		.toolbar {
+			height: 56px;
+		}
+
 		.pos {
 			display: none;
 		}
@@ -507,6 +518,13 @@
 		}
 
 		.sep {
+			display: none;
+		}
+	}
+
+	/* Back, five actions and both steps need 352 px. */
+	@media (max-width: 359px) {
+		.step {
 			display: none;
 		}
 	}

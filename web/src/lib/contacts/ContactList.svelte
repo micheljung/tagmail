@@ -36,9 +36,12 @@
 	}
 
 	/** Moves focus into the list: to the open contact, else the first one. */
-	export function focusList(): void {
+	/** False when no contact is listed to take focus. */
+	export function focusList(): boolean {
 		const links = [...(list?.querySelectorAll<HTMLElement>('a[data-contact]') ?? [])];
-		(links.find((l) => l.getAttribute('aria-current') === 'page') ?? links[0])?.focus();
+		const target = links.find((l) => l.getAttribute('aria-current') === 'page') ?? links[0];
+		target?.focus();
+		return target !== undefined;
 	}
 
 	/** Arrow keys, Home and End move between contacts (the list is one tab stop). */
@@ -225,6 +228,13 @@
 	@keyframes spin {
 		to {
 			transform: rotate(360deg);
+		}
+	}
+
+	/* Names line up with the page title and the header's search icon. */
+	@media (max-width: 720px) {
+		.list {
+			padding-inline: 4px;
 		}
 	}
 

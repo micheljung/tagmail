@@ -443,5 +443,11 @@
 			width: 44px;
 			height: 44px;
 		}
+
+		/* The contact's top bar, like a conversation's: 56 px, icons on the 16 px inset. */
+		.bar {
+			height: 56px;
+			margin: -8px -12px 4px;
+		}
 	}
 </style>
