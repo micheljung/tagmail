@@ -111,7 +111,12 @@ export async function signIn(page: Page): Promise<void> {
 /** Waits until the app's change feed is open, so mail delivered next is not missed. */
 export async function streamOpen(page: Page): Promise<void> {
 	await expect
-		.poll(async () => (await (await page.request.get('/__mock/streams')).json()).open)
+		.poll(async () => {
+			const streams = (await (await page.request.get('/__mock/streams')).json()) as {
+				open: number;
+			};
+			return streams.open;
+		})
 		.toBeGreaterThan(0);
 }
 
