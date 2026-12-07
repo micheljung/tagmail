@@ -7,6 +7,7 @@ import {
 	parseDate,
 	parseView,
 	placeDay,
+	searchEvents,
 	shownCalendars,
 	step,
 	viewDays
@@ -95,5 +96,31 @@ describe('calendar views', () => {
 		expect([of(later).lane, of(later).lanes]).toEqual([0, 1]);
 		expect(of(night).height).toBe(60);
 		expect(placeDay([night], new Date(2026, 10, 26))[0].top).toBe(0);
+	});
+});
+
+describe('searchEvents', () => {
+	const dentist = instance(at(2026, 3, 2, 15), at(2026, 3, 2, 16), {
+		summary: 'Dentist',
+		location: 'Main St 1'
+	});
+	const review = instance(at(2026, 3, 2, 9), at(2026, 3, 2, 10), { summary: 'Design review' });
+	const trip = instance(at(2026, 3, 9, 8), at(2026, 3, 11, 8), { summary: 'Café trip' });
+	const name = (e: EventInstanceDto) => (e === review ? 'Work' : 'Personal');
+
+	it('needs every word in the title, location or calendar name', () => {
+		const keys = (q: string) =>
+			searchEvents([dentist, review, trip], q, name).flatMap((d) => d.list.map((e) => e.summary));
+		expect(keys('main st')).toEqual(['Dentist']);
+		expect(keys('work')).toEqual(['Design review']);
+		expect(keys('CAFE')).toEqual(['Café trip']);
+		expect(keys('dentist work')).toEqual([]);
+	});
+
+	it('lists matches in time order, once under the day they start', () => {
+		const days = searchEvents([trip, dentist, review], 'personal work', () => 'personal work');
+		expect(days.map((d) => d.key)).toEqual(['2026-03-02', '2026-03-09']);
+		expect(days[0].list).toEqual([review, dentist]);
+		expect(days[1].list).toEqual([trip]);
 	});
 });

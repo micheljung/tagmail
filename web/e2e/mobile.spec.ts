@@ -79,7 +79,7 @@ test('a conversation opens full screen and Back returns to the list', async ({ p
 	const box = (await page.locator('article.thread').boundingBox())!;
 	expect(box.x).toBe(0);
 	expect(box.width).toBe(viewport.width);
-	await page.getByRole('button', { name: 'Back' }).tap();
+	await page.getByRole('link', { name: 'Back to the list' }).tap();
 	await expect(page).toHaveURL(/\/inbox$/);
 	await expect(row(page, 2).locator('.subject')).toHaveText(subject!);
 });
@@ -88,7 +88,7 @@ test('Back from a deep link goes to the inbox', async ({ page }) => {
 	await signIn(page);
 	await page.goto(`/thread/${idAt(4)}`);
 	await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
-	await page.getByRole('button', { name: 'Back' }).tap();
+	await page.getByRole('link', { name: 'Back to the list' }).tap();
 	await expect(page).toHaveURL(/\/inbox$/);
 	await expect(row(page, 0).locator('[data-loaded]')).toBeVisible();
 });
@@ -99,7 +99,7 @@ test('Back from a deep link opened before signing in goes to the inbox', async (
 	await page.getByLabel('Password').fill(PASSWORD);
 	await page.getByRole('button', { name: 'Sign in', exact: true }).click();
 	await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
-	await page.getByRole('button', { name: 'Back' }).tap();
+	await page.getByRole('link', { name: 'Back to the list' }).tap();
 	await expect(page).toHaveURL(/\/inbox$/);
 	await expect(row(page, 0).locator('[data-loaded]')).toBeVisible();
 });
@@ -108,7 +108,7 @@ test('Back from a deep link that redirected to its thread goes to the inbox', as
 	await signIn(page);
 	await page.goto('/thread/999999');
 	await expect(page).toHaveURL(new RegExp(`/thread/${idAt(0)}$`));
-	await page.getByRole('button', { name: 'Back' }).tap();
+	await page.getByRole('link', { name: 'Back to the list' }).tap();
 	await expect(page).toHaveURL(/\/inbox$/);
 	await expect(row(page, 0).locator('[data-loaded]')).toBeVisible();
 });
@@ -125,7 +125,7 @@ test('Back after a link to the open thread still goes to the inbox', async ({ pa
 		link.click();
 	});
 	await reloaded;
-	await page.getByRole('button', { name: 'Back' }).tap();
+	await page.getByRole('link', { name: 'Back to the list' }).tap();
 	await expect(page).toHaveURL(/\/inbox$/);
 });
 
@@ -228,11 +228,44 @@ test('touch targets are at least 44 px', async ({ page }) => {
 	await page.keyboard.press('Escape');
 	await row(page, 0).locator('.subject').tap();
 	await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
-	await expectTouchSize(page.getByRole('button', { name: 'Back' }));
+	await expectTouchSize(page.getByRole('link', { name: 'Back to the list' }));
 	for (const name of ['Archive', 'Delete', 'Mark as unread', 'Label as', 'Move to']) {
 		await expectTouchSize(page.getByRole('button', { name, exact: true }));
 	}
 	await expectTouchSize(page.getByRole('button', { name: 'Reply', exact: true }));
+});
+
+test('a conversation, contact or event fills the screen without a search bar', async ({ page }) => {
+	await page.request.post('/__mock/caldav', { data: { scenario: 'configured' } });
+	await openInbox(page);
+	const search = page.getByRole('search');
+	await expect(search.getByRole('searchbox', { name: 'Search mail' })).toBeVisible();
+	await row(page, 0).locator('.subject').tap();
+	await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+	await expect(search).toBeHidden();
+	await expect(page.getByRole('link', { name: 'Back to the list' })).toBeInViewport();
+	await page.getByRole('link', { name: 'Back to the list' }).tap();
+	await expect(page).toHaveURL(/\/inbox$/);
+	await expect(search).toBeVisible();
+
+	await page.goto('/contacts');
+	await expect(search.getByRole('searchbox', { name: 'Search contacts' })).toBeVisible();
+	await page.goto('/contacts/1');
+	await expect(page.getByRole('article', { name: 'Maya Lindqvist' })).toBeInViewport();
+	await expect(search).toBeHidden();
+	await page.goto('/contacts/new');
+	await expect(page.getByRole('form', { name: 'New contact' })).toBeInViewport();
+	await expect(search).toBeHidden();
+
+	await page.goto('/calendar?view=agenda&date=2026-01-05');
+	await expect(search.getByRole('searchbox', { name: 'Search events' })).toBeVisible();
+	await page.getByRole('list', { name: 'Agenda' }).locator('[data-event="standup"]').first().tap();
+	const editor = page.locator('dialog[open]');
+	await expect(editor).toBeVisible();
+	const box = (await editor.boundingBox())!;
+	const viewport = page.viewportSize()!;
+	expect(box.y).toBeLessThanOrEqual(0);
+	expect(box.height).toBeGreaterThanOrEqual(viewport.height);
 });
 
 test.describe('on a 320 px phone', () => {
@@ -246,8 +279,10 @@ test.describe('on a 320 px phone', () => {
 		await expect(settings).toBeInViewport({ ratio: 1 });
 		await row(page, 0).locator('.subject').tap();
 		await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
-		await expectTouchSize(page.getByRole('button', { name: 'Back' }));
-		await expect(settings).toBeInViewport({ ratio: 1 });
+		await expectTouchSize(page.getByRole('link', { name: 'Back to the list' }));
+		for (const name of ['Archive', 'Delete', 'Mark as unread', 'Label as', 'Move to']) {
+			await expect(page.getByRole('button', { name, exact: true })).toBeInViewport({ ratio: 1 });
+		}
 		expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
 	});
 
@@ -278,9 +313,6 @@ test.describe('on a 320 px phone', () => {
 		for (const name of ['Today', 'Previous', 'Next']) {
 			await expectTouchSize(page.getByRole('link', { name, exact: true }));
 		}
-		await expectTouchSize(
-			page.getByRole('banner').getByRole('link', { name: 'Tagmail, go to Inbox' })
-		);
 		await page.goto('/contacts');
 		await expectTouchSize(page.getByRole('searchbox', { name: 'Search contacts' }));
 	});

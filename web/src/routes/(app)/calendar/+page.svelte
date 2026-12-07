@@ -16,7 +16,9 @@
 		parseDate,
 		parseView,
 		placeDay,
+		searchEvents,
 		shownCalendars,
+		startOfDay,
 		step,
 		viewDays,
 		wallMinutes,
@@ -27,14 +29,19 @@
 	import { calendars, hub, ops } from '#lib/stores/index.ts';
 	import { api } from '#lib/transport/index.ts';
 	import { errorText } from '#lib/ui/errors.ts';
+	import { headerSearch } from '#lib/ui/headerSearch.svelte.ts';
 	import Icon from '#lib/ui/Icon.svelte';
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 
 	const HOUR_PX = 48;
 	/** Floating times are read as UTC; any zone is at most 14 hours from it. */
 	const FLOATING_SLACK = 14 * 3600;
 	const FIRST_HOUR = 7;
 	const MONTH_CHIPS = 3;
+	/** How far back and ahead the header's search looks for events. */
+	const SEARCH_DAYS = 365;
+	/** The events API answers at most 62 days per request. */
+	const SEARCH_CHUNK_DAYS = 60;
 	const LABELS: Record<CalendarView, string> = {
 		agenda: 'Agenda',
 		day: 'Day',
@@ -62,6 +69,12 @@
 		minute: '2-digit'
 	});
 	const monthTitle = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' });
+	const longDayYear = new Intl.DateTimeFormat(undefined, {
+		weekday: 'long',
+		day: 'numeric',
+		month: 'long',
+		year: 'numeric'
+	});
 
 	let loaded = $state(false);
 	let error = $state<string | null>(null);
@@ -77,6 +90,10 @@
 	/** Where an unfinished swipe turn goes. */
 	let turning: Date | null = null;
 	let entering: Animation | undefined;
+	/** Every shown event within SEARCH_DAYS of today, while the header search has text. */
+	let pool = $state<EventInstanceDto[] | null>(null);
+	let results = $state<HTMLOListElement>();
+	let searchError = $state<string | null>(null);
 
 	const view = $derived(parseView(page.url.searchParams.get('view')));
 	const date = $derived(parseDate(page.url.searchParams.get('date'), now));
@@ -94,6 +111,16 @@
 	const calendarOf = $derived(
 		new Map(calendars.calendars.map((c) => [`${c.accountId}:${c.href}`, c]))
 	);
+	const searchText = $derived(headerSearch.calendar.trim());
+	const searching = $derived(searchText !== '');
+	/** Matches in time order, each listed once under the day it starts. */
+	const hitDays = $derived(
+		pool &&
+			searchEvents(pool, searchText, (e) => calendarOfEvent(e)?.displayName ?? undefined).map(
+				(d) => ({ ...d, date: parseDate(d.key, now) })
+			)
+	);
+	const hitCount = $derived(hitDays?.reduce((n, d) => n + d.list.length, 0) ?? 0);
 
 	onMount(() => {
 		calendars
@@ -117,10 +144,17 @@
 			}
 		});
 		const done = ops.onCalendarDone(() => revision++);
+		const focusResults = () => {
+			const first = results?.querySelector<HTMLElement>('.item');
+			first?.focus();
+			return first !== undefined && first !== null;
+		};
+		headerSearch.focusResults = focusResults;
 		return () => {
 			clearInterval(tick);
 			unsubscribe();
 			done();
+			if (headerSearch.focusResults === focusResults) headerSearch.focusResults = null;
 		};
 	});
 
@@ -141,6 +175,45 @@
 			})
 			.catch((e: unknown) => {
 				if (!ctl.signal.aborted) error = errorText(e);
+			});
+		return () => ctl.abort();
+	});
+
+	// Fetched once when a search starts, then filtered as the text changes.
+	$effect(() => {
+		searchError = null;
+		if (!loaded || !searching) {
+			pool = null;
+			return;
+		}
+		void revision;
+		const targets = JSON.parse(wanted) as ReturnType<typeof shownCalendars>;
+		if (targets === null) {
+			pool = [];
+			return;
+		}
+		const today = startOfDay(untrack(() => now));
+		const ctl = new AbortController();
+		const chunks: Promise<EventInstanceDto[]>[] = [];
+		for (let d = -SEARCH_DAYS; d < SEARCH_DAYS; d += SEARCH_CHUNK_DAYS) {
+			const end = Math.min(d + SEARCH_CHUNK_DAYS, SEARCH_DAYS);
+			chunks.push(
+				api.calendarEvents(
+					addDays(today, d).getTime() / 1000,
+					addDays(today, end).getTime() / 1000,
+					targets,
+					ctl.signal
+				)
+			);
+		}
+		Promise.all(chunks)
+			.then((found) => {
+				// An event across a chunk boundary comes back from both.
+				const unique = new Map(found.flat().map((e) => [instanceKey(e), e]));
+				pool = asShown([...unique.values()]);
+			})
+			.catch((e: unknown) => {
+				if (!ctl.signal.aborted) searchError = errorText(e);
 			});
 		return () => ctl.abort();
 	});
@@ -231,6 +304,27 @@
 	<title>Calendar · {APP_NAME}</title>
 </svelte:head>
 
+{#snippet agendaItem(e: EventInstanceDto)}
+	{@const c = calendarOfEvent(e)}
+	<li>
+		<button
+			type="button"
+			class="item"
+			class:cancelled={e.status === 'cancelled'}
+			style:--c={colorOf(e)}
+			data-event={e.uid}
+			onclick={() => open(e)}
+		>
+			<span class="when">{when(e)}</span>
+			<span class="what">
+				<strong>{e.summary ?? 'Untitled'}</strong>
+				{#if e.location}<span>{e.location}</span>{/if}
+			</span>
+			<span class="cal">{c?.displayName ?? c?.href ?? ''}</span>
+		</button>
+	</li>
+{/snippet}
+
 {#snippet chip(e: EventInstanceDto)}
 	<button
 		type="button"
@@ -252,105 +346,162 @@
 {/snippet}
 
 <div class="calendar" data-view={view}>
-	<header class="toolbar">
-		<div class="nav">
-			<a class="go-today" href={link(view, now)}>Today</a>
-			<a class="step" href={link(view, step(view, date, -1))} aria-label="Previous">
-				<Icon name="left" size={20} />
-			</a>
-			<a class="step" href={link(view, step(view, date, 1))} aria-label="Next">
-				<Icon name="right" size={20} />
-			</a>
-			<h1 tabindex="-1">{title}</h1>
-		</div>
-		<button
-			type="button"
-			class="btn primary new"
-			onclick={() => create(nextHour(), false)}
-			disabled={!calendars.calendars.some((c) => c.writable)}
-		>
-			<Icon name="plus" size={18} /><span class="new-label">New event</span>
-		</button>
-		<nav class="views" aria-label="Calendar view">
-			{#each VIEWS as v (v)}
-				<a href={link(v, date)} aria-current={v === view ? 'page' : undefined}>{LABELS[v]}</a>
-			{/each}
-		</nav>
-	</header>
-
-	{#if error}<p class="error" role="alert">{error}</p>{/if}
-
-	<div
-		class="pages"
-		class:settling
-		bind:this={pages}
-		style:transform={dragX ? `translateX(${dragX}px)` : undefined}
-		use:pageSwipe={{
-			onmove: (dx, settle) => {
-				// A new drag takes the page from the slide-in.
-				if (dx !== 0) entering?.cancel();
-				settling = settle;
-				dragX = dx;
-			},
-			oncommit: (direction) => void turn(direction)
-		}}
-	>
-		{#if loaded && calendars.calendars.length === 0}
-			<div class="empty">
-				<Icon name="calendar" size={32} />
-				<p>No calendars yet. Set up CalDAV for an account to see its events here.</p>
-				<a href="/settings/accounts">Accounts</a>
+	{#if searching}
+		<section class="results" aria-label="Matching events">
+			<p class="found" role="status">
+				{#if searchError}
+					Couldn’t search events: {searchError}
+				{:else if hitDays === null}
+					Searching…
+				{:else if hitCount === 0}
+					No events match “{searchText}” within a year of today
+				{:else}
+					{hitCount}
+					{hitCount === 1 ? 'event' : 'events'} within a year of today
+				{/if}
+			</p>
+			{#if hitDays && hitCount > 0}
+				<ol class="agenda" aria-label="Matching events" bind:this={results}>
+					{#each hitDays as d (d.key)}
+						<li class:today={d.key === todayKey}>
+							<h2>
+								<a href={link('day', d.date)} onclick={() => (headerSearch.calendar = '')}>
+									{(d.date.getFullYear() === now.getFullYear() ? longDay : longDayYear).format(
+										d.date
+									)}
+								</a>
+							</h2>
+							<ul>
+								{#each d.list as e (instanceKey(e))}
+									{@render agendaItem(e)}
+								{/each}
+							</ul>
+						</li>
+					{/each}
+				</ol>
+			{/if}
+		</section>
+	{:else}
+		<header class="toolbar">
+			<div class="nav">
+				<a class="go-today" href={link(view, now)}>Today</a>
+				<a class="step" href={link(view, step(view, date, -1))} aria-label="Previous">
+					<Icon name="left" size={20} />
+				</a>
+				<a class="step" href={link(view, step(view, date, 1))} aria-label="Next">
+					<Icon name="right" size={20} />
+				</a>
+				<h1 tabindex="-1">{title}</h1>
 			</div>
-		{:else if view === 'agenda'}
-			<ol class="agenda" aria-label="Agenda">
-				{#each agendaDays as d (dayKey(d))}
-					<li class:today={dayKey(d) === todayKey}>
-						<h2><a href={link('day', d)}>{longDay.format(d)}</a></h2>
-						<ul>
-							{#each eventsOf(d) as e (instanceKey(e))}
-								{@const c = calendarOfEvent(e)}
-								<li>
+			<button
+				type="button"
+				class="btn primary new"
+				onclick={() => create(nextHour(), false)}
+				disabled={!calendars.calendars.some((c) => c.writable)}
+			>
+				<Icon name="plus" size={18} /><span class="new-label">New event</span>
+			</button>
+			<nav class="views" aria-label="Calendar view">
+				{#each VIEWS as v (v)}
+					<a href={link(v, date)} aria-current={v === view ? 'page' : undefined}>{LABELS[v]}</a>
+				{/each}
+			</nav>
+		</header>
+
+		{#if error}<p class="error" role="alert">{error}</p>{/if}
+
+		<div
+			class="pages"
+			class:settling
+			bind:this={pages}
+			style:transform={dragX ? `translateX(${dragX}px)` : undefined}
+			use:pageSwipe={{
+				onmove: (dx, settle) => {
+					// A new drag takes the page from the slide-in.
+					if (dx !== 0) entering?.cancel();
+					settling = settle;
+					dragX = dx;
+				},
+				oncommit: (direction) => void turn(direction)
+			}}
+		>
+			{#if loaded && calendars.calendars.length === 0}
+				<div class="empty">
+					<Icon name="calendar" size={32} />
+					<p>No calendars yet. Set up CalDAV for an account to see its events here.</p>
+					<a href="/settings/accounts">Accounts</a>
+				</div>
+			{:else if view === 'agenda'}
+				<ol class="agenda" aria-label="Agenda">
+					{#each agendaDays as d (dayKey(d))}
+						<li class:today={dayKey(d) === todayKey}>
+							<h2><a href={link('day', d)}>{longDay.format(d)}</a></h2>
+							<ul>
+								{#each eventsOf(d) as e (instanceKey(e))}
+									{@render agendaItem(e)}
+								{/each}
+							</ul>
+						</li>
+					{:else}
+						<li class="nothing">Nothing in these {days.length} days</li>
+					{/each}
+				</ol>
+			{:else if view === 'month'}
+				<div class="month" role="table" aria-label={title}>
+					<div class="weekdays" role="row">
+						{#each days.slice(0, 7) as d (dayKey(d))}
+							<span role="columnheader">{weekday.format(d)}</span>
+						{/each}
+					</div>
+					{#each [0, 1, 2, 3, 4, 5] as row (row)}
+						<div class="week" role="row">
+							{#each days.slice(row * 7, row * 7 + 7) as d (dayKey(d))}
+								{@const list = eventsOf(d)}
+								<div
+									class="cell"
+									role="cell"
+									class:other={d.getMonth() !== date.getMonth()}
+									class:today={dayKey(d) === todayKey}
+									data-day={dayKey(d)}
+								>
 									<button
 										type="button"
-										class="item"
-										class:cancelled={e.status === 'cancelled'}
-										style:--c={colorOf(e)}
-										data-event={e.uid}
-										onclick={() => open(e)}
-									>
-										<span class="when">{when(e)}</span>
-										<span class="what">
-											<strong>{e.summary ?? 'Untitled'}</strong>
-											{#if e.location}<span>{e.location}</span>{/if}
-										</span>
-										<span class="cal">{c?.displayName ?? c?.href ?? ''}</span>
-									</button>
-								</li>
+										class="blank"
+										tabindex="-1"
+										aria-hidden="true"
+										onclick={() => create(d, true)}
+									></button>
+									<a class="num" href={link('day', d)} aria-label={longDay.format(d)}>
+										{d.getDate()}
+									</a>
+									<div class="chips">
+										{#each list.slice(0, MONTH_CHIPS) as e (instanceKey(e))}
+											{@render chip(e)}
+										{/each}
+									</div>
+									{#if list.length > MONTH_CHIPS}
+										<a class="more" href={link('day', d)}>+{list.length - MONTH_CHIPS} more</a>
+									{/if}
+								</div>
 							{/each}
-						</ul>
-					</li>
-				{:else}
-					<li class="nothing">Nothing in these {days.length} days</li>
-				{/each}
-			</ol>
-		{:else if view === 'month'}
-			<div class="month" role="table" aria-label={title}>
-				<div class="weekdays" role="row">
-					{#each days.slice(0, 7) as d (dayKey(d))}
-						<span role="columnheader">{weekday.format(d)}</span>
+						</div>
 					{/each}
 				</div>
-				{#each [0, 1, 2, 3, 4, 5] as row (row)}
-					<div class="week" role="row">
-						{#each days.slice(row * 7, row * 7 + 7) as d (dayKey(d))}
-							{@const list = eventsOf(d)}
-							<div
-								class="cell"
-								role="cell"
-								class:other={d.getMonth() !== date.getMonth()}
-								class:today={dayKey(d) === todayKey}
-								data-day={dayKey(d)}
-							>
+			{:else}
+				<div class="grid" style:--days={days.length} style:--hour="{HOUR_PX}px">
+					<div class="heads">
+						<span class="gutter"></span>
+						{#each days as d (dayKey(d))}
+							<a class="head" class:today={dayKey(d) === todayKey} href={link('day', d)}>
+								<span>{weekday.format(d)}</span>
+								<strong>{d.getDate()}</strong>
+							</a>
+						{/each}
+					</div>
+					<div class="all-days" role="group" aria-label="All day">
+						<span class="gutter">All day</span>
+						{#each days as d (dayKey(d))}
+							<div class="slot" data-day={dayKey(d)}>
 								<button
 									type="button"
 									class="blank"
@@ -358,85 +509,50 @@
 									aria-hidden="true"
 									onclick={() => create(d, true)}
 								></button>
-								<a class="num" href={link('day', d)} aria-label={longDay.format(d)}>
-									{d.getDate()}
-								</a>
-								<div class="chips">
-									{#each list.slice(0, MONTH_CHIPS) as e (instanceKey(e))}
-										{@render chip(e)}
-									{/each}
-								</div>
-								{#if list.length > MONTH_CHIPS}
-									<a class="more" href={link('day', d)}>+{list.length - MONTH_CHIPS} more</a>
+								{#each eventsOf(d).filter((e) => e.allDay) as e (instanceKey(e))}
+									{@render chip(e)}
+								{/each}
+							</div>
+						{/each}
+					</div>
+					<div class="scroll" bind:this={scroller}>
+						<div class="hours" aria-hidden="true">
+							{#each Array.from({ length: 24 }, (_, h) => h) as h (h)}
+								<span style:--h={h}>
+									{h === 0 ? '' : hourLabel.format(new Date(2000, 0, 1, h))}
+								</span>
+							{/each}
+						</div>
+						{#each days as d (dayKey(d))}
+							<div class="column" data-day={dayKey(d)}>
+								<button
+									type="button"
+									class="blank"
+									tabindex="-1"
+									aria-hidden="true"
+									onclick={(e) => createAt(e, d)}
+								></button>
+								{#each placeDay(eventsOf(d), d) as p (instanceKey(p.event))}
+									<div
+										class="placed"
+										style:--top={p.top / 60}
+										style:--len={p.height / 60}
+										style:--lane={p.lane}
+										style:--lanes={p.lanes}
+									>
+										{@render chip(p.event)}
+									</div>
+								{/each}
+								{#if dayKey(d) === todayKey}
+									<span class="now" style:--top={nowMinutes / 60} aria-hidden="true"></span>
 								{/if}
 							</div>
 						{/each}
 					</div>
-				{/each}
-			</div>
-		{:else}
-			<div class="grid" style:--days={days.length} style:--hour="{HOUR_PX}px">
-				<div class="heads">
-					<span class="gutter"></span>
-					{#each days as d (dayKey(d))}
-						<a class="head" class:today={dayKey(d) === todayKey} href={link('day', d)}>
-							<span>{weekday.format(d)}</span>
-							<strong>{d.getDate()}</strong>
-						</a>
-					{/each}
 				</div>
-				<div class="all-days" role="group" aria-label="All day">
-					<span class="gutter">All day</span>
-					{#each days as d (dayKey(d))}
-						<div class="slot" data-day={dayKey(d)}>
-							<button
-								type="button"
-								class="blank"
-								tabindex="-1"
-								aria-hidden="true"
-								onclick={() => create(d, true)}
-							></button>
-							{#each eventsOf(d).filter((e) => e.allDay) as e (instanceKey(e))}
-								{@render chip(e)}
-							{/each}
-						</div>
-					{/each}
-				</div>
-				<div class="scroll" bind:this={scroller}>
-					<div class="hours" aria-hidden="true">
-						{#each Array.from({ length: 24 }, (_, h) => h) as h (h)}
-							<span style:--h={h}>{h === 0 ? '' : hourLabel.format(new Date(2000, 0, 1, h))}</span>
-						{/each}
-					</div>
-					{#each days as d (dayKey(d))}
-						<div class="column" data-day={dayKey(d)}>
-							<button
-								type="button"
-								class="blank"
-								tabindex="-1"
-								aria-hidden="true"
-								onclick={(e) => createAt(e, d)}
-							></button>
-							{#each placeDay(eventsOf(d), d) as p (instanceKey(p.event))}
-								<div
-									class="placed"
-									style:--top={p.top / 60}
-									style:--len={p.height / 60}
-									style:--lane={p.lane}
-									style:--lanes={p.lanes}
-								>
-									{@render chip(p.event)}
-								</div>
-							{/each}
-							{#if dayKey(d) === todayKey}
-								<span class="now" style:--top={nowMinutes / 60} aria-hidden="true"></span>
-							{/if}
-						</div>
-					{/each}
-				</div>
-			</div>
-		{/if}
-	</div>
+			{/if}
+		</div>
+	{/if}
 </div>
 
 {#if editing}
@@ -457,6 +573,20 @@
 		flex-direction: column;
 		min-height: 0;
 		overflow: clip;
+	}
+
+	.results {
+		display: flex;
+		flex: 1;
+		flex-direction: column;
+		min-height: 0;
+	}
+
+	.found {
+		margin: 0;
+		padding: 14px 20px 6px;
+		color: var(--muted);
+		font-size: 13px;
 	}
 
 	.pages {
@@ -958,7 +1088,7 @@
 	@media (max-width: 720px) {
 		.toolbar {
 			gap: 6px;
-			padding: 6px 8px 8px 12px;
+			padding: 6px 8px 8px 16px;
 		}
 
 		.nav {
@@ -1032,7 +1162,11 @@
 		}
 
 		.agenda {
-			padding: 4px 12px 88px;
+			padding: 4px 16px 88px;
+		}
+
+		.found {
+			padding: 12px 16px 4px;
 		}
 
 		/* The floating button must not cover the last cell or the late hours. */

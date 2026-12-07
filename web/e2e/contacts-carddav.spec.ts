@@ -60,7 +60,6 @@ test('without an address book the contacts page offers to connect one', async ({
 	await scenario(page, 'unconfigured');
 	await page.goto('/contacts');
 	await expect(page.getByRole('heading', { name: 'Connect an address book' })).toBeVisible();
-	await expect(page.getByRole('searchbox', { name: 'Search contacts' })).toHaveCount(0);
 	await expect(page.getByRole('button', { name: 'Import and export' })).toHaveCount(0);
 	await expect(
 		page
