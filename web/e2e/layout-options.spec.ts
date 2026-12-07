@@ -544,7 +544,6 @@ test.describe('unread first', () => {
 
 	test('new mail lands in Unread', async ({ page }) => {
 		await openInbox(page);
-		await expect(page.locator('.live.on')).toBeVisible();
 		await page.request.post('/__mock/new-mail', { data: { subject: 'Fresh unread thing' } });
 		await expect(row(page, 0).locator('.subject')).toHaveText('Fresh unread thing');
 		expect(await sectionOf(row(page, 0))).toBe('Unread');

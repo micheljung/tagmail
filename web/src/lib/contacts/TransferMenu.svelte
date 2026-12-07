@@ -68,7 +68,7 @@
 				book ? { accountId: book.accountId, addressbookHref: book.href } : {}
 			);
 			// The change feed brings the imported contacts, except on the desktop.
-			if (isDesktop() || !hub.connected) await contacts.load();
+			if (isDesktop() || !hub.running) await contacts.load();
 			const parts = [`${r.created} new`, `${r.updated} updated`];
 			if (r.skipped > 0) parts.push(`${r.skipped} skipped`);
 			const saving =
