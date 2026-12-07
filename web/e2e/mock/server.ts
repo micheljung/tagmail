@@ -544,6 +544,9 @@ async function mock(req: IncomingMessage, res: ServerResponse, url: URL) {
 		const { subject } = await body(req);
 		return send(res, 200, { id: deliverNewMail(subject) });
 	}
+	if (url.pathname === '/__mock/streams' && req.method === 'GET') {
+		return send(res, 200, { open: sseClients.size });
+	}
 	if (url.pathname === '/__mock/sync-mode' && req.method === 'POST') {
 		syncMode = ((await body(req)).mode ?? 'none') as SyncMode;
 		return send(res, 204, '');

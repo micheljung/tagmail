@@ -1,6 +1,6 @@
 import type { Page, TestInfo } from '@playwright/test';
 import { NOW } from './mock/fixture.ts';
-import { expect, openInbox, row, test, type CspViolation } from './helpers.ts';
+import { expect, openInbox, row, streamOpen, test, type CspViolation } from './helpers.ts';
 
 const DESKTOP = { width: 1280, height: 800 };
 /** Playwright's own animation and caret overrides are inline styles the CSP blocks in WebKit. */
@@ -29,7 +29,7 @@ test.beforeEach(async ({ page }) => {
 	await page.emulateMedia({ reducedMotion: 'reduce' });
 	await page.clock.setFixedTime(new Date(NOW * 1000));
 	await openInbox(page);
-	await expect(page.locator('.live.on')).toBeVisible();
+	await streamOpen(page);
 });
 
 test('the desktop inbox keeps its layout', async ({ page, cspViolations }, testInfo) => {

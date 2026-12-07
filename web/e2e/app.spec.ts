@@ -1,5 +1,5 @@
 import { PASSWORD, SETUP_TOKEN, idAt, rowAt } from './mock/fixture.ts';
-import { expect, list, openInbox, row, signIn, test } from './helpers.ts';
+import { expect, list, openInbox, row, signIn, streamOpen, test } from './helpers.ts';
 
 test('signing in sends the player back to where they were going', async ({ page }) => {
 	await page.goto('/search?q=is%3Astarred');
@@ -61,7 +61,7 @@ test('new mail from the change feed appears at the top', async ({ page }) => {
 	await openInbox(page);
 	await page.keyboard.press('j');
 	const selected = await row(page, 1).locator('.subject').textContent();
-	await expect(page.locator('.live.on')).toBeVisible();
+	await streamOpen(page);
 	await page.request.post('/__mock/new-mail', { data: { subject: 'Hot off the change feed' } });
 	await expect(row(page, 0).locator('.subject')).toHaveText('Hot off the change feed');
 	await expect(row(page, 2)).toHaveAttribute('aria-selected', 'true');
