@@ -235,6 +235,18 @@ test('touch targets are at least 44 px', async ({ page }) => {
 	await expectTouchSize(page.getByRole('button', { name: 'Reply', exact: true }));
 });
 
+test('the page starts clear of the header bar in every section', async ({ page }) => {
+	await signIn(page);
+	for (const path of ['/inbox', '/contacts', '/calendar', '/settings/labels']) {
+		await page.goto(path);
+		const bar = page.locator('header.top');
+		await expect(bar).toBeVisible();
+		const barBottom = (await bar.boundingBox())!.y + (await bar.boundingBox())!.height;
+		const mainTop = (await page.locator('main').boundingBox())!.y;
+		expect(mainTop - barBottom, path).toBeGreaterThanOrEqual(8);
+	}
+});
+
 test('a conversation, contact or event fills the screen without a search bar', async ({ page }) => {
 	await page.request.post('/__mock/caldav', { data: { scenario: 'configured' } });
 	await openInbox(page);

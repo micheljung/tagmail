@@ -628,7 +628,8 @@
 	@media (max-width: 720px) {
 		.shell {
 			grid-template-columns: minmax(0, 1fr);
-			grid-template-rows: calc(56px + env(safe-area-inset-top)) minmax(0, 1fr);
+			/* 8px above and below the 48px bar, so the page never touches it. */
+			grid-template-rows: calc(64px + env(safe-area-inset-top)) minmax(0, 1fr);
 			padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left);
 		}
 
@@ -651,6 +652,7 @@
 			gap: 4px;
 			position: relative;
 			margin: calc(8px + env(safe-area-inset-top)) 12px 0;
+			height: 48px;
 			padding: 0 4px;
 			border-radius: 28px;
 			background: var(--surface);
