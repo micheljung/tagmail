@@ -568,8 +568,12 @@ pub(crate) async fn write_reply(
     let summary = event.summary.clone().unwrap_or_default();
     let subject = format!("{}: {summary}", subject_prefix(&answer));
     let method = tagmail_calendar::Method::Reply;
+    let words = crate::outgoing::Words {
+        subject: &subject,
+        text: &subject,
+    };
     let build = |from: &tagmail_api_core::dto::AddressDto, msgid: &str, date: i64| {
-        crate::outgoing::itip_mime(from, &to, &subject, msgid, date, &ics, &method)
+        crate::outgoing::itip_mime(from, &to, words, msgid, date, &ics, &method)
     };
     compose::write_generated(
         stores,

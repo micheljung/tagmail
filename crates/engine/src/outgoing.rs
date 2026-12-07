@@ -181,14 +181,22 @@ impl Outgoing {
     }
 }
 
-/// An iMIP message (RFC 6047): `text/plain` with `subject` for mail clients
+/// The subject and the plain-text part of an iTIP message.
+#[cfg(feature = "calendar")]
+#[derive(Clone, Copy)]
+pub(crate) struct Words<'a> {
+    pub subject: &'a str,
+    pub text: &'a str,
+}
+
+/// An iMIP message (RFC 6047): `text/plain` with `words.text` for mail clients
 /// that ignore calendars, and the iTIP object as
 /// `text/calendar; method=<method>`, as alternatives of one another.
 #[cfg(feature = "calendar")]
 pub(crate) fn itip_mime(
     from: &AddressDto,
     to: &[AddressDto],
-    subject: &str,
+    words: Words<'_>,
     message_id: &str,
     date: i64,
     ics: &str,
@@ -200,14 +208,14 @@ pub(crate) fn itip_mime(
     let body = MimePart::new(
         "multipart/alternative",
         vec![
-            MimePart::new("text/plain", subject),
+            MimePart::new("text/plain", words.text),
             MimePart::new(calendar, ics),
         ],
     );
     MessageBuilder::new()
         .from(address(from))
         .to(list(to))
-        .subject(subject)
+        .subject(words.subject)
         .date(date)
         .message_id(message_id)
         .body(body)
@@ -363,7 +371,10 @@ mod tests {
         let raw = super::itip_mime(
             &addr(Some("Bob"), "bob@example.org"),
             &[addr(None, "alice@example.com")],
-            "Accepted: Quarterly planning",
+            super::Words {
+                subject: "Accepted: Quarterly planning",
+                text: "See you there",
+            },
             "r1@example.org",
             1_790_000_000,
             ics,
@@ -377,10 +388,7 @@ mod tests {
         let root = parsed.content_type().unwrap();
         assert_eq!(root.ctype(), "multipart");
         assert_eq!(root.subtype(), Some("alternative"));
-        assert_eq!(
-            parsed.body_text(0).as_deref(),
-            Some("Accepted: Quarterly planning")
-        );
+        assert_eq!(parsed.body_text(0).as_deref(), Some("See you there"));
         let calendar = parsed
             .parts()
             .find(|part| part.content_type().and_then(|c| c.subtype()) == Some("calendar"))
