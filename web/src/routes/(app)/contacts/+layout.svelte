@@ -390,6 +390,10 @@
 	}
 
 	@media (max-width: 720px) {
+		.search {
+			height: 44px;
+		}
+
 		.fab {
 			position: fixed;
 			right: calc(16px + env(safe-area-inset-right));

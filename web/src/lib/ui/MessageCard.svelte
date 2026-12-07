@@ -77,7 +77,7 @@
 		<span class="avatar" aria-hidden="true">{sender.slice(0, 1).toUpperCase()}</span>
 		<span class="who">
 			<!-- A contact name never vouches for the address: a forged From shows its real address. -->
-			<strong title={message.from?.email}>{sender}</strong>
+			<strong title={message.from ? `${sender} <${message.from.email}>` : sender}>{sender}</strong>
 			{#if open && message.from}<span class="addr">&lt;{message.from.email}&gt;</span>{/if}
 		</span>
 		{#if !open}<span class="snip">{message.snippet}</span>{/if}
@@ -204,7 +204,10 @@
 	}
 
 	.who strong {
+		min-width: 0;
+		overflow: hidden;
 		font-weight: 640;
+		text-overflow: ellipsis;
 	}
 
 	.unread .who strong {
@@ -212,6 +215,7 @@
 	}
 
 	.addr {
+		flex-shrink: 100;
 		overflow: hidden;
 		color: var(--muted);
 		font-size: 12.5px;
@@ -371,6 +375,27 @@
 
 		.when time {
 			font-size: 11px;
+		}
+
+		/* The full date of an open message goes under the name instead of squeezing it. */
+		.open .summary {
+			grid-template-columns: 36px minmax(0, 1fr);
+			row-gap: 2px;
+		}
+
+		.open .avatar {
+			grid-row: span 2;
+		}
+
+		.open .when {
+			grid-column: 2;
+			min-width: 0;
+		}
+
+		.open .when time {
+			min-width: 0;
+			overflow: hidden;
+			text-overflow: ellipsis;
 		}
 	}
 </style>
