@@ -660,5 +660,10 @@
 		.line {
 			flex-wrap: wrap;
 		}
+
+		.back {
+			min-height: 44px;
+			margin: -12px 0 2px;
+		}
 	}
 </style>

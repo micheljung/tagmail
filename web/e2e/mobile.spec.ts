@@ -235,6 +235,57 @@ test('touch targets are at least 44 px', async ({ page }) => {
 	await expectTouchSize(page.getByRole('button', { name: 'Reply', exact: true }));
 });
 
+test.describe('on a 320 px phone', () => {
+	test.use({ viewport: { width: 320, height: 568 } });
+
+	test('the header keeps its buttons on screen and full size', async ({ page }) => {
+		await openInbox(page);
+		const settings = page.getByRole('button', { name: 'Quick settings' });
+		await expectTouchSize(page.getByRole('button', { name: 'Menu', exact: true }));
+		await expectTouchSize(settings);
+		await expect(settings).toBeInViewport({ ratio: 1 });
+		await row(page, 0).locator('.subject').tap();
+		await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+		await expectTouchSize(page.getByRole('button', { name: 'Back' }));
+		await expect(settings).toBeInViewport({ ratio: 1 });
+		expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+	});
+
+	test('an open message shows its sender in full, with the date below it', async ({ page }) => {
+		await openInbox(page);
+		await row(page, 0).locator('.subject').tap();
+		const summary = page.locator('.message.open .summary').last();
+		await expect(summary).toBeVisible();
+		const { sender, date, truncated } = await summary.evaluate((el) => {
+			const name = el.querySelector('.who strong')!;
+			return {
+				sender: name.getBoundingClientRect().toJSON() as DOMRect,
+				date: el.querySelector('.when time')!.getBoundingClientRect().toJSON() as DOMRect,
+				truncated: name.scrollWidth > name.clientWidth
+			};
+		});
+		expect(truncated, 'sender name truncated').toBe(false);
+		expect(date.top).toBeGreaterThanOrEqual(sender.bottom - 1);
+	});
+
+	test('page headers keep 44 px touch targets', async ({ page }) => {
+		await signIn(page);
+		await page.goto('/settings/accounts/1');
+		await expectTouchSize(
+			page.getByRole('main').getByRole('link', { name: 'Accounts', exact: true })
+		);
+		await page.goto('/calendar');
+		for (const name of ['Today', 'Previous', 'Next']) {
+			await expectTouchSize(page.getByRole('link', { name, exact: true }));
+		}
+		await expectTouchSize(
+			page.getByRole('banner').getByRole('link', { name: 'Tagmail, go to Inbox' })
+		);
+		await page.goto('/contacts');
+		await expectTouchSize(page.getByRole('searchbox', { name: 'Search contacts' }));
+	});
+});
+
 /**
  * Drags a row with synthetic touch pointer events by `dx`/`dy`; `cancel`
  * ends it the way a browser does when it takes the gesture for scrolling,

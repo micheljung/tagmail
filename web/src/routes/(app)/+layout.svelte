@@ -459,6 +459,7 @@
 
 	.menu {
 		display: none;
+		flex: none;
 		place-items: center;
 		width: 44px;
 		height: 44px;
@@ -656,6 +657,11 @@
 		.brand.solo {
 			flex: 1;
 			width: auto;
+		}
+
+		.brand.solo :global(.logo) {
+			width: fit-content;
+			min-height: 44px;
 		}
 
 		.resize {

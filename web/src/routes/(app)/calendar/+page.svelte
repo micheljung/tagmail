@@ -1000,7 +1000,7 @@
 		}
 
 		.step {
-			width: 40px;
+			width: 44px;
 		}
 
 		/* A floating button keeps the toolbar to two rows. */

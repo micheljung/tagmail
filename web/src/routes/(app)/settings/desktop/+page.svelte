@@ -219,4 +219,10 @@
 	.muted {
 		color: var(--muted);
 	}
+
+	@media (max-width: 720px) {
+		.settings {
+			padding: 20px 16px 40px;
+		}
+	}
 </style>

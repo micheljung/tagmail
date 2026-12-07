@@ -228,8 +228,10 @@
 			box-shadow: none;
 		}
 
+		/* The input's intrinsic width would push the header's buttons off a narrow phone. */
 		.search {
 			align-self: stretch;
+			min-width: 0;
 			max-width: none;
 		}
 
