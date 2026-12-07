@@ -23,6 +23,7 @@ use super::executor::{self, CalOp, CalOpKind, FOLLOWING_SUFFIX};
 use super::invite::record;
 use crate::compose::{self, GeneratedMessage};
 use crate::identities::identities;
+use crate::outgoing::Words;
 use crate::supervisor::{ConnectorFactory, Engine, Stores};
 
 pub(crate) const REQUEST_SUFFIX: &str = "#request";
@@ -125,6 +126,13 @@ fn compose_error(e: ComposeError) -> WriteError {
     }
 }
 
+/// What an iTIP message says about the event: its title and description.
+#[derive(Clone, Copy)]
+struct Titled<'a> {
+    summary: Option<&'a str>,
+    description: Option<&'a str>,
+}
+
 /// An iTIP message of `method` from `identity` to `to`, as the outbox
 /// sends it.
 async fn itip(
@@ -132,17 +140,32 @@ async fn itip(
     op_id: String,
     identity: &IdentityDto,
     to: Vec<AddressDto>,
-    summary: Option<&str>,
+    event: Titled<'_>,
     ics: String,
     method: Method,
 ) -> ComposeResult<GeneratedMessage> {
-    let prefix = match method {
-        Method::Cancel => "Cancelled",
-        _ => "Invitation",
+    let title = event.summary.unwrap_or("(no title)");
+    let subject = match method {
+        Method::Cancel => format!("Cancelled: {title}"),
+        _ => title.to_owned(),
     };
-    let subject = format!("{prefix}: {}", summary.unwrap_or("(no title)"));
+    let text = event
+        .description
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or("");
     let build = |from: &AddressDto, msgid: &str, date: i64| {
-        crate::outgoing::itip_mime(from, &to, &subject, msgid, date, &ics, &method)
+        crate::outgoing::itip_mime(
+            from,
+            &to,
+            Words {
+                subject: &subject,
+                text,
+            },
+            msgid,
+            date,
+            &ics,
+            &method,
+        )
     };
     compose::write_generated(
         stores,
@@ -178,7 +201,7 @@ impl<F: ConnectorFactory> Engine<F> {
         &self,
         op_id: &str,
         sender: Option<&IdentityDto>,
-        summary: Option<&str>,
+        event: Titled<'_>,
         messages: Vec<Message>,
         no_sender: &(dyn Fn() -> WriteError + Sync),
     ) -> WriteResult<Vec<GeneratedMessage>> {
@@ -200,7 +223,7 @@ impl<F: ConnectorFactory> Engine<F> {
                     format!("{op_id}{suffix}"),
                     identity,
                     to,
-                    summary,
+                    event,
                     ics,
                     method,
                 )
@@ -644,7 +667,10 @@ impl<F: ConnectorFactory> Engine<F> {
                     self.send(
                         &op.op_id,
                         sender,
-                        fields.summary.as_deref(),
+                        Titled {
+                            summary: fields.summary.as_deref(),
+                            description: fields.description.as_deref(),
+                        },
                         messages,
                         &no_sender,
                     )
@@ -739,9 +765,19 @@ impl<F: ConnectorFactory> Engine<F> {
                     edited
                 };
                 let summary = main.as_ref().and_then(|m| m.summary.clone());
+                let description = main.as_ref().and_then(|m| m.description.clone());
                 generated.extend(
-                    self.send(&op.op_id, sender, summary.as_deref(), messages, &no_sender)
-                        .await?,
+                    self.send(
+                        &op.op_id,
+                        sender,
+                        Titled {
+                            summary: summary.as_deref(),
+                            description: description.as_deref(),
+                        },
+                        messages,
+                        &no_sender,
+                    )
+                    .await?,
                 );
                 ics = Some(edited.ics);
             }
@@ -803,7 +839,10 @@ impl<F: ConnectorFactory> Engine<F> {
                                 format!("{}{CANCEL_SUFFIX}", op.op_id),
                                 identity,
                                 to,
-                                main.summary.as_deref(),
+                                Titled {
+                                    summary: main.summary.as_deref(),
+                                    description: main.description.as_deref(),
+                                },
                                 cancel,
                                 Method::Cancel,
                             )

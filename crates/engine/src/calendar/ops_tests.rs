@@ -1364,6 +1364,45 @@ async fn a_changed_etag_is_a_conflict() {
     f.engine.shutdown().await;
 }
 
+async fn queued_mail(f: &Fixture, op_id: &str) -> mail_parser::Message<'static> {
+    let op_id = op_id.to_owned();
+    let file: String = f
+        .stores
+        .config
+        .read(move |c| {
+            Ok(c.query_row(
+                "SELECT mime_file FROM outbox WHERE op_id = ?1",
+                [op_id],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    let raw = std::fs::read(f.stores.outbox.join(file)).unwrap();
+    mail_parser::MessageParser::default()
+        .parse(&raw)
+        .unwrap()
+        .into_owned()
+}
+
+#[tokio::test]
+async fn an_invitation_is_titled_by_the_event_and_says_its_description() {
+    let f = fixture(Scheduling::default()).await;
+    let mut event = fields("test", "12:00:00", &["ann@example.com"]);
+    event.description = Some("Bring snacks".into());
+    let href = f.put("m-1", None, event.clone()).await;
+    let mail = queued_mail(&f, "m-1#request").await;
+    assert_eq!(mail.subject(), Some("test"));
+    assert_eq!(mail.body_text(0).as_deref(), Some("Bring snacks"));
+
+    event.description = None;
+    f.put("m-2", Some(&href), event).await;
+    let mail = queued_mail(&f, "m-2#request").await;
+    assert_eq!(mail.subject(), Some("test"));
+    assert_eq!(mail.body_text(0).as_deref().unwrap_or("").trim(), "");
+    f.engine.shutdown().await;
+}
+
 #[tokio::test]
 async fn invitations_in_client_mode_send_request_and_cancel() {
     let f = fixture(Scheduling::default()).await;
