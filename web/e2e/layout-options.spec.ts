@@ -1,6 +1,6 @@
 import type { Locator, Page, Request, Route } from '@playwright/test';
 import { THREAD_COUNT, idAt, rowAt } from './mock/fixture.ts';
-import { expect, list, openInbox, row, signIn, test } from './helpers.ts';
+import { expect, list, openInbox, row, signIn, streamOpen, test } from './helpers.ts';
 
 const DESKTOP = { width: 1280, height: 800 };
 /** VirtualList's default overscan. */
@@ -544,6 +544,7 @@ test.describe('unread first', () => {
 
 	test('new mail lands in Unread', async ({ page }) => {
 		await openInbox(page);
+		await streamOpen(page);
 		await page.request.post('/__mock/new-mail', { data: { subject: 'Fresh unread thing' } });
 		await expect(row(page, 0).locator('.subject')).toHaveText('Fresh unread thing');
 		expect(await sectionOf(row(page, 0))).toBe('Unread');

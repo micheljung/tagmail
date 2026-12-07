@@ -1,5 +1,5 @@
 import { NOW } from './mock/fixture.ts';
-import { expect, openInbox, row, test } from './helpers.ts';
+import { expect, openInbox, row, streamOpen, test } from './helpers.ts';
 
 const IMAGES = '../docs/images';
 const DESKTOP = { width: 1280, height: 800 };
@@ -17,7 +17,7 @@ test.describe('desktop', () => {
 
 	test('inbox', async ({ page }) => {
 		await openInbox(page);
-		await expect(page.locator('.live.on')).toBeVisible();
+		await streamOpen(page);
 		await page.screenshot({ path: `${IMAGES}/inbox.png` });
 	});
 

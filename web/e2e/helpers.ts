@@ -108,6 +108,13 @@ export async function signIn(page: Page): Promise<void> {
 	expect(resp.ok()).toBe(true);
 }
 
+/** Waits until the app's change feed is open, so mail delivered next is not missed. */
+export async function streamOpen(page: Page): Promise<void> {
+	await expect
+		.poll(async () => (await (await page.request.get('/__mock/streams')).json()).open)
+		.toBeGreaterThan(0);
+}
+
 export function list(page: Page, name = 'Inbox') {
 	return page.getByRole('listbox', { name });
 }
