@@ -130,7 +130,9 @@ jobs:
           - os: windows-latest
             bundles: msi,nsis
             target: x86_64-pc-windows-msvc
-          - os: macos-latest
+          # Intel host: the universal build needs both Rust targets anyway, and
+          # the arm64 macOS pool regularly leaves jobs queued until they time out.
+          - os: macos-15-intel
             bundles: dmg
             target: universal-apple-darwin
             rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
