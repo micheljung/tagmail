@@ -26,7 +26,7 @@ export default defineConfig({
 	reporter: process.env.CI ? [['list'], ['html', { open: 'never' }]] : 'list',
 	use: {
 		baseURL: `http://127.0.0.1:${PORT}`,
-		trace: 'retain-on-failure'
+		trace: 'retain-on-first-failure'
 	},
 	projects: [
 		{
