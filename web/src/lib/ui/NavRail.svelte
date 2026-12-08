@@ -20,7 +20,8 @@
 		mergeTarget,
 		nav,
 		theme,
-		toasts
+		toasts,
+		unreadOf
 	} from '../stores';
 	import { LabelJobs } from '../stores/labelJobs.svelte';
 	import { version } from '../stores/version.svelte';
@@ -33,6 +34,7 @@
 	import { errorText } from './errors';
 	import Icon, { type IconName } from './Icon.svelte';
 	import TreeItem, { type LabelAction } from './TreeItem.svelte';
+	import UnreadCount from './UnreadCount.svelte';
 
 	const inApp = isDesktop();
 
@@ -387,6 +389,7 @@
 					<a href={item.href} aria-current={item.match() ? 'page' : undefined} onclick={onnavigate}>
 						<Icon name={item.icon} />
 						<span>{item.label()}</span>
+						{#if item.href === '/inbox'}<UnreadCount count={nav.inboxUnread} />{/if}
 					</a>
 				</li>
 			{/each}
@@ -417,6 +420,7 @@
 						>
 							<Icon name={specialIcon(box)} />
 							<span>{mailboxLabel(box)}</span>
+							<UnreadCount count={unreadOf(box)} />
 						</a>
 					</li>
 				{/each}
@@ -476,6 +480,7 @@
 								>
 									<Icon name="inbox" />
 									<span>{mailboxLabel(box)}</span>
+									<UnreadCount count={box.unread} />
 								</a>
 							</li>
 						{/each}
@@ -501,6 +506,7 @@
 								>
 									<Icon name={specialIcon(box)} />
 									<span>{mailboxLabel(box)}</span>
+									<UnreadCount count={unreadOf(box)} />
 								</a>
 							</li>
 						{/each}

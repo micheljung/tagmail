@@ -39,6 +39,7 @@ function box(over: Partial<MailboxDto> = {}): MailboxDto {
 		hidden: true,
 		role: null,
 		messages: 2,
+		unread: 0,
 		...over
 	};
 }

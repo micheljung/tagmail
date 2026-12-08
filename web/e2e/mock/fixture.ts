@@ -89,7 +89,8 @@ export const MAILBOXES = [
 		path: 'INBOX',
 		hidden: false,
 		role: 'inbox',
-		messages: 0
+		messages: 0,
+		unread: 0
 	},
 	{
 		id: 2,
@@ -100,7 +101,8 @@ export const MAILBOXES = [
 		path: 'Sent',
 		hidden: false,
 		role: 'sent',
-		messages: 0
+		messages: 0,
+		unread: 0
 	},
 	{
 		id: 3,
@@ -111,7 +113,8 @@ export const MAILBOXES = [
 		path: 'Archive',
 		hidden: false,
 		role: 'archive',
-		messages: 0
+		messages: 0,
+		unread: 0
 	},
 	{
 		id: 4,
@@ -122,7 +125,8 @@ export const MAILBOXES = [
 		path: 'Trash',
 		hidden: false,
 		role: 'trash',
-		messages: 0
+		messages: 0,
+		unread: 0
 	},
 	{
 		id: 5,
@@ -133,7 +137,8 @@ export const MAILBOXES = [
 		path: 'Junk',
 		hidden: false,
 		role: 'junk',
-		messages: 0
+		messages: 0,
+		unread: 0
 	},
 	{
 		id: 6,
@@ -144,7 +149,8 @@ export const MAILBOXES = [
 		path: 'Projects',
 		hidden: false,
 		role: null,
-		messages: 0
+		messages: 0,
+		unread: 0
 	}
 ];
 
@@ -321,7 +327,8 @@ export const B_MAILBOXES = [
 		path: 'INBOX',
 		hidden: false,
 		role: 'inbox',
-		messages: 0
+		messages: 0,
+		unread: 0
 	},
 	{
 		id: 12,
@@ -332,7 +339,8 @@ export const B_MAILBOXES = [
 		path: 'Sent',
 		hidden: false,
 		role: 'sent',
-		messages: 0
+		messages: 0,
+		unread: 0
 	},
 	{
 		id: 13,
@@ -343,7 +351,8 @@ export const B_MAILBOXES = [
 		path: 'Archive',
 		hidden: false,
 		role: 'archive',
-		messages: 0
+		messages: 0,
+		unread: 0
 	},
 	{
 		id: 14,
@@ -354,7 +363,8 @@ export const B_MAILBOXES = [
 		path: 'Trash',
 		hidden: false,
 		role: 'trash',
-		messages: 0
+		messages: 0,
+		unread: 0
 	},
 	{
 		id: 15,
@@ -365,7 +375,8 @@ export const B_MAILBOXES = [
 		path: 'Junk',
 		hidden: false,
 		role: 'junk',
-		messages: 0
+		messages: 0,
+		unread: 0
 	},
 	{
 		id: 16,
@@ -376,7 +387,8 @@ export const B_MAILBOXES = [
 		path: 'Suppliers',
 		hidden: false,
 		role: null,
-		messages: 0
+		messages: 0,
+		unread: 0
 	}
 ];
 

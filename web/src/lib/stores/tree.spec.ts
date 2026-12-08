@@ -23,6 +23,7 @@ function box(id: number, name: string, extra: Partial<MailboxDto> = {}): Mailbox
 		hidden: false,
 		role: null,
 		messages: 0,
+		unread: 0,
 		...extra
 	};
 }

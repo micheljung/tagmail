@@ -69,8 +69,18 @@ function reload(resync = false): Promise<unknown> {
 	]);
 }
 
+/** Unread counts ride on the mailbox list: reload it once a burst of thread changes settles. */
+const COUNTS_DEBOUNCE_MS = 400;
+let countsTimer: ReturnType<typeof setTimeout> | undefined;
+
+function reloadCounts(): void {
+	clearTimeout(countsTimer);
+	countsTimer = setTimeout(() => void nav.load(true), COUNTS_DEBOUNCE_MS);
+}
+
 hub.subscribe({
 	changes(page) {
+		if (page.changes.some((c) => c.entity === 'thread')) reloadCounts();
 		ops.changes(page);
 		contacts.changes(page);
 		const dismissed = page.changes

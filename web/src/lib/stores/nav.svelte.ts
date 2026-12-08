@@ -20,6 +20,11 @@ export function mailboxLabel(m: MailboxDto): string {
 	return m.role ? ROLE_NAMES[m.role] : m.path;
 }
 
+/** Unread threads to show next to a mailbox: none for Trash, as in Gmail. */
+export function unreadOf(m: MailboxDto): number {
+	return m.role === 'trash' ? 0 : m.unread;
+}
+
 /** IMAP reserves the name INBOX, case-insensitively, for the inbox. */
 export function isInbox(m: MailboxDto): boolean {
 	return m.role === 'inbox' || m.name.toUpperCase() === 'INBOX';
@@ -43,6 +48,9 @@ export class NavStore {
 	}
 
 	inboxIds = $derived(new Set(this.mailboxes.filter(isInbox).map((m) => m.id)));
+
+	/** Unread threads over the inboxes of every account. */
+	inboxUnread = $derived(this.mailboxes.filter(isInbox).reduce((sum, m) => sum + m.unread, 0));
 
 	labelName(key: string): string {
 		return this.labels.find((l) => l.key === key)?.name ?? key;

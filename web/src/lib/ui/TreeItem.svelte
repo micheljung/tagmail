@@ -9,6 +9,7 @@
 	import type { TreeNode } from '../stores/tree';
 	import { withAccount } from '../views';
 	import Icon from './Icon.svelte';
+	import UnreadCount from './UnreadCount.svelte';
 	import TreeItem from './TreeItem.svelte';
 	import { collapsedTree, toggleTreeNode, treeNodeId } from './treeCollapse.svelte';
 
@@ -191,6 +192,7 @@
 			<a
 				class="entry"
 				class:with-menu={hasMenu}
+				class:unread={folder.unread > 0}
 				href="/mailbox/{folder.id}"
 				style:padding-left="{pad}px"
 				aria-current={currentMailbox === folder.id ? 'page' : undefined}
@@ -200,6 +202,7 @@
 			>
 				<Icon name="folder" />
 				<span>{node.segment}</span>
+				<UnreadCount count={folder.unread} />
 			</a>
 			{#if parent}{@render twisty()}{/if}
 			{#if hasMenu}
@@ -341,6 +344,11 @@
 
 	.entry:hover {
 		background: var(--hover);
+	}
+
+	.entry.unread {
+		color: var(--ink);
+		font-weight: 680;
 	}
 
 	.entry[aria-current='page'] {

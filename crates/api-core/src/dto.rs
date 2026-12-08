@@ -606,6 +606,9 @@ pub struct MailboxDto {
     pub role: Option<MailboxRoleDto>,
     /// Cached messages not yet expunged, `\Deleted` ones included.
     pub messages: u32,
+    /// Threads with an unread message in this mailbox (`\Deleted` ones
+    /// excluded), as Gmail counts conversations.
+    pub unread: u32,
 }
 
 /// [`tagmail_core::ops::MailboxRole`].

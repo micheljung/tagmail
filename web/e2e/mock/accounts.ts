@@ -156,7 +156,8 @@ function nsBox(
 		path,
 		hidden,
 		role,
-		messages
+		messages,
+		unread: 0
 	};
 }
 
@@ -187,6 +188,12 @@ export function removeMailbox(id: number): void {
 export function setMailboxMessages(id: number, messages: number): void {
 	const box = inboxNsBoxes.find((m) => m.id === id);
 	if (box) box.messages = messages;
+}
+
+/** Mailbox `id` holds `unread` unread threads (`inboxns` only). */
+export function setMailboxUnread(id: number, unread: number): void {
+	const box = inboxNsBoxes.find((m) => m.id === id);
+	if (box) box.unread = unread;
 }
 
 export function setArchiveMode(mode: AccountDto['archiveMode']): void {
