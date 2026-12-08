@@ -546,7 +546,7 @@ async fn mailboxes_and_labels() {
         json_body(&resp),
         json!([{ "id": 1, "accountId": 1, "name": "Entwürfe", "delimiter": "/",
                  "specialUse": "drafts", "path": "Entwürfe", "hidden": false,
-                 "role": "drafts", "messages": 3 }])
+                 "role": "drafts", "messages": 3, "unread": 0 }])
     );
     let resp = get(&api, "/api/labels").await;
     assert_eq!(
