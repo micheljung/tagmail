@@ -20,7 +20,9 @@ export default defineConfig({
 	fullyParallel: false,
 	workers: 1,
 	forbidOnly: !!process.env.CI,
-	retries: 0,
+	// Two unrelated runs lost a test to the runner itself (ECONNRESET, WebKit
+	// internal error on goto). One retry absorbs that; a real failure fails twice.
+	retries: process.env.CI ? 1 : 0,
 	reporter: process.env.CI ? [['list'], ['html', { open: 'never' }]] : 'list',
 	use: {
 		baseURL: `http://127.0.0.1:${PORT}`,
