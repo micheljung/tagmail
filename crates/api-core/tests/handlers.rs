@@ -113,6 +113,7 @@ impl Store for MemStore {
             hidden: false,
             role: Some(MailboxRoleDto::Drafts),
             messages: 3,
+            unread: 0,
         }])
     }
 

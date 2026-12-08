@@ -170,6 +170,51 @@ async fn a_deleted_message_counts_until_expunged() {
     assert_eq!(count(&store, 2).await, 2, "expunged");
 }
 
+async fn unread(store: &SqliteStore, mailbox: i64) -> u32 {
+    store
+        .mailboxes()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id == mailbox)
+        .unwrap()
+        .unread
+}
+
+#[tokio::test]
+async fn unread_counts_threads_per_mailbox_and_ignores_deleted_messages() {
+    let dir = TempDir::new().unwrap();
+    let store = store(&dir).await;
+    seed(&store).await;
+    // Mailbox 2 holds two unread messages of one thread and a `\Deleted`
+    // one: the thread counts once.
+    assert_eq!(unread(&store, 1).await, 1);
+    assert_eq!(unread(&store, 2).await, 1);
+    assert_eq!(unread(&store, 3).await, 0, "an empty mailbox");
+    store
+        .cache()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE location SET flags = flags | 1 WHERE mailbox_id = 2",
+                [],
+            )?;
+            tx.execute_batch(
+                "INSERT INTO thread (id, account_id) VALUES (2, 1);
+                 INSERT INTO message (id, account_id, email_id, thread_id, date)
+                     VALUES (4, 1, 'g:4', 2, 4);
+                 INSERT INTO location (mailbox_id, uid, message_id, flags)
+                     VALUES (2, 4, 4, 0);",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(unread(&store, 2).await, 1, "only the new thread is unread");
+    assert_eq!(unread(&store, 1).await, 1, "flags are per location");
+    let json = serde_json::to_value(store.mailboxes().await.unwrap()).unwrap();
+    assert_eq!(json[1]["unread"], 1);
+}
+
 #[tokio::test]
 async fn a_namespace_of_empty_strips_inbox_like_none() {
     let dir = TempDir::new().unwrap();

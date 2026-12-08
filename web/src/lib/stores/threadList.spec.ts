@@ -176,7 +176,8 @@ function fixture(view: ViewId = 'inbox', options: { unreadFirst?: boolean } = {}
 							path: 'INBOX',
 							hidden: false,
 							role: 'inbox',
-							messages: 1
+							messages: 1,
+							unread: 0
 						},
 						{
 							id: ARCHIVE,
@@ -187,7 +188,8 @@ function fixture(view: ViewId = 'inbox', options: { unreadFirst?: boolean } = {}
 							path: 'Archive',
 							hidden: false,
 							role: 'archive',
-							messages: 1
+							messages: 1,
+							unread: 0
 						}
 					])
 				);

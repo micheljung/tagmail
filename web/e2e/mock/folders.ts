@@ -10,7 +10,8 @@ import {
 	mailboxes,
 	removeMailbox,
 	setArchiveMode,
-	setMailboxMessages
+	setMailboxMessages,
+	setMailboxUnread
 } from './accounts.ts';
 import { ensureLabel, type WriteContext } from './write.ts';
 
@@ -276,6 +277,12 @@ export async function folderMock(
 	if (url.pathname === '/__mock/mailbox-messages' && req.method === 'POST') {
 		const { id, messages } = await body<{ id: number; messages: number }>();
 		setMailboxMessages(id, messages);
+		ctx.send(res, 204, '');
+		return true;
+	}
+	if (url.pathname === '/__mock/mailbox-unread' && req.method === 'POST') {
+		const { id, unread } = await body<{ id: number; unread: number }>();
+		setMailboxUnread(id, unread);
 		ctx.send(res, 204, '');
 		return true;
 	}

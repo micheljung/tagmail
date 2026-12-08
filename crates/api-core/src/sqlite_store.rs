@@ -808,7 +808,7 @@ impl Store for SqliteStore {
 
     async fn mailboxes(&self) -> StoreResult<Vec<MailboxDto>> {
         let namespaces = self.namespaces().await?;
-        let (rows, counts) = self
+        let (rows, counts, unread) = self
             .cache
             .read(|conn| {
                 snapshot(conn, |conn| {
@@ -836,7 +836,19 @@ impl Store for SqliteStore {
                     let counts = stmt
                         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?)))?
                         .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-                    Ok((rows, counts))
+                    // A thread counts once per mailbox, however many of its
+                    // messages there are unread.
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT l.mailbox_id, count(DISTINCT m.thread_id) FROM location l \
+                         JOIN message m ON m.id = l.message_id \
+                         WHERE (l.flags & 1) = 0 AND (l.flags & 16) = 0 \
+                           AND m.tombstoned_at IS NULL AND m.thread_id IS NOT NULL \
+                         GROUP BY l.mailbox_id",
+                    )?;
+                    let unread = stmt
+                        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?)))?
+                        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+                    Ok((rows, counts, unread))
                 })
             })
             .await?;
@@ -861,6 +873,7 @@ impl Store for SqliteStore {
                     hidden: ops::is_housekeeping(name, *special, delim, namespace),
                     role: ops::role_of(name, *special, delim, namespace).map(Into::into),
                     messages: counts.get(id).copied().unwrap_or(0),
+                    unread: unread.get(id).copied().unwrap_or(0),
                 });
             }
         }

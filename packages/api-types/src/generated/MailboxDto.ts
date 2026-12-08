@@ -28,4 +28,9 @@ role: MailboxRoleDto | null,
 /**
  * Cached messages not yet expunged, `\Deleted` ones included.
  */
-messages: number, };
+messages: number, 
+/**
+ * Threads with an unread message in this mailbox (`\Deleted` ones
+ * excluded), as Gmail counts conversations.
+ */
+unread: number, };
