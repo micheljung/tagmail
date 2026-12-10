@@ -10,6 +10,8 @@ import { serverHost, serverIdentity } from './host';
 const live: DesktopStatusDto = {
 	paired: true,
 	server: 'https://mail.example.com',
+	clientVersion: '0.8.3',
+	serverVersion: '0.8.3',
 	online: true,
 	phase: { kind: 'live' },
 	lastSync: 1_795_000_000,

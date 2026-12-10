@@ -610,7 +610,15 @@
 			{/if}
 		</li>
 	</ul>
-	{#if version.info}
+	{#if inApp}
+		{#if desktop.status}
+			<p class="version" data-version="desktop">
+				v{desktop.status.clientVersion}{desktop.status.serverVersion
+					? ` · server v${desktop.status.serverVersion}`
+					: ''}
+			</p>
+		{/if}
+	{:else if version.info}
 		<p
 			class="version"
 			title="Server v{version.info.server}, API {version.info.api.major}.{version.info.api.minor}"

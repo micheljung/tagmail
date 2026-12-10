@@ -31,6 +31,13 @@ test('online search has no partial note', async ({ page }) => {
 	await expect(banner(page, 'offline')).toHaveCount(0);
 });
 
+test('the nav rail shows the app and the server version', async ({ page }) => {
+	await asDesktop(page);
+	await signIn(page);
+	await page.goto('/inbox');
+	await expect(page.locator('[data-version="desktop"]')).toHaveText('v0.8.3 · server v0.8.2');
+});
+
 test('bootstrap progress, then update-required blocks syncing', async ({ page }) => {
 	await asDesktop(page, { phase: { kind: 'bootstrapping', done: 40, total: 100 } });
 	await signIn(page);

@@ -39,6 +39,8 @@ function status() {
 	return {
 		paired: state.paired,
 		server: state.paired ? 'https://mail.example.com' : null,
+		clientVersion: '0.8.3',
+		serverVersion: state.paired ? '0.8.2' : null,
 		online: state.online,
 		phase: state.paired ? state.phase : { kind: 'unpaired' },
 		lastSync: state.paired ? 1_795_000_000 : null,
