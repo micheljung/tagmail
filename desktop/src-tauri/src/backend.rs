@@ -106,6 +106,8 @@ impl Backend for LocalBackend {
         DesktopStatusDto {
             paired: true,
             server: None,
+            client_version: env!("CARGO_PKG_VERSION").to_owned(),
+            server_version: None,
             online: true,
             phase: DesktopPhaseDto::Live,
             last_sync: None,

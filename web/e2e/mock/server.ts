@@ -666,7 +666,7 @@ function serveStatic(res: ServerResponse, path: string) {
 	createReadStream(file).pipe(res);
 }
 
-createServer((req, res) => {
+const server = createServer((req, res) => {
 	const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
 	const run = url.pathname.startsWith('/api/')
 		? api(req, res, url)
@@ -677,6 +677,15 @@ createServer((req, res) => {
 		console.error(e);
 		if (!res.headersSent) error(res, 500, 'internal', 'mock failure');
 	});
-}).listen(PORT, '127.0.0.1', () =>
+});
+// Connection resets in CI left no trace on this side; say who closed a socket.
+server.on('clientError', (e, socket) => {
+	console.error(`clientError ${(e as NodeJS.ErrnoException).code}: ${e.message}`);
+	if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+});
+server.on('connection', (socket) => {
+	socket.on('error', (e) => console.error(`socket error ${(e as NodeJS.ErrnoException).code}`));
+});
+server.listen(PORT, '127.0.0.1', () =>
 	console.log(`mock API on http://127.0.0.1:${PORT} serving ${ROOT}`)
 );

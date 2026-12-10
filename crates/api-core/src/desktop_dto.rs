@@ -31,6 +31,10 @@ pub struct DesktopStatusDto {
     pub paired: bool,
     /// Server URL.
     pub server: Option<String>,
+    /// This app's release.
+    pub client_version: String,
+    /// The server's release, once a version probe succeeded.
+    pub server_version: Option<String>,
     /// The server answered within the last 30 s.
     pub online: bool,
     pub phase: DesktopPhaseDto,
