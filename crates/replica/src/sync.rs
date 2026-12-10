@@ -88,6 +88,8 @@ pub struct Replica {
     calendar: AtomicBool,
     /// The effective include set of the last version probe.
     calendar_wanted: AtomicBool,
+    /// The server's release, from the last version probe.
+    server_version: Mutex<Option<String>>,
     feed: Arc<ChangeFeed>,
     phase: watch::Sender<Phase>,
     events: broadcast::Sender<ReplicaEvent>,
@@ -142,6 +144,7 @@ impl Replica {
             cursor: Mutex::new(cursor),
             calendar: AtomicBool::new(calendar),
             calendar_wanted: AtomicBool::new(calendar),
+            server_version: Mutex::new(None),
             feed,
             phase: watch::channel(Phase::Starting).0,
             events: broadcast::channel(EVENT_BUFFER).0,
@@ -215,6 +218,14 @@ impl Replica {
     /// Whether the replica holds calendar records and pulls their changes.
     pub fn calendar(&self) -> bool {
         self.calendar.load(Ordering::Acquire)
+    }
+
+    /// The server's release as of the last version probe.
+    pub fn server_version(&self) -> Option<String> {
+        self.server_version
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn set_phase(&self, phase: Phase) {
@@ -313,7 +324,11 @@ impl Replica {
     /// include set: a first bootstrap carries it, a wider one is backfilled
     /// by a bootstrap, a narrower one purges calendar records.
     pub async fn gate(&self) -> Result<()> {
-        let (compat, calendar) = version::probe(&self.client).await?;
+        let (compat, calendar, server_version) = version::probe(&self.client).await?;
+        *self
+            .server_version
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(server_version);
         if let Compat::UpdateRequired { server, min_client } = compat {
             self.set_phase(Phase::UpdateRequired { server, min_client });
             return Err(Error::UpdateRequired);

@@ -658,6 +658,8 @@ impl Backend for Desktop {
             return DesktopStatusDto {
                 paired: false,
                 server: None,
+                client_version: env!("CARGO_PKG_VERSION").to_owned(),
+                server_version: None,
                 online: false,
                 phase: DesktopPhaseDto::Unpaired,
                 last_sync: None,
@@ -675,6 +677,8 @@ impl Backend for Desktop {
                     .trim_end_matches('/')
                     .to_owned(),
             ),
+            client_version: env!("CARGO_PKG_VERSION").to_owned(),
+            server_version: replica.server_version(),
             online: replica.client().is_online(),
             phase,
             last_sync: Some(self.last_sync.load(Ordering::Relaxed)).filter(|t| *t > 0),

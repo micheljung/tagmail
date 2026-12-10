@@ -48,10 +48,14 @@ pub fn calendar(server: &VersionDto) -> bool {
 }
 
 /// Asks the server; run before a bootstrap and on every reconnect. Also
-/// says whether calendars are included.
-pub async fn probe(client: &ServerClient) -> ClientResult<(Compat, bool)> {
+/// says whether calendars are included and which release the server is.
+pub async fn probe(client: &ServerClient) -> ClientResult<(Compat, bool, String)> {
     let server = client.version().await?;
-    Ok((check(API_VERSION, &server), calendar(&server)))
+    Ok((
+        check(API_VERSION, &server),
+        calendar(&server),
+        server.server,
+    ))
 }
 
 #[cfg(test)]
@@ -119,7 +123,8 @@ mod tests {
                     server: v(1, 0),
                     min_client: v(1, 0),
                 },
-                false
+                false,
+                "0.1".to_owned()
             )
         );
     }

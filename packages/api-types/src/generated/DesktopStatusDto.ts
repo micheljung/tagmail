@@ -10,6 +10,14 @@ export type DesktopStatusDto = { paired: boolean,
  */
 server: string | null, 
 /**
+ * This app's release.
+ */
+clientVersion: string, 
+/**
+ * The server's release, once a version probe succeeded.
+ */
+serverVersion: string | null, 
+/**
  * The server answered within the last 30 s.
  */
 online: boolean, phase: DesktopPhaseDto, 
