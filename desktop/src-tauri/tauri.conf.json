@@ -37,7 +37,9 @@
     "linux": {
       "deb": {
         "files": {
-          "/usr/share/metainfo/dev.tagmail.desktop.metainfo.xml": "linux/dev.tagmail.desktop.metainfo.xml"
+          "/usr/share/metainfo/dev.tagmail.desktop.metainfo.xml": "linux/dev.tagmail.desktop.metainfo.xml",
+          "/usr/share/icons/hicolor/256x256/apps/tagmail-desktop.png": "icons/128x128@2x.png",
+          "/usr/share/icons/hicolor/512x512/apps/tagmail-desktop.png": "icons/icon.png"
         }
       }
     }

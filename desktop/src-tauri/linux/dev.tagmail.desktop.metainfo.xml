@@ -7,15 +7,57 @@
   <summary>Gmail-like client for your own IMAP mail</summary>
   <description>
     <p>Tagmail is a self-hosted, single-user email client with a Gmail-like interface for any IMAP server.</p>
-    <p>A small Rust server syncs your accounts and serves one web app, which also runs as this desktop app. Your mail stays on your own server.</p>
+    <p>A small Rust server syncs your accounts and serves one web app, which also runs as this desktop app. Your mail stays on your own server, organised with labels and fast search.</p>
   </description>
-  <url type="homepage">https://github.com/micheljung/tagmail</url>
+  <icon type="stock">tagmail-desktop</icon>
+  <launchable type="desktop-id">Tagmail.desktop</launchable>
   <developer id="dev.tagmail"><name>Michel Jung</name></developer>
+  <url type="homepage">https://github.com/micheljung/tagmail</url>
   <url type="vcs-browser">https://github.com/micheljung/tagmail</url>
   <url type="bugtracker">https://github.com/micheljung/tagmail/issues</url>
-  <launchable type="desktop-id">Tagmail.desktop</launchable>
+  <url type="help">https://github.com/micheljung/tagmail/blob/main/docs/install.md</url>
+  <categories>
+    <category>Office</category>
+    <category>Email</category>
+  </categories>
+  <keywords>
+    <keyword>mail</keyword>
+    <keyword>email</keyword>
+    <keyword>IMAP</keyword>
+    <keyword>labels</keyword>
+  </keywords>
+  <screenshots>
+    <screenshot type="default">
+      <caption>The inbox</caption>
+      <image type="source" width="1280" height="800">https://raw.githubusercontent.com/micheljung/tagmail/main/docs/images/inbox.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>A conversation</caption>
+      <image type="source" width="1280" height="800">https://raw.githubusercontent.com/micheljung/tagmail/main/docs/images/thread.png</image>
+    </screenshot>
+  </screenshots>
   <provides>
     <binary>tagmail-desktop</binary>
+    <mediatype>x-scheme-handler/mailto</mediatype>
+    <mediatype>x-scheme-handler/tagmail</mediatype>
   </provides>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+    <control>touch</control>
+  </supports>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <recommends>
+    <internet>always</internet>
+  </recommends>
   <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.8.4" date="2026-12-10">
+      <description>
+        <p>Shows the unread thread count next to each inbox and folder.</p>
+      </description>
+    </release>
+  </releases>
 </component>
