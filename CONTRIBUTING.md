@@ -70,8 +70,10 @@ job passed or was skipped. `docs-external` is informational.
 ## Releases
 
 Set the same version in `Cargo.toml` (workspace), `desktop/src-tauri/tauri.conf.json`,
-`web/package.json` and `packages/api-types/package.json`, update `Cargo.lock`, and
-push a `v<version>` tag. The **Release** workflow then publishes the image,
+`web/package.json` and `packages/api-types/package.json`, add a `<release>` entry
+(version, date, short notes) at the top of
+`desktop/src-tauri/linux/dev.tagmail.desktop.metainfo.xml` for GNOME Software
+and KDE Discover, update `Cargo.lock`, and push a `v<version>` tag. The **Release** workflow then publishes the image,
 the server tarballs, the desktop installers and `SHA256SUMS`. Pre-release
 versions must be numeric (`1.2.0-1`, not `1.2.0-rc.1`), because the Windows MSI
 bundler rejects anything else; they are published as GitHub prereleases and
