@@ -25,6 +25,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.edit
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -71,9 +73,16 @@ class MainActivity : ComponentActivity() {
         Probe.log(this, "webview created ${Probe.markers()}")
         configureWebView()
 
+        actionBar?.hide()
         setContentView(
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
+                // Edge-to-edge is forced on Android 15+: keep the buttons out from under the status bar.
+                ViewCompat.setOnApplyWindowInsetsListener(this) { v, insets ->
+                    val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime())
+                    v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                    WindowInsetsCompat.CONSUMED
+                }
                 addView(HorizontalScrollView(this@MainActivity).apply { addView(buttons) })
                 addView(status, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
                 addView(webView, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
@@ -120,6 +129,10 @@ class MainActivity : ComponentActivity() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val url = request.url
                 if (url.scheme == origin.scheme && url.host == origin.host && url.port == origin.port) return false
+                // The login redirects to a sibling host (auth.<domain>); keep it inside the WebView
+                // so the session cookie lands in this app, not in an external browser.
+                val baseDomain = origin.host?.substringAfter('.', "")
+                if (url.scheme == "https" && !baseDomain.isNullOrEmpty() && url.host?.endsWith(".$baseDomain") == true) return false
                 if (url.scheme == "http" || url.scheme == "https") {
                     runCatching { startActivity(Intent(Intent.ACTION_VIEW, url)) }
                 }
