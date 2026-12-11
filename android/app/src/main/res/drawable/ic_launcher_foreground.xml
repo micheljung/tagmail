@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- web/static/icons/maskable-512.png scaled to the 72dp visible area of the 108dp layer:
+     every launcher mask shows the whole maskable safe zone. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@drawable/ic_launcher_maskable"
+    android:inset="16.667%" />

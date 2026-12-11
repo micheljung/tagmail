@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Tagmail</string>
+    <string name="no_browser">No app can open this link.</string>
+    <string name="downloading">Downloading %1$s</string>
+    <string name="download_retry">Storage allowed. Tap the download again.</string>
+</resources>

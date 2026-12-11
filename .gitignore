@@ -7,3 +7,12 @@ build/
 /master.key
 /compose.yml
 /web/e2e/corpus/private/
+
+# Android
+android/.gradle/
+android/.kotlin/
+android/buildSrc/.gradle/
+android/buildSrc/.kotlin/
+android/local.properties
+*.jks
+*.keystore

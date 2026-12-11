@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Glyph of web/static/icons/badge-96.png, from web/src/lib/assets/favicon.svg:
+     the tag outline (stroke 5, round joins) minus the envelope V (stroke 4.5) and the hole. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+    <group>
+        <clip-path android:pathData="M24,9.5H51A9.5,9.5 0 0 1 60.5,19V45A9.5,9.5 0 0 1 51,54.5H24A2.5,2.5 0 0 1 22.095,53.619L5.095,33.619A2.5,2.5 0 0 1 5.095,30.381L22.095,10.381A2.5,2.5 0 0 1 24,9.5Z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M0,0H64V64H0Z M20.591,5.409L41,25.818L61.409,5.409L64.591,8.591L41,32.182L17.409,8.591Z M13.4,32A3.6,3.6 0 1 0 20.6,32A3.6,3.6 0 1 0 13.4,32Z" />
+    </group>
+</vector>
