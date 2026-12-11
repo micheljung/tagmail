@@ -26,6 +26,10 @@ test.describe('in the Android app', () => {
 			'Notifications are managed by the Tagmail app.'
 		);
 		await expect(page.getByRole('button', { name: 'Enable notifications' })).toHaveCount(0);
+		await expect(page.locator('a[data-app-settings]')).toHaveAttribute(
+			'href',
+			'tagmail-app://notifications'
+		);
 	});
 });
 

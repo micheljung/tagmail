@@ -249,6 +249,7 @@
 		<h2 id="device-title">This device</h2>
 		{#if inApp}
 			<p class="muted" data-push-state="app">Notifications are managed by the Tagmail app.</p>
+			<p><a href="tagmail-app://notifications" data-app-settings>Open app notification settings</a></p>
 		{:else if availability === null}
 			<p class="muted">Loading…</p>
 		{:else if availability === 'unsupported'}
