@@ -1,11 +1,12 @@
 <script lang="ts">
 	import '../app.css';
 	import { dev } from '$app/env';
-	import { goto } from '$app/navigation';
+	import { afterNavigate, goto, replaceState } from '$app/navigation';
 	import { page } from '$app/state';
 	import favicon from '#lib/assets/favicon.svg';
 	import { composer } from '#lib/compose/composer.svelte.ts';
-	import { desktop } from '#lib/desktop/desktop.svelte.ts';
+	import { parseMailto } from '#lib/compose/mailto.ts';
+	import { desktop, mailtoDraft } from '#lib/desktop/desktop.svelte.ts';
 	import { connectivity } from '#lib/pwa/connectivity.svelte.ts';
 	import { registerServiceWorker, shareRegistration, shouldRegister } from '#lib/pwa/register.ts';
 	import { pushEnv, pushSyncer, syncPush, unsubscribeQuietly } from '#lib/push/client.ts';
@@ -52,6 +53,22 @@
 		api.beforeLogout = () =>
 			unsubscribeQuietly(async () => (await registration)?.pushManager ?? null);
 	}
+
+	/** The Android app hands `mailto:` links over as `?mailto=`; read once, then drop. */
+	function readMailtoParam() {
+		const raw = page.url.searchParams.get('mailto');
+		if (raw === null) return;
+		const mailto = parseMailto(raw);
+		if (mailto) composer.open(mailtoDraft(mailto));
+		const url = new URL(page.url.href);
+		url.searchParams.delete('mailto');
+		void replaceState(url, page.state);
+	}
+
+	// The router only accepts `replaceState` once the first navigation is done.
+	afterNavigate(({ type }) => {
+		if (type === 'enter') readMailtoParam();
+	});
 
 	let zoneClaimed = false;
 	$effect(() => {
