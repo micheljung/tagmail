@@ -31,6 +31,18 @@ object Links {
         }
     }
 
+    /**
+     * Routing of a navigation the WebView is about to start. A main-frame **redirect** is the
+     * WebView's own navigation (for example the SSO gate in front of the origin sending the
+     * login to `auth.<domain>` and back): an https one stays in the WebView ([Link.InApp]), so
+     * the session lands in this app. Only links the user opens to other hosts go to the browser.
+     */
+    fun navigation(url: String, origin: String, mainFrameRedirect: Boolean): Link {
+        val link = classify(url, origin)
+        val https = parse(url)?.scheme.equals("https", ignoreCase = true)
+        return if (link == Link.External && mainFrameRedirect && https) Link.InApp else link
+    }
+
     /** `origin + path` for a notification's `url` extra, or null unless it is an in-app path. */
     fun inAppUrl(origin: String, path: String?): String? {
         if (path == null || !path.startsWith("/") || path.startsWith("//") || path.contains('\\')) return null

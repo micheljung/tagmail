@@ -20,11 +20,14 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.view.ViewGroup
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.net.toUri
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
 
@@ -71,9 +74,12 @@ class LoginRouteWatcher {
     }
 }
 
-/** Hooks Step 3 attaches to (liveness, notification suppression). No-ops until then. */
+/** Hooks the push code attaches to (liveness, notification suppression). No-ops by default. */
 interface ShellHooks {
+    /** The activity was created fresh (app start). */
+    fun started() {}
     fun resumed(currentPath: String?) {}
+    fun paused() {}
     fun signedIn() {}
     fun pathChanged(path: String?) {}
 
@@ -89,6 +95,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var back: WebBackCallback
     private val loginWatcher = LoginRouteWatcher()
     private var pendingChooser: ValueCallback<Array<Uri>>? = null
+    private var lastInAppUrl: String? = null
 
     private val chooser = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         pendingChooser?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data))
@@ -104,6 +111,16 @@ class MainActivity : ComponentActivity() {
         webView = WebView(this)
         configure(webView)
         setContentView(webView)
+        // Edge-to-edge is forced from Android 15: keep the page out from under the system bars,
+        // the display cutout and the keyboard.
+        ViewCompat.setOnApplyWindowInsetsListener(findViewById(android.R.id.content)) { v, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime(),
+            )
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            WindowInsetsCompat.CONSUMED
+        }
 
         back = WebBackCallback(
             object : WebBackCallback.History {
@@ -121,6 +138,7 @@ class MainActivity : ComponentActivity() {
             webView.loadUrl(startUrl(intent) ?: "$origin/")
         }
         back.sync()
+        if (savedInstanceState == null) ShellHooks.current.started()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -141,6 +159,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        ShellHooks.current.paused()
         webView.onPause()
         CookieManager.getInstance().flush()
         super.onPause()
@@ -195,8 +214,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** Routes a URL the WebView wants to open; true when the WebView must not load it. */
-    private fun route(url: String): Boolean = when (Links.classify(url, origin)) {
+    /**
+     * Routes a URL the WebView wants to open; true when the WebView must not load it.
+     * [mainFrameRedirect]: the WebView's own navigation was redirected (SSO gate), see [Links.navigation].
+     */
+    private fun route(url: String, mainFrameRedirect: Boolean = false): Boolean = when (Links.navigation(url, origin, mainFrameRedirect)) {
         Link.InApp -> false
         Link.External -> {
             openExternally(url.toUri())
@@ -245,20 +267,36 @@ class MainActivity : ComponentActivity() {
         Toast.makeText(this, getString(R.string.downloading, name), Toast.LENGTH_SHORT).show()
     }
 
+    /**
+     * A crashed or reclaimed renderer leaves its WebView unusable (blank). Replace it in place
+     * with a fresh one at the last in-app page; the dead one must not be touched again.
+     */
+    private fun replaceWebView(dead: WebView) {
+        val parent = dead.parent as? ViewGroup
+        parent?.removeView(dead)
+        dead.destroy()
+        webView = WebView(this)
+        configure(webView)
+        setContentView(webView)
+        webView.loadUrl(lastInAppUrl ?: "$origin/")
+        back.sync()
+    }
+
     private inner class ShellClient : WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-            route(request.url.toString())
+            route(request.url.toString(), request.isRedirect && request.isForMainFrame)
 
         override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
             back.sync()
             val path = Links.inAppPath(url, origin)
+            if (path != null) lastInAppUrl = url
             ShellHooks.current.pathChanged(path)
             if (loginWatcher.onPath(path)) ShellHooks.current.signedIn()
         }
 
-        /** A crashed or reclaimed renderer must not take the app down: rebuild the activity. */
+        /** A crashed or reclaimed renderer must not take the app down or leave it blank. */
         override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-            if (view === webView) recreate()
+            if (view === webView) replaceWebView(view)
             return true
         }
 

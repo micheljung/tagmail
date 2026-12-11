@@ -78,4 +78,27 @@ class LinksTest {
         assertNull(Links.inAppPath("https://evil.org/thread/7", origin))
         assertNull(Links.inAppPath(null, origin))
     }
+
+    @Test
+    fun mainFrameRedirectToTheSsoHostStaysInTheWebView() {
+        val sso = "https://auth.example.ch/oauth2/start?rd=https%3A%2F%2Fmail.example.ch%2F"
+        assertEquals(Link.InApp, Links.navigation(sso, origin, mainFrameRedirect = true))
+        assertEquals(Link.InApp, Links.navigation("https://idp.other.org/authorize", origin, mainFrameRedirect = true))
+        assertEquals(Link.InApp, Links.navigation("https://mail.example.ch/inbox", origin, mainFrameRedirect = true))
+    }
+
+    @Test
+    fun clickedLinksToOtherHostsStillGoToTheBrowser() {
+        assertEquals(Link.External, Links.navigation("https://auth.example.ch/", origin, mainFrameRedirect = false))
+        assertEquals(Link.External, Links.navigation("https://evil.org/x", origin, mainFrameRedirect = false))
+        assertEquals(Link.InApp, Links.navigation("https://mail.example.ch/inbox", origin, mainFrameRedirect = false))
+    }
+
+    @Test
+    fun redirectsNeverUnblockOrDowngrade() {
+        assertEquals(Link.External, Links.navigation("http://auth.example.ch/", origin, mainFrameRedirect = true))
+        assertEquals(Link.Blocked, Links.navigation("intent://x#Intent;end", origin, mainFrameRedirect = true))
+        assertEquals(Link.Blocked, Links.navigation("javascript:alert(1)", origin, mainFrameRedirect = true))
+        assertEquals(Link.Mailto, Links.navigation("mailto:a@b.ch", origin, mainFrameRedirect = true))
+    }
 }
