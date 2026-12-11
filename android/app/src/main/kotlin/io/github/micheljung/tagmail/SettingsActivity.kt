@@ -2,6 +2,7 @@ package io.github.micheljung.tagmail
 
 import android.Manifest
 import android.app.AlertDialog
+import android.content.SharedPreferences
 import android.os.Build
 import android.os.Bundle
 import android.text.format.DateUtils
@@ -26,6 +27,11 @@ class SettingsActivity : ComponentActivity() {
     private lateinit var status: TextView
     private lateinit var message: TextView
     private var preview = true
+
+    /** An error or hint from the last action; shown instead of the state line until the next action. */
+    private var note: String? = null
+
+    private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> runOnUiThread { render() } }
 
     /** The enable flow is running (dialogs, permission, distributor): keep the switch on meanwhile. */
     private var enabling = false
@@ -54,6 +60,17 @@ class SettingsActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        // The endpoint arrives later, from the push service; follow the stored state.
+        getSharedPreferences("push", MODE_PRIVATE).registerOnSharedPreferenceChangeListener(prefsListener)
+    }
+
+    override fun onStop() {
+        getSharedPreferences("push", MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(prefsListener)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         render()
@@ -67,6 +84,11 @@ class SettingsActivity : ComponentActivity() {
             ?.let { DateUtils.formatDateTime(this, it, DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME) }
             ?: getString(R.string.settings_never)
         status.text = getString(R.string.settings_status, last, store.lastError ?: getString(R.string.settings_none))
+        message.text = note ?: when {
+            !store.enabled -> ""
+            store.subscriptionId != null -> getString(R.string.settings_on)
+            else -> getString(R.string.settings_registering)
+        }
     }
 
     /** Asked once per enabling; kept locally so a re-created row keeps it. */
@@ -95,14 +117,15 @@ class SettingsActivity : ComponentActivity() {
 
     private fun enable() {
         val chosen = preview
+        note = null
         message.setText(R.string.settings_registering)
         LivenessJob.schedule(this)
         Background.run {
             val result = PushGraph.registration(this).enable(chosen)
             runOnUiThread {
                 enabling = false
-                message.text = when (result) {
-                    is ApiResult.Ok -> getString(R.string.settings_registering)
+                note = when (result) {
+                    is ApiResult.Ok -> null
                     ApiResult.SignedOut, is ApiResult.Gate -> getString(R.string.sign_in_title)
                     else -> getString(R.string.settings_failed, result.describe())
                 }
@@ -112,7 +135,7 @@ class SettingsActivity : ComponentActivity() {
     }
 
     private fun disable() {
-        message.text = ""
+        note = null
         LivenessJob.cancel(this)
         Background.run {
             PushGraph.registration(this).disable()
@@ -122,7 +145,7 @@ class SettingsActivity : ComponentActivity() {
 
     private fun cancelEnable(text: String?) {
         enabling = false
-        message.text = text ?: ""
+        note = text
         render()
     }
 }

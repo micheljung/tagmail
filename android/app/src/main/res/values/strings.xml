@@ -16,6 +16,7 @@
     <string name="settings_never">never</string>
     <string name="settings_none">none</string>
     <string name="settings_registering">Registering with the push distributor…</string>
+    <string name="settings_on">Notifications are on.</string>
     <string name="settings_failed">Couldn\'t turn notifications on (%1$s).</string>
     <string name="settings_permission_denied">Notifications are not allowed. Allow them in the system settings.</string>
     <string name="settings_no_distributor">No UnifiedPush distributor. Install ntfy, then try again.</string>
