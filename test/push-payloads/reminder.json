@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "kind": "reminder",
+  "accountId": 1,
+  "url": "/calendar",
+  "reminder": {
+    "title": "Dentist",
+    "start": 1800000000,
+    "tag": "alarm-1",
+    "url": "/calendar"
+  }
+}

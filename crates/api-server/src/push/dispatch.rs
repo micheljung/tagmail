@@ -3,7 +3,7 @@
 //! between into a count. It holds no client while idle; each send builds a
 //! pinned one and drops it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,6 +39,9 @@ pub const REMINDER_RETRY: Duration = Duration::from_secs(2);
 /// Longest honoured `Retry-After` of a push service.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(60 * 60);
 const DEFAULT_BACKOFF: Duration = Duration::from_secs(60);
+/// Distinct threads a pending push remembers; beyond, arrivals of threads
+/// not yet seen are counted as new threads.
+pub const MAX_TRACKED_THREADS: usize = 64;
 const USER_AGENT: &str = "Tagmail-Push";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +100,16 @@ impl std::fmt::Debug for Sent {
 struct Pending {
     count: u32,
     newest: Option<Arrival>,
+    /// The newest arrival of each of the newest threads, newest first, at
+    /// most [`payload::MAX_THREADS`].
+    threads: Vec<Arrival>,
+    /// Distinct (account, thread) pairs seen, at most
+    /// [`MAX_TRACKED_THREADS`].
+    seen: HashSet<(i64, i64)>,
+    /// Arrivals of threads not in `seen` once it was full.
+    untracked: u32,
+    /// Arrivals without a thread.
+    threadless: u32,
     /// Arrivals were missed, so neither count nor newest are known.
     lagged: bool,
     origin: String,
@@ -107,6 +120,10 @@ impl std::fmt::Debug for Pending {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Pending")
             .field("count", &self.count)
+            .field("threads", &self.threads.len())
+            .field("seen", &self.seen.len())
+            .field("untracked", &self.untracked)
+            .field("threadless", &self.threadless)
             .field("origin", &self.origin)
             .field("since", &self.since)
             .finish_non_exhaustive()
@@ -114,9 +131,64 @@ impl std::fmt::Debug for Pending {
 }
 
 impl Pending {
+    fn new(origin: String) -> Pending {
+        Pending {
+            count: 0,
+            newest: None,
+            threads: Vec::new(),
+            seen: HashSet::new(),
+            untracked: 0,
+            threadless: 0,
+            lagged: false,
+            origin,
+            since: Instant::now(),
+        }
+    }
+
+    fn add(&mut self, arrival: &Arrival) {
+        self.count = self.count.saturating_add(1);
+        if self.newest.as_ref().is_none_or(|n| arrival.date >= n.date) {
+            self.newest = Some(arrival.clone());
+        }
+        let Some(thread) = arrival.thread_id else {
+            self.threadless = self.threadless.saturating_add(1);
+            return;
+        };
+        let key = (arrival.account_id, thread);
+        if !self.seen.contains(&key) {
+            if self.seen.len() < MAX_TRACKED_THREADS {
+                self.seen.insert(key);
+            } else {
+                self.untracked = self.untracked.saturating_add(1);
+            }
+        }
+        let listed = self
+            .threads
+            .iter_mut()
+            .find(|t| (t.account_id, t.thread_id) == (arrival.account_id, Some(thread)));
+        match listed {
+            Some(t) if arrival.date >= t.date => *t = arrival.clone(),
+            Some(_) => return,
+            // In front, so that among equal dates the later arrival leads.
+            None => self.threads.insert(0, arrival.clone()),
+        }
+        self.threads.sort_by_key(|t| std::cmp::Reverse(t.date));
+        self.threads.truncate(payload::MAX_THREADS);
+    }
+
+    /// Distinct threads plus arrivals without a thread.
+    fn total(&self) -> u32 {
+        u32::try_from(self.seen.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(self.untracked)
+            .saturating_add(self.threadless)
+    }
+
     fn payload(&self, preview: bool) -> PushPayloadDto {
         match &self.newest {
-            Some(newest) if !self.lagged => payload::new_mail(newest, self.count, preview),
+            Some(newest) if !self.lagged => {
+                payload::new_mail(newest, self.count, &self.threads, self.total(), preview)
+            }
             _ => payload::unknown_new_mail(),
         }
     }
@@ -252,13 +324,7 @@ impl Dispatcher {
     fn pending_for(&mut self, target: &Target) -> &mut Pending {
         self.pending
             .entry(target.endpoint.clone())
-            .or_insert_with(|| Pending {
-                count: 0,
-                newest: None,
-                lagged: false,
-                origin: origin_of(&target.endpoint),
-                since: Instant::now(),
-            })
+            .or_insert_with(|| Pending::new(origin_of(&target.endpoint)))
     }
 
     async fn collect(&mut self, batch: &[Arrival]) {
@@ -267,15 +333,7 @@ impl Dispatcher {
         };
         for arrival in batch.iter().filter(|a| !from_own(a, &own)) {
             for target in targets.iter().filter(|t| t.wants(arrival.account_id)) {
-                let pending = self.pending_for(target);
-                pending.count = pending.count.saturating_add(1);
-                if pending
-                    .newest
-                    .as_ref()
-                    .is_none_or(|n| arrival.date >= n.date)
-                {
-                    pending.newest = Some(arrival.clone());
-                }
+                self.pending_for(target).add(arrival);
             }
         }
     }
@@ -318,6 +376,13 @@ impl Dispatcher {
                 continue;
             };
             let payload = pending.payload(target.preview);
+            tracing::debug!(
+                subscription = target.id,
+                listed = payload.threads.as_ref().map_or(0, Vec::len),
+                unlisted = payload.unlisted.unwrap_or(0),
+                count = payload.count.unwrap_or(0),
+                "push flush"
+            );
             let topic = payload.account_id.map(|a| format!("inbox-{a}"));
             self.last_sent.insert(endpoint, now);
             self.spawn_send(target.clone(), payload, topic, MAIL, None);
@@ -643,25 +708,126 @@ mod tests {
             outcome: Outcome::Delivered,
             reminder: None,
         };
-        let pending = Pending {
-            count: 1,
-            lagged: false,
-            newest: Some(Arrival {
-                account_id: 1,
-                message_id: 1,
-                thread_id: None,
-                from: Some(AddressDto {
-                    name: Some(SECRET.into()),
-                    email: format!("{SECRET}@example.org"),
-                }),
-                subject: Some(SECRET.into()),
-                date: 0,
+        let mut pending = Pending::new("https://push.example".into());
+        pending.add(&Arrival {
+            account_id: 1,
+            message_id: 1,
+            thread_id: Some(7),
+            from: Some(AddressDto {
+                name: Some(SECRET.into()),
+                email: format!("{SECRET}@example.org"),
             }),
-            origin: "https://push.example".into(),
-            since: Instant::now(),
-        };
+            subject: Some(SECRET.into()),
+            date: 0,
+        });
         for debug in [format!("{sent:?}"), format!("{pending:?}")] {
             assert!(!debug.contains(SECRET), "{debug}");
         }
+    }
+
+    fn arrival(account_id: i64, message_id: i64, thread_id: Option<i64>, date: i64) -> Arrival {
+        Arrival {
+            account_id,
+            message_id,
+            thread_id,
+            from: None,
+            subject: None,
+            date,
+        }
+    }
+
+    fn listed(pending: &Pending) -> Vec<(i64, i64)> {
+        pending
+            .threads
+            .iter()
+            .map(|t| (t.thread_id.unwrap(), t.message_id))
+            .collect()
+    }
+
+    #[test]
+    fn arrivals_in_one_thread_are_listed_once_with_the_newest() {
+        let mut pending = Pending::new(String::new());
+        for (message, date) in [(1, 10), (3, 30), (2, 20)] {
+            pending.add(&arrival(1, message, Some(5), date));
+        }
+        assert_eq!(pending.count, 3);
+        assert_eq!(listed(&pending), [(5, 3)]);
+        assert_eq!(pending.total(), 1);
+        let payload = pending.payload(true);
+        assert_eq!(payload.threads.unwrap().len(), 1);
+        assert_eq!(payload.unlisted, Some(0));
+    }
+
+    #[test]
+    fn threads_are_newest_first_and_capped() {
+        let mut pending = Pending::new(String::new());
+        for t in 1..=6 {
+            pending.add(&arrival(1, t * 10, Some(t), t));
+        }
+        // An older arrival in a listed thread changes nothing; a newer one
+        // moves its thread to the front.
+        pending.add(&arrival(1, 99, Some(6), 0));
+        pending.add(&arrival(1, 31, Some(3), 100));
+        assert_eq!(listed(&pending), [(3, 31), (6, 60), (5, 50), (4, 40)]);
+        assert_eq!(pending.total(), 6);
+        assert_eq!(pending.payload(true).unlisted, Some(2));
+    }
+
+    #[test]
+    fn equal_dates_list_the_later_arrival_first() {
+        let mut pending = Pending::new(String::new());
+        pending.add(&arrival(1, 1, Some(1), 5));
+        pending.add(&arrival(1, 2, Some(2), 5));
+        assert_eq!(listed(&pending), [(2, 2), (1, 1)]);
+        assert_eq!(pending.newest.as_ref().unwrap().message_id, 2);
+    }
+
+    #[test]
+    fn threads_are_told_apart_by_account() {
+        let mut pending = Pending::new(String::new());
+        pending.add(&arrival(1, 1, Some(5), 1));
+        pending.add(&arrival(2, 2, Some(5), 2));
+        assert_eq!(pending.total(), 2);
+        assert_eq!(pending.threads.len(), 2);
+    }
+
+    #[test]
+    fn threadless_arrivals_are_counted_but_not_listed() {
+        let mut pending = Pending::new(String::new());
+        pending.add(&arrival(1, 1, None, 3));
+        pending.add(&arrival(1, 2, Some(8), 1));
+        pending.add(&arrival(1, 3, None, 2));
+        assert_eq!(pending.count, 3);
+        assert_eq!(listed(&pending), [(8, 2)]);
+        let payload = pending.payload(true);
+        assert_eq!(payload.threads.unwrap().len(), 1);
+        assert_eq!(payload.unlisted, Some(2));
+    }
+
+    #[test]
+    fn distinct_thread_tracking_is_bounded_and_saturates() {
+        let mut pending = Pending::new(String::new());
+        let extra = 10;
+        for t in 0..(MAX_TRACKED_THREADS as i64 + extra) {
+            pending.add(&arrival(1, t, Some(t), t));
+        }
+        assert_eq!(pending.seen.len(), MAX_TRACKED_THREADS);
+        assert_eq!(pending.threads.len(), payload::MAX_THREADS);
+        assert_eq!(
+            pending.total(),
+            u32::try_from(MAX_TRACKED_THREADS).unwrap() + u32::try_from(extra).unwrap()
+        );
+        pending.untracked = u32::MAX;
+        assert_eq!(pending.total(), u32::MAX);
+    }
+
+    #[test]
+    fn lagged_or_preview_off_pushes_carry_no_threads() {
+        let mut pending = Pending::new(String::new());
+        pending.add(&arrival(1, 1, Some(5), 1));
+        assert_eq!(pending.payload(false).threads, None);
+        assert_eq!(pending.payload(false).unlisted, None);
+        pending.lagged = true;
+        assert_eq!(pending.payload(true), payload::unknown_new_mail());
     }
 }

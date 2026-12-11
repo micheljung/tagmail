@@ -149,6 +149,7 @@ export type * from './PushReminderDto';
 export type * from './PushSubscribeDto';
 export type * from './PushSubscriptionDto';
 export type * from './PushSubscriptionPatchDto';
+export type * from './PushThreadDto';
 export type * from './RecurrenceDto';
 export type * from './ReminderDto';
 export type * from './ReminderSettingsDto';

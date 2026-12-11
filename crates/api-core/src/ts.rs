@@ -212,6 +212,7 @@ pub fn bindings() -> Result<BTreeMap<String, String>, ExportError> {
     file::<PushSubscribeDto>(&cfg, &mut files)?;
     file::<PushSubscriptionDto>(&cfg, &mut files)?;
     file::<PushSubscriptionPatchDto>(&cfg, &mut files)?;
+    file::<PushThreadDto>(&cfg, &mut files)?;
     file::<ContactDto>(&cfg, &mut files)?;
     file::<ContactFieldDto>(&cfg, &mut files)?;
     file::<ContactImportDto>(&cfg, &mut files)?;
