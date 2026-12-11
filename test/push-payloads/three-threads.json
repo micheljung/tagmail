@@ -1,0 +1,34 @@
+{
+  "v": 1,
+  "kind": "newMail",
+  "accountId": 1,
+  "count": 3,
+  "threadId": 103,
+  "from": "Carol",
+  "subject": "Re: Plans",
+  "url": "/inbox",
+  "threads": [
+    {
+      "threadId": 103,
+      "messageId": 3003,
+      "accountId": 1,
+      "from": "Carol",
+      "subject": "Re: Plans"
+    },
+    {
+      "threadId": 102,
+      "messageId": 2002,
+      "accountId": 1,
+      "from": "Bob",
+      "subject": "Invoice"
+    },
+    {
+      "threadId": 101,
+      "messageId": 1001,
+      "accountId": 1,
+      "from": "Alice",
+      "subject": "Lunch?"
+    }
+  ],
+  "unlisted": 0
+}

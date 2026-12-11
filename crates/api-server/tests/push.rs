@@ -364,7 +364,10 @@ async fn new_mail_is_pushed_encrypted_and_signed() {
     assert_eq!(
         browser.decrypt(&push.body),
         json!({"v": 1, "kind": "newMail", "accountId": 1, "count": 1, "threadId": 1007,
-               "from": "Alice Example", "subject": "Lunch?", "url": "/thread/1007"})
+               "from": "Alice Example", "subject": "Lunch?", "url": "/thread/1007",
+               "threads": [{"threadId": 1007, "messageId": 7, "accountId": 1,
+                            "from": "Alice Example", "subject": "Lunch?"}],
+               "unlisted": 0})
     );
     assert!(push.body.len() <= 1365, "{}", push.body.len());
     assert_eq!(
@@ -398,10 +401,53 @@ async fn a_flood_of_arrivals_becomes_one_push_per_cooldown() {
     assert_eq!(push["count"], 5);
     assert_eq!(push["from"], "Sender 4", "newest describes the batch");
     assert_eq!(push["url"], "/inbox");
+    assert_eq!(push["threads"].as_array().unwrap().len(), 4);
+    assert_eq!(push["threads"][0]["from"], "Sender 4");
+    assert_eq!(push["unlisted"], 1);
 
     server
         .feed()
         .publish_arrivals(vec![arrival(1, 9, "Late", "Hi")]);
+    mock.quiet().await;
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn one_batch_lists_each_thread_once_newest_first() {
+    let dirs = Dirs::new();
+    let server = Server::start(&dirs.config(loopback()), None).await.unwrap();
+    let c = owner(&server).await;
+    add_accounts(&server, &[1]).await;
+    let mut mock = Mock::start().await;
+    let browser = Browser::new();
+    subscribed(&c, &server, &browser.subscription(&mock.endpoint("a"))).await;
+
+    let mut again = arrival(1, 3, "Carol", "Re: Plans");
+    again.thread_id = Some(1001);
+    server.feed().publish_arrivals(vec![
+        arrival(1, 1, "Alice", "Plans"),
+        arrival(1, 2, "Bob", "Invoice"),
+        again,
+        arrival(1, 4, "Dave", "Hello"),
+    ]);
+    let push = mock.next().await;
+    assert_eq!(push.headers["topic"], "inbox-1");
+    let payload = browser.decrypt(&push.body);
+    assert_eq!(payload["count"], 4);
+    assert_eq!(payload["unlisted"], 0);
+    let threads: Vec<(i64, i64)> = payload["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            (
+                t["threadId"].as_i64().unwrap(),
+                t["messageId"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(threads, [(1004, 4), (1001, 3), (1002, 2)]);
+    assert_eq!(payload["threads"][1]["from"], "Carol");
     mock.quiet().await;
     server.shutdown().await.unwrap();
 }

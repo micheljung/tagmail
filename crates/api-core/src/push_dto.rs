@@ -106,7 +106,7 @@ pub enum PushKindDto {
 }
 
 /// The plaintext of a push before RFC 8291 encryption. Without preview,
-/// `from`, `subject` and `threadId` are absent.
+/// `from`, `subject`, `threadId`, `threads` and `unlisted` are absent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(optional_fields)]
@@ -133,6 +133,31 @@ pub struct PushPayloadDto {
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reminder: Option<PushReminderDto>,
+    /// New mail: the newest arrival of each listed thread, newest first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads: Option<Vec<PushThreadDto>>,
+    /// New mail: threads (and arrivals without a thread) this push stands
+    /// for that `threads` does not list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unlisted: Option<u32>,
+}
+
+/// One thread of a new-mail push, described by its newest arrival.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields)]
+pub struct PushThreadDto {
+    #[ts(optional = false)]
+    pub thread_id: i64,
+    #[ts(optional = false)]
+    pub message_id: i64,
+    #[ts(optional = false)]
+    pub account_id: i64,
+    /// Display name, else address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
 }
 
 /// A due calendar reminder; `tag` is its alarm key, to dismiss it with.
@@ -248,9 +273,20 @@ mod tests {
                 subject: Some("Lunch?".into()),
                 url: "/thread/4711".into(),
                 reminder: None,
+                threads: Some(vec![PushThreadDto {
+                    thread_id: 4711,
+                    message_id: 9,
+                    account_id: 1,
+                    from: Some("Alice Example".into()),
+                    subject: None,
+                }]),
+                unlisted: Some(0),
             },
             json!({"v": 1, "kind": "newMail", "accountId": 1, "count": 1, "threadId": 4711,
-                   "from": "Alice Example", "subject": "Lunch?", "url": "/thread/4711"}),
+                   "from": "Alice Example", "subject": "Lunch?", "url": "/thread/4711",
+                   "threads": [{"threadId": 4711, "messageId": 9, "accountId": 1,
+                                "from": "Alice Example"}],
+                   "unlisted": 0}),
         );
         round_trip(
             &PushPayloadDto {
@@ -263,6 +299,8 @@ mod tests {
                 subject: None,
                 url: "/settings/notifications".into(),
                 reminder: None,
+                threads: None,
+                unlisted: None,
             },
             json!({"v": 1, "kind": "test", "url": "/settings/notifications"}),
         );
