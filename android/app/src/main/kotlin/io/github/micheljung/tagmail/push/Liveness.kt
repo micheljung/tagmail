@@ -153,13 +153,17 @@ class LivenessJob : JobService() {
         fun schedule(context: Context) {
             val scheduler = context.getSystemService(JobScheduler::class.java)
             if (scheduler.getPendingJob(JOB_ID) != null) return
-            scheduler.schedule(
-                JobInfo.Builder(JOB_ID, ComponentName(context, LivenessJob::class.java))
-                    .setPeriodic(TimeUnit.DAYS.toMillis(1))
-                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                    .setPersisted(true)
-                    .build(),
-            )
+            val job = JobInfo.Builder(JOB_ID, ComponentName(context, LivenessJob::class.java))
+                .setPeriodic(TimeUnit.DAYS.toMillis(1))
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setPersisted(true)
+                .build()
+            // The daily check is a safety net: failing to schedule it must not stop notifications.
+            try {
+                scheduler.schedule(job)
+            } catch (e: RuntimeException) {
+                Log.w("Tagmail", "liveness job not scheduled ${e.javaClass.simpleName}")
+            }
         }
 
         fun cancel(context: Context) = context.getSystemService(JobScheduler::class.java).cancel(JOB_ID)
