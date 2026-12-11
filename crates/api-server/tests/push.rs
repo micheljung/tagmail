@@ -521,6 +521,85 @@ async fn gone_subscriptions_are_deleted() {
 }
 
 #[tokio::test]
+async fn no_registered_subscriber_is_not_a_failure() {
+    let dirs = Dirs::new();
+    let server = Server::start(&dirs.config(loopback()), None).await.unwrap();
+    let c = owner(&server).await;
+    add_accounts(&server, &[1]).await;
+    let mut mock = Mock::start().await;
+    subscribed(
+        &c,
+        &server,
+        &Browser::new().subscription(&mock.endpoint("a")),
+    )
+    .await;
+    server
+        .store()
+        .config()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE push_subscription SET failures = ?1",
+                [MAX_FAILURES - 1],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    mock.status.store(507, Ordering::SeqCst);
+    server
+        .feed()
+        .publish_arrivals(vec![arrival(1, 1, "Alice", "Hi")]);
+    mock.next().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        column(&server, "SELECT failures FROM push_subscription").await,
+        [MAX_FAILURES - 1],
+        "507 neither counts nor deletes, one more failure would have"
+    );
+    assert_eq!(subscriptions(&c, &server).await.len(), 1);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_500_still_counts_toward_the_failure_budget() {
+    let dirs = Dirs::new();
+    let server = Server::start(&dirs.config(loopback()), None).await.unwrap();
+    let c = owner(&server).await;
+    add_accounts(&server, &[1]).await;
+    let mut mock = Mock::start().await;
+    subscribed(
+        &c,
+        &server,
+        &Browser::new().subscription(&mock.endpoint("a")),
+    )
+    .await;
+    server
+        .store()
+        .config()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE push_subscription SET failures = ?1",
+                [MAX_FAILURES - 1],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    mock.status.store(500, Ordering::SeqCst);
+    server
+        .feed()
+        .publish_arrivals(vec![arrival(1, 1, "Alice", "Hi")]);
+    mock.next().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        subscriptions(&c, &server).await,
+        Vec::<Value>::new(),
+        "a 500 is the failure that exhausts the budget"
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn logout_deletes_the_subscription_and_stops_pushes() {
     let dirs = Dirs::new();
     let server = Server::start(&dirs.config(loopback()), None).await.unwrap();

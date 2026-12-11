@@ -55,6 +55,10 @@ enum Outcome {
     Transient,
     /// This server could not send: no fault of the subscription.
     LocalFault,
+    /// ntfy.sh's `507`: the UnifiedPush topic has no registered subscriber
+    /// (app offline, or just registered). Not a failure; a later push may
+    /// land, and ntfy answers `410` when the topic is truly dead.
+    NoSubscriber,
 }
 
 struct Sent {
@@ -542,7 +546,7 @@ impl Dispatcher {
                         }
                     })
             }
-            Outcome::LocalFault => Ok(()),
+            Outcome::LocalFault | Outcome::NoSubscriber => Ok(()),
         };
         if let Err(e) = result {
             tracing::error!(subscription = sent.id, error = %e, "recording push result");
@@ -654,6 +658,11 @@ async fn send(
         StatusCode::NOT_FOUND | StatusCode::GONE => {
             tracing::info!(subscription = id, %host, status = status.as_u16(), "push subscription gone");
             Outcome::Gone
+        }
+        StatusCode::INSUFFICIENT_STORAGE => {
+            tracing::info!(subscription = id, %host, "push dropped: no registered subscriber");
+            tracing::debug!(subscription = id, %answer, "push service answer");
+            Outcome::NoSubscriber
         }
         StatusCode::TOO_MANY_REQUESTS => {
             tracing::warn!(subscription = id, %host, retry_after = wait.as_secs(), "push service rate limit");

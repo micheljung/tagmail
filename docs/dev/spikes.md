@@ -254,7 +254,9 @@ and `ece::decrypt`s. All payloads were synthetic (`x` bytes).
   for more than 24 h. `dispatch::send` treats `507` as a 5xx, i.e.
   `Outcome::Transient`, which counts toward `MAX_FAILURES` (10) and then
   drops the subscription without a visible error. `410` maps to `Gone` and
-  deletes it, which is right.
+  deletes it, which is right. **Now handled:** `507` maps to
+  `Outcome::NoSubscriber`: the push is dropped, the row is untouched (no
+  failure, no deletion) and the host is logged at info; `410` stays `Gone`.
 - **Rate limit shape.** After six probe runs within about 10 minutes (about 25
   requests each) from one address, a publish got
   `429`, `Retry-After: 2`, body `{"code":42901,"http":429,"error":"limit reached: too many requests; …"}`.
