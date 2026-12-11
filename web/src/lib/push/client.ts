@@ -34,6 +34,11 @@ export function pushEnv(): PushEnv {
 	};
 }
 
+/** The Android app's WebView appends `TagmailAndroid/<version>` to its user agent. */
+export function inAndroidApp(userAgent: string): boolean {
+	return userAgent.includes('TagmailAndroid/');
+}
+
 /** iOS only offers Web Push to apps added to the Home Screen. */
 export function pushAvailability(env: PushEnv): PushAvailability {
 	const iosTab = /iPad|iPhone/.test(env.userAgent) || env.standalone === false;

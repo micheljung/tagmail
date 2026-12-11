@@ -4,6 +4,7 @@ import {
 	base64url,
 	disablePush,
 	enablePush,
+	inAndroidApp,
 	fetchPushApi,
 	pushAvailability,
 	PUSH_OP_TIMEOUT_MS,
@@ -162,6 +163,24 @@ describe('pushAvailability', () => {
 		['an iPhone Home Screen app', { ...env, userAgent: iphone, standalone: true }, 'ready']
 	])('%s', (_name, input, expected) => {
 		expect(pushAvailability(input)).toBe(expected);
+	});
+});
+
+describe('inAndroidApp', () => {
+	it.each([
+		[
+			'the app',
+			'Mozilla/5.0 (Linux; Android 15) Chrome/147.0 Mobile Safari/537.36 TagmailAndroid/0.1.0',
+			true
+		],
+		[
+			'Chrome on Android',
+			'Mozilla/5.0 (Linux; Android 15) Chrome/147.0 Mobile Safari/537.36',
+			false
+		],
+		['a desktop browser', 'Mozilla/5.0 (X11; Linux x86_64) Chrome/147.0', false]
+	])('%s', (_name, ua, expected) => {
+		expect(inAndroidApp(ua)).toBe(expected);
 	});
 });
 

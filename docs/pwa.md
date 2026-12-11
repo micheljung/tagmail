@@ -52,6 +52,14 @@ Notifications are sent through the push service of the browser vendor
 (Google, Apple, Mozilla). The content is end-to-end encrypted to the device;
 the push service sees only when and how large.
 
+### One push path per device
+
+Use either the installed web app or the Tagmail Android app for notifications
+on a phone, not both: each registers its own push subscription, so every mail
+would show twice. Inside the Android app, Settings → Notifications says
+"Notifications are managed by the Tagmail app"; turn browser notifications
+off in the browser instead.
+
 ### Notifications won't turn on
 
 If **Enable notifications** fails, Tagmail shows what went wrong, a short

@@ -5,6 +5,7 @@
 	import {
 		disablePush,
 		enablePush,
+		inAndroidApp,
 		pushAvailability,
 		pushEnv,
 		syncPush,
@@ -31,6 +32,7 @@
 	import { onMount } from 'svelte';
 
 	let availability = $state<PushAvailability | null>(null);
+	let inApp = $state(false);
 	let manager: PushManager | null = null;
 	let mine = $state<PushSubscriptionDto | null>(null);
 	let others = $state<PushSubscriptionDto[]>([]);
@@ -97,6 +99,11 @@
 		void loadZone().catch(() => undefined);
 		if (isDesktop()) {
 			availability = 'unsupported';
+			return;
+		}
+		if (inAndroidApp(pushEnv().userAgent)) {
+			inApp = true;
+			await refresh();
 			return;
 		}
 		availability = pushAvailability(pushEnv());
@@ -240,7 +247,9 @@
 
 	<section aria-labelledby="device-title">
 		<h2 id="device-title">This device</h2>
-		{#if availability === null}
+		{#if inApp}
+			<p class="muted" data-push-state="app">Notifications are managed by the Tagmail app.</p>
+		{:else if availability === null}
 			<p class="muted">Loading…</p>
 		{:else if availability === 'unsupported'}
 			<p class="muted" data-push-state="unsupported">Not supported in this browser</p>
