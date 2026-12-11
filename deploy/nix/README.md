@@ -89,6 +89,7 @@ All options are under `services.tagmail`.
 | `dataDir` | string | `"/var/lib/tagmail"` | `config.db`, `cache.db`, uploads and outbox. Below `/var/lib` it is a systemd `StateDirectory`, elsewhere it is created with tmpfiles (mode 0700) |
 | `masterKeyFile` | string | required | Master key file, see [Master key](#master-key) |
 | `trustedProxies` | list of strings | `[ ]` | Proxy addresses or CIDR ranges whose `X-Forwarded-For` is used for login rate limits |
+| `androidAppLinks` | list of strings | `[ ]` | Android apps allowed to open this origin's links, as `<package>:<SHA-256 signing-certificate fingerprint>`; served in `/.well-known/assetlinks.json` (404 when empty) |
 | `extraArgs` | list of strings | `[ ]` | More `tagmail-server` arguments (`tagmail-server --help`), e.g. `[ "--poll-interval" "60" ]` |
 | `openFirewall` | bool | `false` | Open `listen.port` in the firewall. Not needed behind a local reverse proxy |
 

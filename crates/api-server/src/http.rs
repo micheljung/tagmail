@@ -32,7 +32,7 @@ use crate::push::{self, Push};
 use crate::ratelimit::RateLimiter;
 use crate::replica::Replica;
 use crate::web::WebDir;
-use crate::{pairing, replica, upload, webauthn};
+use crate::{app_links, pairing, replica, upload, webauthn};
 use tagmail_api_core::sqlite_store::SqliteStore;
 
 /// Request bodies are small JSON documents, except drafts
@@ -66,6 +66,8 @@ pub struct AppState {
     pub registry: Option<Arc<dyn AccountRegistry>>,
     /// Google sign-in: configured with a client and `--public-origin`.
     pub google: Option<Arc<GoogleTokens>>,
+    /// `/.well-known/assetlinks.json`, when `--android-app-link` is set.
+    pub asset_links: Option<Arc<str>>,
 }
 
 /// Declares the routes axum serves itself as [`SERVER_ROUTES`] and builds
@@ -160,15 +162,19 @@ fn from_http_method(method: &HttpMethod) -> Method {
 }
 
 pub fn router(state: AppState) -> Router {
-    server_routes(Router::new().route("/healthz", get(|| async { "ok" })))
-        .fallback(dispatch)
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth::middleware,
-        ))
-        .layer(middleware::map_response(no_referrer))
-        .layer(DefaultBodyLimit::max(MAX_BODY))
-        .with_state(state)
+    server_routes(
+        Router::new()
+            .route("/healthz", get(|| async { "ok" }))
+            .route(app_links::PATH, get(app_links::serve)),
+    )
+    .fallback(dispatch)
+    .layer(middleware::from_fn_with_state(
+        state.clone(),
+        auth::middleware,
+    ))
+    .layer(middleware::map_response(no_referrer))
+    .layer(DefaultBodyLimit::max(MAX_BODY))
+    .with_state(state)
 }
 
 async fn no_referrer(mut resp: HttpResponse) -> HttpResponse {

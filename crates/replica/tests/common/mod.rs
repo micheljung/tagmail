@@ -52,6 +52,7 @@ impl Fixture {
             web_dir: None,
             push: Default::default(),
             render_author_css: false,
+            android_app_links: Vec::new(),
         };
         let engine = tagmail_engine::EngineConfig {
             draft_debounce: Duration::from_secs(3600),

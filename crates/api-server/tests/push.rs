@@ -63,6 +63,7 @@ impl Dirs {
             web_dir: None,
             push,
             render_author_css: false,
+            android_app_links: Vec::new(),
         }
     }
 }

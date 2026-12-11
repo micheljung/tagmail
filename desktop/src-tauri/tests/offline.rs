@@ -197,6 +197,7 @@ impl Stack {
             web_dir: None,
             push: Default::default(),
             render_author_css: false,
+            android_app_links: Vec::new(),
         }
     }
 

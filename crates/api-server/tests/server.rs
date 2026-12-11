@@ -37,6 +37,7 @@ impl Dirs {
             web_dir: None,
             push: Default::default(),
             render_author_css: false,
+            android_app_links: Vec::new(),
         }
     }
 
@@ -1404,6 +1405,56 @@ async fn carddav_routes_need_the_contacts_feature() {
     let resp = client
         .post(url(&server, "/api/contacts"))
         .json(&json!({ "given": "Ada" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn asset_links_are_public_and_only_served_when_configured() {
+    let dirs = Dirs::new();
+    let print = ["ab"; 32].join(":");
+    let mut config = dirs.config(&dirs.key());
+    config.android_app_links = vec![
+        format!("io.github.micheljung.tagmail:{print}")
+            .parse()
+            .unwrap(),
+    ];
+    let server = Server::start(&config, None).await.unwrap();
+    let c = reqwest::Client::new();
+    let resp = c
+        .get(url(&server, "/.well-known/assetlinks.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-type"], "application/json");
+    assert_eq!(resp.headers()["cache-control"], "max-age=3600");
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body,
+        json!([{"relation": ["delegate_permission/common.handle_all_urls"],
+                "target": {"namespace": "android_app",
+                           "package_name": "io.github.micheljung.tagmail",
+                           "sha256_cert_fingerprints": [print.to_uppercase()]}}])
+    );
+    let head = c
+        .head(url(&server, "/.well-known/assetlinks.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.headers()["content-type"], "application/json");
+    server.shutdown().await.unwrap();
+
+    let dirs = Dirs::new();
+    let server = Server::start(&dirs.config(&dirs.key()), None)
+        .await
+        .unwrap();
+    let resp = c
+        .get(url(&server, "/.well-known/assetlinks.json"))
         .send()
         .await
         .unwrap();
