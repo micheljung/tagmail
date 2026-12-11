@@ -181,7 +181,7 @@ class MainActivity : ComponentActivity() {
             Intent.ACTION_VIEW, Intent.ACTION_SENDTO -> when (Links.classify(data, origin)) {
                 Link.InApp -> data
                 Link.Mailto -> Links.mailtoUrl(origin, data)
-                Link.External, Link.Blocked -> null
+                Link.External, Link.Settings, Link.Blocked -> null
             }
             else -> null
         }
@@ -228,6 +228,10 @@ class MainActivity : ComponentActivity() {
             webView.loadUrl(Links.mailtoUrl(origin, url))
             true
         }
+        Link.Settings -> {
+            startActivity(Intent(this, SettingsActivity::class.java))
+            true
+        }
         Link.Blocked -> true
     }
 
@@ -246,7 +250,7 @@ class MainActivity : ComponentActivity() {
         when (Links.classify(url, origin)) {
             Link.InApp -> Unit
             Link.External -> return openExternally(url.toUri())
-            Link.Mailto, Link.Blocked -> return
+            Link.Mailto, Link.Settings, Link.Blocked -> return
         }
         if (Build.VERSION.SDK_INT < 29 &&
             checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED

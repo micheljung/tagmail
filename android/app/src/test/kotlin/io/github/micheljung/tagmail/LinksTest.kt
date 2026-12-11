@@ -39,6 +39,13 @@ class LinksTest {
     }
 
     @Test
+    fun appSettingsLinkOpensNativeSettings() {
+        check(Link.Settings, "tagmail-app://notifications")
+        check(Link.Blocked, "tagmail-app://other")
+        check(Link.Blocked, "tagmail-app:notifications")
+    }
+
+    @Test
     fun dangerousSchemesAreBlocked() {
         check(Link.Blocked, "intent://scan/#Intent;scheme=zxing;package=x;end")
         check(Link.Blocked, "javascript:alert(1)")

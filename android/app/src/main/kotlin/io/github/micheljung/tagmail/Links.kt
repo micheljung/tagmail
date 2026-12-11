@@ -15,6 +15,9 @@ enum class Link {
     /** `mailto:`: opens compose in the app. */
     Mailto,
 
+    /** `tagmail-app://notifications`, a link from the web UI: opens the native notification settings. */
+    Settings,
+
     /** Anything else (`intent:`, `javascript:`, `file:`, unparsable): dropped. */
     Blocked,
 }
@@ -26,6 +29,7 @@ object Links {
         val base = parse(origin) ?: return Link.Blocked
         return when (uri.scheme?.lowercase()) {
             "mailto" -> Link.Mailto
+            "tagmail-app" -> if (uri.host.equals("notifications", ignoreCase = true)) Link.Settings else Link.Blocked
             "https", "http" -> if (sameOrigin(uri, base)) Link.InApp else if (uri.host.isNullOrEmpty()) Link.Blocked else Link.External
             else -> Link.Blocked
         }
