@@ -9,7 +9,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import com.sun.net.httpserver.HttpServer
 import java.io.IOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 import java.net.URL
 
@@ -61,12 +64,49 @@ class ApiTest {
     fun otherStatusesAndIoFail() {
         val (_, a) = api { RawResponse(500, "") }
         assertEquals(ApiResult.Failed(status = 500), a.request(Method.GET, "/api/ops/x"))
-        val (_, r) = api { RawResponse(302, "") }
-        assertEquals(ApiResult.Failed(status = 302), r.request(Method.GET, "/api/ops/x"))
         val (_, b) = api { throw SocketTimeoutException("timeout") }
         assertEquals(ApiResult.Failed(io = "SocketTimeoutException"), b.request(Method.GET, "/api/ops/x"))
         val (_, c) = api { throw IOException("x") }
         assertEquals("io:IOException", c.request(Method.GET, "/x").describe())
+    }
+
+    @Test
+    fun redirectsAreAGateNeverSuccess() {
+        for (status in listOf(301, 302, 303, 307, 308)) {
+            val (rec, a) = api { RawResponse(status, "") }
+            val r = a.request(Method.GET, "/api/push/subscriptions")
+            assertEquals(ApiResult.Gate(status), r)
+            assertFalse(r is ApiResult.Ok)
+            assertEquals(1, rec.calls.size)
+        }
+        assertEquals("gate:302", ApiResult.Gate(302).describe())
+    }
+
+    /** The real transport hands a 302 back instead of following it to the SSO host. */
+    @Test
+    fun httpTransportDoesNotFollowRedirects() {
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0)
+        var followed = false
+        server.createContext("/api/push/subscriptions") { ex ->
+            ex.responseHeaders.add("Location", "http://127.0.0.1:${server.address.port}/sso")
+            ex.sendResponseHeaders(302, -1)
+            ex.close()
+        }
+        server.createContext("/sso") { ex ->
+            followed = true
+            ex.sendResponseHeaders(200, -1)
+            ex.close()
+        }
+        server.start()
+        try {
+            val url = URL("http://127.0.0.1:${server.address.port}/api/push/subscriptions")
+            val raw = HttpTransport.execute(url, Method.GET, emptyMap(), null)
+            assertEquals(302, raw.status)
+            assertFalse(followed)
+            assertEquals(ApiResult.Gate(302), Api.map(raw))
+        } finally {
+            server.stop(0)
+        }
     }
 
     @Test

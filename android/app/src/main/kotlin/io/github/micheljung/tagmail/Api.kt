@@ -27,6 +27,12 @@ sealed interface ApiResult {
     /** 401: the session is gone or expired. */
     data object SignedOut : ApiResult
 
+    /**
+     * 3xx: redirected, typically to an SSO gate in front of `/api` (oauth2-proxy) whose
+     * session ran out. Never followed; the user has to open the app and sign in.
+     */
+    data class Gate(val status: Int) : ApiResult
+
     /** 403 with the server's error code (`csrf`, `session_only`, ...): a bug, never a sign-in prompt. */
     data class Forbidden(val code: String) : ApiResult
 
@@ -38,6 +44,7 @@ sealed interface ApiResult {
 fun ApiResult.describe(): String = when (this) {
     is ApiResult.Ok -> status.toString()
     ApiResult.SignedOut -> "401"
+    is ApiResult.Gate -> "gate:$status"
     is ApiResult.Forbidden -> "403:$code"
     is ApiResult.Failed -> status?.toString() ?: "io:$io"
 }
@@ -109,7 +116,7 @@ fun interface Transport {
 
 data class RawResponse(val status: Int, val body: String)
 
-/** [Transport] over `HttpURLConnection`: no redirects, fixed timeouts. */
+/** [Transport] over `HttpURLConnection`: never follows redirects (see [ApiResult.Gate]), fixed timeouts. */
 object HttpTransport : Transport {
     override fun execute(url: URL, method: Method, headers: Map<String, String>, body: ByteArray?): RawResponse {
         val conn = url.openConnection() as HttpURLConnection
@@ -202,6 +209,7 @@ class Api(
 
         fun map(response: RawResponse): ApiResult = when (response.status) {
             in 200..299 -> ApiResult.Ok(response.status, response.body)
+            in 300..399 -> ApiResult.Gate(response.status)
             401 -> ApiResult.SignedOut
             403 -> ApiResult.Forbidden(
                 parseObject(response.body)?.optString("error")?.takeIf { it.isNotEmpty() } ?: "forbidden",
