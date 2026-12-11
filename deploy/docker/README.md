@@ -89,6 +89,24 @@ docker run -d --name tagmail --network tagmail -p 127.0.0.1:7878:7878 \
   --public-origin https://mail.example.com --trusted-proxy 172.30.78.1
 ```
 
+## Android app links
+
+To let the Android app open links to your origin (App Links), name it with
+its package and the SHA-256 fingerprint of its signing certificate, either
+as an argument or in the environment:
+
+```yaml
+    environment:
+      TAGMAIL_ANDROID_APP_LINKS: "io.github.micheljung.tagmail:14:6D:E9:…:44:E5"
+```
+
+`--android-app-link <package>:<fingerprint>` is the same as an argument;
+both take several entries (repeat the argument, or separate entries with
+commas). The fingerprint is 32 colon-separated hex bytes in either case
+(`keytool -list -v` prints it). The server refuses to start on a malformed
+entry and serves them at `/.well-known/assetlinks.json`, which is 404
+without any.
+
 ## Upgrade
 
 Change the version in `compose.yml`'s `image:`, then:

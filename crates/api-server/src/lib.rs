@@ -1,6 +1,7 @@
 //! `tagmail-server`: HTTP API, SSE push channel, owner authentication and
 //! credential storage over the engine's databases, plus the built SPA.
 
+pub mod app_links;
 pub mod auth;
 pub mod autoconfig;
 pub mod credentials;
@@ -38,6 +39,7 @@ use tokio::task::JoinHandle;
 
 use tagmail_store::MasterKey;
 
+use crate::app_links::AppLink;
 use crate::auth::{Auth, AuthConfig};
 use crate::autoconfig::Discovery;
 use crate::credentials::{KeyWarning, load_master_key};
@@ -76,6 +78,9 @@ pub struct Config {
     /// Keep sanitized author `<style>` sheets and `class` attributes in
     /// rendered messages (B1; off until the security review passes).
     pub render_author_css: bool,
+    /// Android apps allowed to open this origin's links
+    /// (`/.well-known/assetlinks.json`); none serves a 404.
+    pub android_app_links: Vec<AppLink>,
 }
 
 pub struct Server {
@@ -241,6 +246,7 @@ impl Server {
             discovery: Arc::new(Discovery::new(tls)),
             registry,
             google,
+            asset_links: app_links::document(&config.android_app_links).map(Arc::from),
         };
         let mut stopped = shutdown;
         let task = tokio::spawn(async move {

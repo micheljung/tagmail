@@ -88,6 +88,19 @@ in
       '';
     };
 
+    androidAppLinks = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      example = [
+        "io.github.micheljung.tagmail:14:6D:E9:83:C5:73:06:50:D8:EE:B9:95:2F:34:FC:64:16:A0:83:42:E6:1D:BE:A8:8A:04:96:B2:3F:CF:44:E5"
+      ];
+      description = ''
+        Android apps allowed to open this origin's links, as
+        `<package>:<SHA-256 fingerprint of the signing certificate>`; served
+        in `/.well-known/assetlinks.json` (404 when empty).
+      '';
+    };
+
     extraArgs = mkOption {
       type = types.listOf types.str;
       default = [ ];
@@ -162,6 +175,10 @@ in
             "--trusted-proxy"
             p
           ]) cfg.trustedProxies
+          ++ lib.concatMap (l: [
+            "--android-app-link"
+            l
+          ]) cfg.androidAppLinks
           ++ cfg.extraArgs
         );
         # Found by the server as $CREDENTIALS_DIRECTORY/master.key

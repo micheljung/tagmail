@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 use ipnet::IpNet;
+use tagmail_api_server::app_links::{self, AppLink};
 use tagmail_api_server::auth::{AuthConfig, parse_origin, parse_proxy};
 use tagmail_api_server::credentials::{self, KEY_FILE_ENV};
 use tagmail_api_server::oauth::{CLIENT_SECRET_ENV, GoogleOAuthConfig};
@@ -91,6 +92,12 @@ struct Cli {
     /// File holding the Google OAuth client secret
     #[arg(long, env = "TAGMAIL_GOOGLE_CLIENT_SECRET_FILE")]
     google_client_secret_file: Option<PathBuf>,
+    /// Android app allowed to open this origin's links, as
+    /// <package>:<SHA-256 fingerprint of its signing certificate>
+    /// (32 colon-separated hex bytes); served in
+    /// /.well-known/assetlinks.json. Repeatable or comma-separated
+    #[arg(long = "android-app-link", env = app_links::ENV, value_delimiter = ',', value_parser = parse_app_link)]
+    android_app_links: Vec<Option<AppLink>>,
     #[arg(long, value_enum, default_value_t = LogFormat::Text)]
     log_format: LogFormat,
 }
@@ -103,6 +110,16 @@ fn parse_bool_or_empty(value: &str) -> Result<bool, String> {
         "false" => Ok(false),
         other => Err(format!("invalid value '{other}': expected true or false")),
     }
+}
+
+/// Empty items (`TAGMAIL_ANDROID_APP_LINKS=` from a compose file or unit)
+/// are skipped instead of failing startup.
+fn parse_app_link(value: &str) -> Result<Option<AppLink>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    value.parse().map(Some)
 }
 
 const DEFAULT_WORKER_THREADS: u64 = 2;
@@ -177,6 +194,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         web_dir: cli.web_dir.or_else(default_web_dir),
         push: Default::default(),
         render_author_css: cli.render_author_css,
+        android_app_links: cli.android_app_links.into_iter().flatten().collect(),
     };
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
