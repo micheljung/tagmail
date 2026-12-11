@@ -259,6 +259,14 @@ mod tests {
         assert_eq!(short.len(), long.len(), "subject length leaks");
     }
 
+    /// UnifiedPush distributors cap a message at 4096 bytes.
+    #[test]
+    fn the_largest_message_fits_unified_push() {
+        let ua_public = SecretKey::generate().public_key().to_sec1_bytes();
+        let body = encrypt(&ua_public, &[0; AUTH_LEN], &[b'x'; MAX_PLAINTEXT]).unwrap();
+        assert!(body.len() <= 4096, "{}", body.len());
+    }
+
     #[test]
     fn oversized_plaintext_and_bad_keys_are_refused() {
         let ua_public = SecretKey::generate().public_key().to_sec1_bytes();
