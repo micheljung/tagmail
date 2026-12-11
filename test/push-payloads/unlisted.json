@@ -1,0 +1,41 @@
+{
+  "v": 1,
+  "kind": "newMail",
+  "accountId": 1,
+  "count": 8,
+  "threadId": 204,
+  "from": "Sender4",
+  "subject": "Update",
+  "url": "/inbox",
+  "threads": [
+    {
+      "threadId": 204,
+      "messageId": 5004,
+      "accountId": 1,
+      "from": "Sender4",
+      "subject": "Update"
+    },
+    {
+      "threadId": 203,
+      "messageId": 5003,
+      "accountId": 1,
+      "from": "Sender3",
+      "subject": "Update"
+    },
+    {
+      "threadId": 202,
+      "messageId": 5002,
+      "accountId": 1,
+      "from": "Sender2",
+      "subject": "Update"
+    },
+    {
+      "threadId": 201,
+      "messageId": 5001,
+      "accountId": 1,
+      "from": "Sender1",
+      "subject": "Update"
+    }
+  ],
+  "unlisted": 3
+}
