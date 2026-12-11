@@ -34,6 +34,8 @@ android {
     sourceSets {
         // The versionCode rule lives in buildSrc; its JVM test runs with the app's tests.
         getByName("test").kotlin.directories.add("../buildSrc/src/main/kotlin")
+        // The golden push payloads of Step 1: the Kotlin tests parse the files the Rust test pins.
+        getByName("test").resources.directories.add("../../test/push-payloads")
     }
 
     testOptions {
@@ -50,6 +52,7 @@ dependencies {
     implementation(libs.androidx.core)
     implementation(libs.androidx.activity)
     implementation(libs.androidx.webkit)
+    implementation(libs.unifiedpush.connector)
 
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)

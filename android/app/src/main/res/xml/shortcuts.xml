@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Long-press the launcher icon: the native notification settings. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_stat_tagmail"
+        android:shortcutId="notifications"
+        android:shortcutShortLabel="@string/settings_title">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetClass="io.github.micheljung.tagmail.SettingsActivity"
+            android:targetPackage="io.github.micheljung.tagmail" />
+    </shortcut>
+</shortcuts>

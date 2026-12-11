@@ -6,12 +6,14 @@ androidx-activity = "1.13.0"
 androidx-webkit = "1.18.0"
 junit = "4.13.2"
 robolectric = "4.18.1"
+unifiedpush = "3.3.6"
 
 [libraries]
 androidx-core = { module = "androidx.core:core-ktx", version.ref = "androidx-core" }
 androidx-activity = { module = "androidx.activity:activity-ktx", version.ref = "androidx-activity" }
 androidx-webkit = { module = "androidx.webkit:webkit", version.ref = "androidx-webkit" }
 junit = { module = "junit:junit", version.ref = "junit" }
+unifiedpush-connector = { module = "org.unifiedpush.android:connector", version.ref = "unifiedpush" }
 robolectric = { module = "org.robolectric:robolectric", version.ref = "robolectric" }
 
 [plugins]

@@ -4,4 +4,23 @@
     <string name="no_browser">No app can open this link.</string>
     <string name="downloading">Downloading %1$s</string>
     <string name="download_retry">Storage allowed. Tap the download again.</string>
+    <string name="channel_mail">New mail</string>
+    <string name="channel_status">Sign-in and errors</string>
+    <string name="sign_in_title">Sign in to Tagmail</string>
+    <string name="sign_in_text">Open Tagmail and sign in to keep notifications and their actions working.</string>
+    <string name="duplicate_title">Mail notifications twice</string>
+    <string name="duplicate_text">Browser notifications are also on for an Android browser. Turn them off there, or every mail shows twice.</string>
+    <string name="settings_title">Notifications</string>
+    <string name="settings_notifications">New mail notifications</string>
+    <string name="settings_status">Last push received: %1$s\nLast error: %2$s</string>
+    <string name="settings_never">never</string>
+    <string name="settings_none">none</string>
+    <string name="settings_registering">Registering with the push distributor…</string>
+    <string name="settings_failed">Couldn\'t turn notifications on (%1$s).</string>
+    <string name="settings_permission_denied">Notifications are not allowed. Allow them in the system settings.</string>
+    <string name="settings_no_distributor">No UnifiedPush distributor. Install ntfy, then try again.</string>
+    <string name="preview_title">Show sender and subject?</string>
+    <string name="preview_text">Notifications can show who wrote and the subject. They are hidden on the lock screen either way.</string>
+    <string name="preview_show">Show</string>
+    <string name="preview_hide">Hide</string>
 </resources>
