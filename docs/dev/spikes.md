@@ -10,6 +10,7 @@ of magnitude.
 | 2 | 100k-row conversation list | **Go:** Svelte 5 + in-house virtualizer; `@tanstack/svelte-virtual` rejected |
 | 3 | OpenSSL | **Go:** OpenSSL-free, musl static; enforced in `deny.toml` |
 | 4 | Replica + transport (M1) | **Go on WebKitGTK:** one `app://localhost` origin for SPA and `/api/*`, events via `emit`; WKWebView and WebView2 not run yet |
+| 5 | ntfy.sh as UnifiedPush distributor (Android app) | **Passes Web Push through unchanged** (headers accepted, body base64, decrypts); `topic` does not collapse; `507` without a registered subscriber |
 
 ## 1. IMAP library
 
@@ -189,3 +190,82 @@ origin, all traffic through Rust, events via `emit`, intents deduped by
 fallback is to serve the SPA from Tauri's built-in `tauri://` asset protocol
 and `/api/*` through `invoke`. The render iframe would then need a `<meta>`
 CSP instead of a header.
+
+## 5. ntfy.sh as a UnifiedPush distributor
+
+Probe for the Android app (step 0b of the Android wrapper plan), run
+2026-12-11 against `https://ntfy.sh` from the development machine:
+`crates/api-server/tests/push_ntfy.rs`, ignored by default:
+
+```sh
+NTFY_URL=https://ntfy.sh cargo test -p tagmail-api-server --test push_ntfy -- --ignored --nocapture
+```
+
+**Setup:** each variant uses a fresh random topic `up` + 12 characters (the
+shape distributors use) and a browser-like P-256 key pair with a 16-byte
+auth secret. It holds a streaming subscription (`GET /<topic>/json`) open,
+as the ntfy app does, waits `NTFY_SETTLE_SECS` (default 10), then POSTs a
+**maximum-size** message (`ece::encrypt` of `MAX_PLAINTEXT` = 3000 bytes,
+3174 bytes of ciphertext) to `/<topic>?up=1` with exactly the headers of
+`dispatch::send`: `ttl: 43200`, `urgency: normal`,
+`Content-Encoding: aes128gcm`, `Content-Type: application/octet-stream`, a
+real `Authorization: vapid t=…, k=…` from `VapidKey::generate()`,
+`topic: inbox-1`, user agent `Tagmail-Push`. It reads what the stream
+delivers and what a later `?poll=1` returns from the cache, base64-decodes
+and `ece::decrypt`s. All payloads were synthetic (`x` bytes).
+
+**Result with a 10 s settle (2 runs, identical):**
+
+| Variant | POST status | Delivered (stream / cache) | Encoding | Attachment | Size sent / received | Decrypts |
+|---|---|---|---|---|---|---|
+| exact dispatch headers | 200 | 1 / 1 | `base64` | no | 3174 / 3174 | yes |
+| without `Authorization` | 200 | 1 / 1 | `base64` | no | 3174 / 3174 | yes |
+| without `topic` | 200 | 1 / 1 | `base64` | no | 3174 / 3174 | yes |
+| without `?up=1` | 200 | 1 / 1 | `base64` | no | 3174 / 3174 | yes |
+| no subscriber at all | 507 `{"code":50701,…,"error":"cannot publish to UnifiedPush topic without previously active subscriber"}` | 0 / 0 | – | – | – | – |
+| `topic` collapse: 2 messages, same `topic` | 200; 200 | **2 / 2** | `base64` | no | 3174 / 3174 | yes |
+| publisher on another ntfy.sh address than the subscriber | 200 | 1 / 1 | `base64` | no | 3174 / 3174 | yes |
+
+**Findings**
+
+- **Headers and body pass.** ntfy accepts `Authorization: vapid …` on an
+  `up*` topic (no 401/403) and ignores the `topic`, `ttl` and `urgency`
+  headers. The binary body arrives as a `message` with `encoding: base64`,
+  never as an attachment, byte for byte (3174 bytes, decrypts). `?up=1` is
+  not needed on `up*` topics, but the endpoint keeps it and it does no harm.
+- **No topic collapse.** Two messages with the same `topic` both reach the
+  stream and the cache; ntfy has no Web Push replace-by-topic. Each push
+  carries a newest-first thread list, so a later one supersedes an earlier
+  one on the device anyway.
+- **`507` without a registered subscriber.** ntfy.sh runs
+  subscriber-based rate limiting: a push to an `up*` topic is charged to the
+  topic's "rate visitor", the first subscriber, and without one it answers
+  `507 Insufficient Storage`, code `50701`, no `Retry-After`. The ntfy docs
+  (ntfy.sh/docs/config, "Subscriber-based rate limiting") say the rate
+  visitor stays registered while the stream is open and for 24 h after it was
+  last seen, and that a topic without a subscriber for 4 days answers
+  `410 Gone` (code `41002`). ntfy.sh is a cluster behind several addresses:
+  with **no settle** after subscribing, about half the POSTs got `507` even
+  while the stream was open (also with subscriber and publisher pinned to the
+  same address), with a 2 s settle some still did, with 10 s none did. So the
+  registration takes a few seconds to reach every node. For Tagmail this
+  matters in two cases: a push in the first seconds after the app registers
+  (e.g. a test push right away), and a phone whose ntfy app has been offline
+  for more than 24 h. `dispatch::send` treats `507` as a 5xx, i.e.
+  `Outcome::Transient`, which counts toward `MAX_FAILURES` (10) and then
+  drops the subscription without a visible error. `410` maps to `Gone` and
+  deletes it, which is right.
+- **Rate limit shape.** After six probe runs within about 10 minutes (about 25
+  requests each) from one address, a publish got
+  `429`, `Retry-After: 2`, body `{"code":42901,"http":429,"error":"limit reached: too many requests; …"}`.
+  A header rejection would be a `4xx` with its own `code` (none seen), so the
+  JSON `code` tells them apart in the logs; `dispatch.rs` logs only the
+  status at `warn` and the body at `debug`. ntfy.sh documents a request
+  bucket of 60 with one refill per 5 s per visitor; with subscriber-based
+  rate limiting, `up*` messages count against the subscriber's visitor.
+- The `Strict` endpoint policy accepts `https://ntfy.sh/up…?up=1` and keeps
+  the query string (unchanged, see `outbound.rs`).
+
+**Not verified:** a self-hosted ntfy, the ntfy Android app as subscriber
+(the probe uses the JSON stream it also uses), and how long a registration
+survives an app that keeps a stream open but sits behind a NAT that drops it.
