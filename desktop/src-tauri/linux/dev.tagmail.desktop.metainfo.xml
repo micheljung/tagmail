@@ -54,6 +54,11 @@
   </recommends>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.8.5" date="2026-12-12">
+      <description>
+        <p>New-mail push notifications list each thread with its newest arrival, and ntfy.sh is probed as a UnifiedPush distributor.</p>
+      </description>
+    </release>
     <release version="0.8.4" date="2026-12-10">
       <description>
         <p>Shows the unread thread count next to each inbox and folder.</p>
