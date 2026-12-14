@@ -30,8 +30,8 @@ describe('ShortcutMatcher', () => {
 
 	it('maps the write shortcuts, shift variants included', () => {
 		const m = new ShortcutMatcher();
-		const keys = ['x', 'e', 'l', 'v', '#', 's', 'I', 'U', 'r', 'a', 'f', 'c'];
-		expect(keys.map((k) => m.match(key(k)))).toEqual([
+		const keys = ['x', 'e', 'l', 'v', 'd', 's', 'I', 'U', 'r', 'a', 'f', 'c'];
+		expect(keys.map((k) => m.match(key(k, k === 'd' ? { ctrlKey: true } : {})))).toEqual([
 			'select',
 			'archive',
 			'label',
@@ -46,6 +46,17 @@ describe('ShortcutMatcher', () => {
 			'compose'
 		]);
 		expect(m.match(key('i'))).toBeNull();
+	});
+
+	it('deletes on Ctrl+D only', () => {
+		const m = new ShortcutMatcher();
+		expect(m.match(key('d'))).toBeNull();
+		expect(m.match(key('#'))).toBeNull();
+		expect(m.match(key('d', { ctrlKey: true, altKey: true }))).toBeNull();
+		expect(
+			m.match(key('d', { ctrlKey: true, target: element('INPUT', { type: 'text' }) }))
+		).toBeNull();
+		expect(m.match(key('d', { ctrlKey: true }))).toBe('delete');
 	});
 
 	it('keeps g l as the label jump while a lone l labels', () => {

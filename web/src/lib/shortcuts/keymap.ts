@@ -47,7 +47,6 @@ const BINDINGS: Record<string, ShortcutAction> = {
 	e: 'archive',
 	l: 'label',
 	v: 'move',
-	'#': 'delete',
 	s: 'star',
 	I: 'markRead',
 	U: 'markUnread',
@@ -71,7 +70,7 @@ export const HELP: readonly ShortcutHelp[] = [
 	{ keys: ['e'], action: 'archive', label: 'Archive', group: 'Act' },
 	{ keys: ['l'], action: 'label', label: 'Label as…', group: 'Act' },
 	{ keys: ['v'], action: 'move', label: 'Move to…', group: 'Act' },
-	{ keys: ['#'], action: 'delete', label: 'Delete', group: 'Act' },
+	{ keys: ['Ctrl', 'd'], action: 'delete', label: 'Delete', group: 'Act' },
 	{ keys: ['s'], action: 'star', label: 'Star or unstar', group: 'Act' },
 	{ keys: ['⇧', 'i'], action: 'markRead', label: 'Mark as read', group: 'Act' },
 	{ keys: ['⇧', 'u'], action: 'markUnread', label: 'Mark as unread', group: 'Act' },
@@ -116,8 +115,8 @@ const PREFIXES = new Set(
 );
 
 /**
- * Turns key events into actions, Gmail style: single keys and `g`-prefixed
- * sequences, ignored while typing (Escape excepted) or with modifiers.
+ * Turns key events into actions, Gmail style: single keys, `g`-prefixed
+ * sequences and Ctrl+D, ignored while typing (Escape excepted) or with modifiers.
  */
 export class ShortcutMatcher {
 	#prefix: string | null = null;
@@ -133,7 +132,16 @@ export class ShortcutMatcher {
 	}
 
 	match(event: KeyLike): ShortcutAction | null {
-		if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey) {
+		if (event.isComposing) {
+			this.#prefix = null;
+			return null;
+		}
+		const ctrlOnly = event.ctrlKey && !event.metaKey && !event.altKey;
+		if (ctrlOnly && event.key.toLowerCase() === 'd' && !isEditable(event.target)) {
+			this.#prefix = null;
+			return 'delete';
+		}
+		if (event.ctrlKey || event.metaKey || event.altKey) {
 			this.#prefix = null;
 			return null;
 		}
