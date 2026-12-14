@@ -79,9 +79,7 @@ pub async fn run<B: Backend>(backend: Arc<B>, mut starts: Starts, emit: impl Emi
             continue;
         };
         let mut session =
-            match EventSession::open(store, &*source, start.since, ChangeFilter::WITH_CALENDAR)
-                .await
-            {
+            match EventSession::open(store, &*source, start.since, ChangeFilter::ALL).await {
                 Ok(Ok(session)) => session,
                 Ok(Err(OpenError::Gone)) => {
                     emit.emit(RESET, reset_payload(&gone_error()));
