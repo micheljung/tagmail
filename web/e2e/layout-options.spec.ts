@@ -263,7 +263,7 @@ test.describe('quick settings flyout', () => {
 		await list(page).focus();
 		await openFlyout(page);
 		await panel(page).getByRole('radio', { name: 'Comfortable' }).focus();
-		for (const key of ['Enter', 'e', '#', 'Shift+I', 'j']) await page.keyboard.press(key);
+		for (const key of ['Enter', 'e', 'Control+d', 'Shift+I', 'j']) await page.keyboard.press(key);
 		await expect(panel(page)).toBeVisible();
 		await expect(page).toHaveURL(/\/inbox$/);
 		await total(page, THREAD_COUNT);

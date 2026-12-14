@@ -65,13 +65,13 @@ test('s stars, Shift+U and Shift+I flip read state', async ({ page }) => {
 	await expect(toast(page, 'Marked 1 conversation as read')).toBeVisible();
 });
 
-test('x selects rows and # deletes all of them', async ({ page }) => {
+test('x selects rows and Ctrl+D deletes all of them', async ({ page }) => {
 	await page.keyboard.press('x');
 	await page.keyboard.press('j');
 	await page.keyboard.press('x');
 	await expect(page.getByText('2 selected')).toBeVisible();
 	await expect(row(page, 0).getByRole('checkbox')).toHaveAttribute('aria-checked', 'true');
-	await page.keyboard.press('#');
+	await page.keyboard.press('Control+d');
 	await expect(toast(page, 'Moved 2 conversations to Trash')).toBeVisible();
 	await total(page, 99_998);
 	await expect(row(page, 0)).toHaveId(`thread-${idAt(2)}`);
@@ -250,7 +250,7 @@ test('renaming a label keeps its conversations under the new name', async ({ pag
 });
 
 test('the mailbox route lists a folder and More reveals the special ones', async ({ page }) => {
-	await page.keyboard.press('#');
+	await page.keyboard.press('Control+d');
 	await total(page, 99_999);
 	const nav = page.getByRole('navigation');
 	await nav.getByRole('link', { name: 'Projects' }).click();
@@ -279,7 +279,7 @@ test('undo returns trashed threads from a label list to their own folders', asyn
 	await expect(view.locator('[data-loaded]').first()).toBeVisible();
 	await view.focus();
 	const first = await row(page, 0).getAttribute('id');
-	await page.keyboard.press('#');
+	await page.keyboard.press('Control+d');
 	await toast(page, 'Moved 1 conversation to Trash').getByRole('button', { name: 'Undo' }).click();
 	await expect(row(page, 0)).toHaveId(first!);
 	await page.goto('/inbox');

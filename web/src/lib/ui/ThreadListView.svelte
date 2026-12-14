@@ -48,7 +48,7 @@
 
 	const TOOLBAR: { action: ShortcutAction; icon: IconName; label: string; key: string }[] = [
 		{ action: 'archive', icon: 'archive', label: 'Archive', key: 'e' },
-		{ action: 'delete', icon: 'trash', label: 'Delete', key: '#' },
+		{ action: 'delete', icon: 'trash', label: 'Delete', key: 'Ctrl+D' },
 		{ action: 'markRead', icon: 'read', label: 'Mark as read', key: 'Shift+I' },
 		{ action: 'markUnread', icon: 'unread', label: 'Mark as unread', key: 'Shift+U' },
 		{ action: 'star', icon: 'star', label: 'Star', key: 's' },
