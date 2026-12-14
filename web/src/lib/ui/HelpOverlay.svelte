@@ -10,7 +10,7 @@
 
 	function joiner(action: string): string {
 		if (action === 'open') return 'or';
-		if (action === 'markRead' || action === 'markUnread') return '+';
+		if (action === 'markRead' || action === 'markUnread' || action === 'delete') return '+';
 		return 'then';
 	}
 
