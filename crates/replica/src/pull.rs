@@ -14,7 +14,7 @@ use tagmail_core::{ChangeCursor, ChangeFilter};
 use tagmail_store::changes::{self, ChangeOp, Entity, NewChange};
 
 use crate::apply;
-use crate::bootstrap::INCLUDE_CALENDAR;
+use crate::bootstrap::feed_include;
 use crate::calendar;
 use crate::client::ServerClient;
 use crate::db;
@@ -186,8 +186,10 @@ fn bulk_uids(payload: Option<&serde_json::Value>) -> Option<[u32; 2]> {
     serde_json::from_value(payload?.get("uids")?.clone()).ok()
 }
 
-/// `op`, `outbox`, `cal_op`, label jobs and contacts (server-only) are not
-/// replica rows.
+/// `op`, `outbox`, `cal_op` and label jobs are not replica rows. Contacts
+/// are not either (they are read from the server), but their changes are
+/// logged with their payloads so the app sees contacts and contact ops
+/// settle.
 fn local_entity(entity: EntityDto) -> Option<Entity> {
     Some(match entity {
         EntityDto::Account => Entity::Account,
@@ -198,15 +200,15 @@ fn local_entity(entity: EntityDto) -> Option<Entity> {
         EntityDto::Identity => Entity::Identity,
         EntityDto::Calendar => Entity::Calendar,
         EntityDto::Event => Entity::Event,
+        EntityDto::Contact => Entity::Contact,
+        EntityDto::AddressBook => Entity::AddressBook,
+        EntityDto::ContactOp => Entity::ContactOp,
         EntityDto::Outbox
         | EntityDto::Op
         | EntityDto::LabelJob
         | EntityDto::FolderJob
         | EntityDto::CalOp
         | EntityDto::Reminder
-        | EntityDto::Contact
-        | EntityDto::AddressBook
-        | EntityDto::ContactOp
         | EntityDto::Unknown => return None,
     })
 }
@@ -223,7 +225,7 @@ pub async fn pull(
 ) -> Result<Pulled> {
     let mut out = Pulled::default();
     let own = own_addresses(store).await?;
-    let include = if calendar { INCLUDE_CALENDAR } else { "" };
+    let include = feed_include(calendar);
     loop {
         let page: ChangesDto = client
             .get_json(&format!("api/changes?since={since}&limit={PAGE}{include}"))
@@ -460,6 +462,31 @@ mod tests {
         assert_eq!(requests[0].calendars, vec![2]);
         assert_eq!(requests[0].events, vec![7]);
         assert_eq!(requests[0].include, vec!["calendar".to_owned()]);
+    }
+
+    #[test]
+    fn contact_changes_are_logged_without_rows() {
+        let mut writes = Vec::new();
+        let changes = [
+            change(EntityDto::Contact, 1, ChangeOpDto::Upsert),
+            change(EntityDto::AddressBook, 2, ChangeOpDto::Upsert),
+            change(EntityDto::ContactOp, 3, ChangeOpDto::Upsert),
+            change(EntityDto::Contact, 4, ChangeOpDto::Delete),
+        ];
+        let plan = Plan::new(&changes, &mut writes);
+
+        assert!(writes.is_empty());
+        let logged: Vec<_> = plan.log.iter().map(|c| c.entity).collect();
+        assert_eq!(
+            logged,
+            [
+                Entity::Contact,
+                Entity::AddressBook,
+                Entity::ContactOp,
+                Entity::Contact
+            ]
+        );
+        assert!(plan.requests(90, false).is_empty());
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use reqwest::Method;
 use tagmail_core::ChangeCursor;
 
-use crate::bootstrap::INCLUDE_CALENDAR;
+use crate::bootstrap::feed_include;
 use crate::client::ServerClient;
 use crate::error::{Error, Result};
 use crate::import::RecordReader;
@@ -28,7 +28,7 @@ pub async fn connect(
     since: ChangeCursor,
     calendar: bool,
 ) -> Result<Doorbells> {
-    let include = if calendar { INCLUDE_CALENDAR } else { "" };
+    let include = feed_include(calendar);
     let builder = client
         .request(Method::GET, &format!("api/events?since={since}{include}"))?
         .header(reqwest::header::ACCEPT, "text/event-stream");

@@ -171,7 +171,7 @@ pub struct ReplicaMeta {
     pub snapshot_format: u32,
     pub server_epoch: CacheEpoch,
     pub cursor: ChangeCursor,
-    /// The replica holds calendar records and pulls with `include=calendar`.
+    /// The replica holds calendar records and pulls calendar changes.
     pub calendar: bool,
 }
 
