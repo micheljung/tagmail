@@ -18,6 +18,17 @@ use crate::import::{RecordReader, Target, import};
 /// The query suffix that asks the server for calendar records.
 pub(crate) const INCLUDE_CALENDAR: &str = "&include=calendar";
 
+/// The query suffix of the change feed: contact changes always (contacts
+/// stay on the server, but the app follows their op states through the
+/// replica's log), calendar changes when `calendar`.
+pub(crate) fn feed_include(calendar: bool) -> &'static str {
+    if calendar {
+        "&include=calendar,contacts"
+    } else {
+        "&include=contacts"
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     /// The import, for [`Layout::install`].
