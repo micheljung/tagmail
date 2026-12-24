@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { AccountTestDto, TlsMode } from '@tagmail/api-types';
-	import { PORTS, emailFromUsername, type AccountForm } from './accountForm';
+	import { PORTS, emailFromUsername, isGmailAddress, type AccountForm } from './accountForm';
 	import { testStepText } from './accountProblem';
 	import Icon from './Icon.svelte';
 
@@ -91,6 +91,14 @@
 			{/if}
 			{#if errors.password}<em role="alert">{errors.password}</em>{/if}
 		</label>
+	{/if}
+	{#if creating && (isGmailAddress(form.email) || isGmailAddress(form.username))}
+		<p class="wide app-password">
+			Gmail needs an app password here, not your Google password.
+			<a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener noreferrer">
+				Create an app password
+			</a> (requires 2-Step Verification).
+		</p>
 	{/if}
 	<label>
 		<span>Send as (email address)</span>
@@ -248,10 +256,15 @@
 		font-size: 14px;
 	}
 
-	.signed-in {
+	.signed-in,
+	.app-password {
 		margin: 0;
 		color: var(--muted);
 		font-size: 13px;
+	}
+
+	.app-password a {
+		color: var(--accent);
 	}
 
 	small {
