@@ -13,7 +13,8 @@ import {
 	serversOf,
 	withDiscovered,
 	withoutServers,
-	type AccountForm
+	type AccountForm,
+	isGmailAddress
 } from './accountForm';
 
 const account: AccountDto = {
@@ -71,6 +72,15 @@ describe('addModeOf', () => {
 
 	it('keeps the password form when chosen', () => {
 		expect(addModeOf(true, 'password')).toBe('password');
+	});
+});
+
+describe('isGmailAddress', () => {
+	it('matches only complete @gmail.com addresses', () => {
+		expect(isGmailAddress(' Me@GMail.com ')).toBe(true);
+		for (const other of ['gmail.com', '@gmail.com', 'me@gmail.co', 'me@notgmail.com']) {
+			expect(isGmailAddress(other)).toBe(false);
+		}
 	});
 });
 
