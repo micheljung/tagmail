@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
 	AccountDto,
+	AccountOrderDto,
 	AccountPatchDto,
 	AccountStatusDto,
 	AccountTestDto,
@@ -62,7 +63,8 @@ function account(id: number, name: string, email: string, host: string): Account
 		maxConnections: 4,
 		authMethod: 'password',
 		personalNamespace: '',
-		archiveMode: 'move_archive'
+		archiveMode: 'move_archive',
+		position: id
 	};
 }
 
@@ -316,6 +318,17 @@ export async function accountsApi(
 
 	if (path === '/api/status') return ok(200, { accounts: accounts.map(status) });
 	if (path === '/api/accounts' && method === 'GET') return ok(200, { accounts });
+	if (path === '/api/accounts/order' && method === 'PUT') {
+		const { ids } = await json<AccountOrderDto>();
+		const next = ids.flatMap((id) => accounts.find((a) => a.id === id) ?? []);
+		if (new Set(ids).size !== accounts.length || next.length !== accounts.length) {
+			return fail(422, 'invalid', 'the order must list every account exactly once');
+		}
+		accounts = next;
+		accounts.forEach((a, i) => (a.position = i + 1));
+		ctx.push(accounts.map((a) => accountChange(a.id, a)));
+		return ok(200, { accounts });
+	}
 	if (path === '/api/accounts/test' && method === 'POST') {
 		const b = await json<NewAccountDto>();
 		tests.push({ imapHost: b.imapHost, username: b.username });
@@ -407,7 +420,8 @@ export async function accountsApi(
 	}
 
 	if (path === '/api/identities' && method === 'GET') {
-		const order = (i: IdentityDto) => [i.accountId, i.isDefault ? 0 : 1, i.id];
+		const rank = (i: IdentityDto) => accounts.findIndex((a) => a.id === i.accountId);
+		const order = (i: IdentityDto) => [rank(i), i.isDefault ? 0 : 1, i.id];
 		const sorted = [...identities].sort((x, y) => {
 			const [a, b] = [order(x), order(y)];
 			return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];

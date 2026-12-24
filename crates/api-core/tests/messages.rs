@@ -185,6 +185,10 @@ impl Store for Mail {
         Err("read-only".into())
     }
 
+    async fn reorder_accounts(&self, _ids: Vec<AccountId>) -> StoreResult<bool> {
+        unimplemented!()
+    }
+
     async fn accounts_full(&self) -> StoreResult<Vec<AccountDto>> {
         Ok(vec![])
     }

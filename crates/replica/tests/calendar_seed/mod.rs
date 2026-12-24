@@ -139,6 +139,25 @@ pub async fn seed(store: &SqliteStore, account: i64, calendars: &[&str], events:
     }
 }
 
+/// A weekly event without an end in `account`'s calendar `href`: the
+/// fixtures end, so late in a year none reaches past the window.
+pub async fn seed_endless(store: &SqliteStore, account: i64, href: &str, now: i64) {
+    let href = href.to_owned();
+    let event_href = format!("{href}endless.ics");
+    let text = ics("endless", now + 3_600, Some("FREQ=WEEKLY"));
+    store
+        .cache()
+        .write(move |tx| {
+            let id =
+                calendar::upsert_calendar(tx, AccountId(account), &href, Some("Cal"), None, true)?;
+            let (row, instances) = parsed(&event_href, &text, now);
+            calendar::put_event(tx, id, &row, text.as_bytes(), &instances)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
 /// Counts of `calendar`, `cal_event` and `cal_instance` rows.
 pub async fn counts(store: &SqliteStore) -> [i64; 3] {
     store

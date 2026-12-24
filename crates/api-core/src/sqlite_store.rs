@@ -58,7 +58,7 @@ pub struct SqliteStore {
 
 const ACCOUNT_COLUMNS: &str = "id, name, imap_host, imap_port, imap_tls, smtp_host, smtp_port, \
      smtp_tls, username, max_connections, email, status, auth_method, personal_namespace, \
-     archive_mode";
+     archive_mode, position";
 
 fn tls_mode(value: &str) -> rusqlite::Result<TlsMode> {
     match value {
@@ -103,6 +103,7 @@ fn account_dto(r: &rusqlite::Row<'_>) -> rusqlite::Result<AccountDto> {
             .and_then(|m| m.parse::<ArchiveMode>().ok())
             .map(ArchiveModeDto::from)
             .unwrap_or_default(),
+        position: r.get(15)?,
     })
 }
 
@@ -1011,8 +1012,9 @@ impl Store for SqliteStore {
         let mut accounts = self
             .config
             .read(|conn| {
-                let mut stmt =
-                    conn.prepare_cached("SELECT id, name, status, email FROM account ORDER BY id")?;
+                let mut stmt = conn.prepare_cached(
+                    "SELECT id, name, status, email FROM account ORDER BY position, id",
+                )?;
                 let rows = stmt.query_map([], |r| {
                     Ok(AccountSummary {
                         id: AccountId(r.get(0)?),
@@ -1234,8 +1236,9 @@ impl Store for SqliteStore {
                 tx.execute(
                     "INSERT INTO account (id, name, imap_host, imap_port, imap_tls, smtp_host, \
                      smtp_port, smtp_tls, username, secret_ct, secret_nonce, max_connections, \
-                     server_saves_sent, email, auth_method) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                     server_saves_sent, email, auth_method, position) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
+                     (SELECT coalesce(max(position), 0) + 1 FROM account))",
                     params![
                         id,
                         account.name,
@@ -1267,12 +1270,56 @@ impl Store for SqliteStore {
         Ok(AccountId(account.id))
     }
 
+    async fn reorder_accounts(&self, ids: Vec<AccountId>) -> StoreResult<bool> {
+        let moved = self
+            .config
+            .write(move |tx| {
+                let existing = tx
+                    .prepare("SELECT id FROM account")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<std::collections::BTreeSet<i64>>>()?;
+                let wanted: std::collections::BTreeSet<i64> = ids.iter().map(|i| i.0).collect();
+                if wanted != existing || ids.len() != existing.len() {
+                    return Ok(None);
+                }
+                let mut moved = Vec::new();
+                for (position, id) in (1_i64..).zip(&ids) {
+                    let changed = tx.execute(
+                        "UPDATE account SET position = ?2 WHERE id = ?1 AND position != ?2",
+                        params![id.0, position],
+                    )?;
+                    if changed > 0 {
+                        moved.extend(read_account(tx, *id)?);
+                    }
+                }
+                Ok(Some(moved))
+            })
+            .await?;
+        let Some(mut moved) = moved else {
+            return Ok(false);
+        };
+        self.detect_archive_modes(&mut moved).await?;
+        let changes = moved
+            .iter()
+            .map(|account| {
+                Ok(NewChange {
+                    entity: Entity::Account,
+                    entity_id: account.id,
+                    op: ChangeOp::Upsert,
+                    payload: Some(serde_json::to_string(account)?),
+                })
+            })
+            .collect::<Result<Vec<_>, serde_json::Error>>()?;
+        self.emit_all(changes).await?;
+        Ok(true)
+    }
+
     async fn accounts_full(&self) -> StoreResult<Vec<AccountDto>> {
         let mut accounts = self
             .config
             .read(|conn| {
                 let mut stmt = conn.prepare_cached(&format!(
-                    "SELECT {ACCOUNT_COLUMNS} FROM account ORDER BY id"
+                    "SELECT {ACCOUNT_COLUMNS} FROM account ORDER BY position, id"
                 ))?;
                 let rows = stmt.query_map([], account_dto)?;
                 Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1298,8 +1345,8 @@ impl Store for SqliteStore {
                             Ok((
                                 account_dto(r)?,
                                 Sealed {
-                                    ciphertext: r.get(15)?,
-                                    nonce: r.get(16)?,
+                                    ciphertext: r.get(16)?,
+                                    nonce: r.get(17)?,
                                 },
                             ))
                         },

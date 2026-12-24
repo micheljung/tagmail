@@ -22,6 +22,7 @@ pub(crate) const CONFIG: &[&str] = &[
     include_str!("../migrations/config/V17__outbox_unknown.sql"),
     include_str!("../migrations/config/V18__send_cancelled.sql"),
     include_str!("../migrations/config/V19__upload_autoincrement.sql"),
+    include_str!("../migrations/config/V20__account_position.sql"),
 ];
 pub(crate) const CACHE: &[&str] = &[
     include_str!("../migrations/cache/V1__init.sql"),

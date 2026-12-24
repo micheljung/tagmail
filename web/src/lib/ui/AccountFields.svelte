@@ -92,7 +92,7 @@
 			{#if errors.password}<em role="alert">{errors.password}</em>{/if}
 		</label>
 	{/if}
-	{#if creating && (isGmailAddress(form.email) || isGmailAddress(form.username))}
+	{#if creating && !oauth && (isGmailAddress(form.email) || isGmailAddress(form.username))}
 		<p class="wide app-password">
 			Gmail needs an app password here, not your Google password.
 			<a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener noreferrer">

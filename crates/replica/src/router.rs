@@ -48,6 +48,7 @@ fn server_only(route: RouteId) -> bool {
         RouteId::CreateAccount
             | RouteId::TestNewAccount
             | RouteId::TestAccount
+            | RouteId::ReorderAccounts
             | RouteId::UpdateAccount
             | RouteId::DeleteAccount
             | RouteId::CreateIdentity

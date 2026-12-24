@@ -54,6 +54,7 @@ pub fn bindings() -> Result<BTreeMap<String, String>, ExportError> {
     let cfg = Config::new().with_large_int("number");
     let mut files = BTreeMap::new();
     file::<AccountDto>(&cfg, &mut files)?;
+    file::<AccountOrderDto>(&cfg, &mut files)?;
     file::<AccountPatchDto>(&cfg, &mut files)?;
     file::<AccountProblem>(&cfg, &mut files)?;
     file::<AccountStateDto>(&cfg, &mut files)?;

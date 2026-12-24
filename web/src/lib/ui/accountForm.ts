@@ -167,7 +167,7 @@ export function foreignHosts(d: DiscoveredAccountDto, domain: string): string[] 
 }
 
 export function isGmailAddress(address: string): boolean {
-	return /^[^\s@]+@gmail\.com$/i.test(address.trim());
+	return /^[^\s@]+@(gmail|googlemail)\.com$/i.test(address.trim());
 }
 
 /** How a new account signs in: Google OAuth (when the server offers it) or a password. */

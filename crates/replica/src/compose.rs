@@ -416,7 +416,9 @@ impl Replica {
             .config()
             .read(|c| {
                 let mut stmt = c.prepare(&format!(
-                    "SELECT {IDENTITY_COLUMNS} FROM identity ORDER BY account_id, is_default DESC, id"
+                    "SELECT {IDENTITY_COLUMNS} FROM identity \
+                     ORDER BY (SELECT position FROM account WHERE account.id = identity.account_id), \
+                     account_id, is_default DESC, id"
                 ))?;
                 let rows = stmt.query_map([], identity_row)?.collect::<rusqlite::Result<_>>()?;
                 Ok(rows)

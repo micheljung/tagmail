@@ -1461,3 +1461,53 @@ async fn asset_links_are_public_and_only_served_when_configured() {
     assert_eq!(resp.status(), 404);
     server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn accounts_follow_the_stored_order() {
+    let dirs = Dirs::new();
+    let server = Server::start(
+        &dirs.config(&dirs.key()),
+        Some(Arc::new(Registry::default()) as Arc<dyn AccountRegistry>),
+    )
+    .await
+    .unwrap();
+    let client = owner(&server).await;
+    for _ in 0..2 {
+        let resp = client
+            .post(url(&server, "/api/accounts"))
+            .json(&new_account())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+    }
+
+    let order = url(&server, "/api/accounts/order");
+    let resp = client
+        .put(&order)
+        .json(&json!({ "ids": [2] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 422);
+    let resp = client
+        .put(&order)
+        .json(&json!({ "ids": [2, 1] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let body: Value = client
+        .get(url(&server, "/api/accounts"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        (&body["accounts"][0]["id"], &body["accounts"][1]["id"]),
+        (&json!(2), &json!(1))
+    );
+}

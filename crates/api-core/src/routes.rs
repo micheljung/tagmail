@@ -16,6 +16,7 @@ pub enum RouteId {
     Accounts,
     CreateAccount,
     TestNewAccount,
+    ReorderAccounts,
     TestAccount,
     UpdateAccount,
     DeleteAccount,
@@ -107,6 +108,7 @@ pub const ROUTES: &[Route] = &[
     route(Method::Get, "/api/accounts", RouteId::Accounts),
     route(Method::Post, "/api/accounts", RouteId::CreateAccount),
     route(Method::Post, "/api/accounts/test", RouteId::TestNewAccount),
+    route(Method::Put, "/api/accounts/order", RouteId::ReorderAccounts),
     route(
         Method::Post,
         "/api/accounts/{id}/test",

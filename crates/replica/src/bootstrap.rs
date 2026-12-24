@@ -176,6 +176,7 @@ mod tests {
                 auth_method: Default::default(),
                 personal_namespace: None,
                 archive_mode: Default::default(),
+                position: 1,
             }),
             ReplicaRecord::Mailbox(MailboxRecord {
                 id: 10,

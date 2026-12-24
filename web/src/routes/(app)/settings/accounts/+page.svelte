@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { APP_NAME } from '#lib/document-title.ts';
+	import { composer } from '#lib/compose/composer.svelte.ts';
 	import { accounts, toasts } from '#lib/stores/index.ts';
 	import type { DiscoveredAccountDto } from '@tagmail/api-types';
 	import { ApiError, api, type AccountTestDto } from '#lib/transport/index.ts';
@@ -25,7 +26,7 @@
 	import { degradedText, phaseText } from '#lib/ui/accountStatus.ts';
 	import { errorText } from '#lib/ui/errors.ts';
 	import Icon from '#lib/ui/Icon.svelte';
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 
 	let adding = $state(false);
 	let form = $state<AccountForm>(emptyForm());
@@ -47,6 +48,30 @@
 	/** The address being looked up. */
 	let looking = $state<string | null>(null);
 	let discovered = $state<{ domain: string; found: DiscoveredAccountDto | null } | null>(null);
+
+	let moving = false;
+
+	async function move(from: number, by: -1 | 1, button: HTMLElement) {
+		const ids = accounts.accounts.map((a) => a.id);
+		const to = from + by;
+		if (moving || to < 0 || to >= ids.length) return;
+		moving = true;
+		[ids[from], ids[to]] = [ids[to], ids[from]];
+		error = null;
+		try {
+			const saved = accounts.reorder(ids);
+			// Moving the row drops the focus.
+			await tick();
+			button.focus();
+			await saved;
+			// The From list follows the account order.
+			await composer.reloadIdentities().catch(() => undefined);
+		} catch (e) {
+			error = errorText(e);
+		} finally {
+			moving = false;
+		}
+	}
 
 	const current = $derived(JSON.stringify(newAccountOf(form)));
 	const tested = $derived(testedWith === current);
@@ -172,7 +197,7 @@
 			<p class="muted">No accounts yet. Add one below.</p>
 		{:else}
 			<ul class="items">
-				{#each accounts.accounts as account (account.id)}
+				{#each accounts.accounts as account, i (account.id)}
 					{@const status = accounts.statusOf(account.id)}
 					{@const failed = status?.problem === 'auth_failed'}
 					<li data-account={account.id}>
@@ -195,6 +220,26 @@
 								</ul>
 							{/if}
 						</div>
+						{#if accounts.multi}
+							<div class="order">
+								<button
+									type="button"
+									aria-label="Move {account.name} up"
+									aria-disabled={i === 0}
+									onclick={(e) => move(i, -1, e.currentTarget)}
+								>
+									<Icon name="up" size={18} />
+								</button>
+								<button
+									type="button"
+									aria-label="Move {account.name} down"
+									aria-disabled={i === accounts.accounts.length - 1}
+									onclick={(e) => move(i, 1, e.currentTarget)}
+								>
+									<Icon name="down" size={18} />
+								</button>
+							</div>
+						{/if}
 						{#if failed}
 							<a
 								class="btn primary"
@@ -332,6 +377,33 @@
 
 	.items > li:last-child {
 		border-bottom: 0;
+	}
+
+	.order {
+		display: flex;
+		flex-direction: column;
+	}
+
+	.order button {
+		display: grid;
+		place-items: center;
+		width: 36px;
+		height: 28px;
+		border: 0;
+		border-radius: 8px;
+		background: none;
+		color: var(--ink-2);
+		cursor: pointer;
+	}
+
+	.order button:hover {
+		background: var(--hover);
+	}
+
+	.order button[aria-disabled='true'] {
+		background: none;
+		cursor: default;
+		opacity: 0.3;
 	}
 
 	.what {

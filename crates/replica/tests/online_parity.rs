@@ -281,6 +281,7 @@ async fn calendar_view_matches_server() {
     let today = now() - now().rem_euclid(DAY);
     let calendars = ["/cal/work/", "/cal/home/"];
     calendar_seed::seed(stack.server().store(), stack.account, &calendars, 40, today).await;
+    calendar_seed::seed_endless(stack.server().store(), stack.account, calendars[0], today).await;
     let replica = stack.replica().await;
     replica.gate().await.unwrap();
     assert!(replica.calendar());

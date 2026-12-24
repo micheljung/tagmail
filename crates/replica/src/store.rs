@@ -116,6 +116,13 @@ impl Store for ReplicaStore {
         self.inner.accounts()
     }
 
+    fn reorder_accounts(
+        &self,
+        ids: Vec<AccountId>,
+    ) -> impl Future<Output = StoreResult<bool>> + Send {
+        self.inner.reorder_accounts(ids)
+    }
+
     fn accounts_full(&self) -> impl Future<Output = StoreResult<Vec<AccountDto>>> + Send {
         self.inner.accounts_full()
     }

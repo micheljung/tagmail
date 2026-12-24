@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { pickers, runOp } from '../ops/actions.svelte';
-	import { isInbox, mailboxLabel, nav } from '../stores';
+	import { accounts, isInbox, mailboxLabel, nav } from '../stores';
 	import { treeRows, type PickerRow } from '../stores/tree';
 	import type { MailboxDto } from '../transport';
 	import Icon, { type IconName } from './Icon.svelte';
@@ -34,14 +34,16 @@
 			item: m
 		});
 		if (f) {
-			return [...system, ...nav.folders.filter(allowed)]
+			return accounts
+				.inOrder([...system, ...nav.folders.filter(allowed)])
 				.filter((m) => mailboxLabel(m).toLowerCase().includes(f))
 				.map(flat);
 		}
-		const accounts = [...new Set(nav.mailboxes.map((m) => m.accountId))].filter(
-			(a) => targetAccounts.size === 0 || targetAccounts.has(a)
-		);
-		return accounts.flatMap((account) => [
+		const ids = accounts
+			.inOrder(nav.mailboxes)
+			.map((m) => m.accountId)
+			.filter((a) => targetAccounts.size === 0 || targetAccounts.has(a));
+		return [...new Set(ids)].flatMap((account) => [
 			...system.filter((m) => m.accountId === account).map(flat),
 			...treeRows(
 				nav.treeOf(account),

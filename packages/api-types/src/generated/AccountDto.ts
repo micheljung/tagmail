@@ -25,4 +25,8 @@ personalNamespace: string | null,
  * How the account archives: the configured mode, else detected from
  * its mailboxes.
  */
-archiveMode: ArchiveModeDto, };
+archiveMode: ArchiveModeDto, 
+/**
+ * Sort key of the owner's account order; ties fall back to the id.
+ */
+position: number, };
