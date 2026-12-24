@@ -12,6 +12,7 @@ use tagmail_store::calendar::{self, CaldavConfig, CaldavStatus};
 use tagmail_store::rusqlite::params;
 use tagmail_store::{ConfigDb, MasterKey, Vault};
 use tempfile::TempDir;
+use time::{Date, Month, OffsetDateTime};
 
 use super::fake::{FakeConnector, HOME, ME, event, url};
 use crate::fake::FakeAccounts;
@@ -357,12 +358,25 @@ async fn confirm_host_compares_idn_and_ipv6_spellings() {
     }
 }
 
-const HOLIDAY: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\n\
-     UID:holiday\r\nDTSTAMP:20261101T120000Z\r\nDTSTART;VALUE=DATE:20261215\r\n\
-     SUMMARY:Holiday\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:x\r\n\
-     TRIGGER:-PT15H\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-/// 2026-12-14T09:00Z: 15 hours before midnight UTC.
-const HOLIDAY_UTC: i64 = 1_797_238_800;
+/// An all-day holiday on the next 15 December that is still ahead, and when
+/// its reminder fires in UTC: 15 hours before midnight. A fixed date would
+/// expire, and December keeps both test zones on standard time.
+fn holiday() -> (String, i64) {
+    let today = OffsetDateTime::now_utc().date();
+    let mut day = Date::from_calendar_date(today.year(), Month::December, 15).unwrap();
+    if day <= today + time::Duration::days(1) {
+        day = day.replace_year(today.year() + 1).unwrap();
+    }
+    let ics = format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\n\
+         UID:holiday\r\nDTSTAMP:20261101T120000Z\r\nDTSTART;VALUE=DATE:{}1215\r\n\
+         SUMMARY:Holiday\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:x\r\n\
+         TRIGGER:-PT15H\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        day.year()
+    );
+    let fires = day.midnight().assume_utc().unix_timestamp() - 15 * 3600;
+    (ics, fires)
+}
 
 impl Fixture {
     async fn alarm_fires(&self) -> Vec<i64> {
@@ -401,14 +415,15 @@ impl Fixture {
 #[tokio::test]
 async fn a_zone_change_recomputes_alarms_even_during_a_poll() {
     let f = fixture().await;
+    let (ics, utc) = holiday();
     f.connector.dav.calendar(None, None);
-    f.connector.dav.put("holiday.ics", "\"1\"", HOLIDAY);
+    f.connector.dav.put("holiday.ics", "\"1\"", &ics);
     f.connector.discovers(Ok(found()));
     f.engine.discover(ACCOUNT).await.unwrap();
-    f.eventually_fires(&[HOLIDAY_UTC]).await;
+    f.eventually_fires(&[utc]).await;
 
     f.set_zone("Europe/Zurich").await;
-    f.eventually_fires(&[HOLIDAY_UTC - 3600]).await;
+    f.eventually_fires(&[utc - 3600]).await;
 
     f.connector.dav.took();
     f.connector.dav.hold();
@@ -419,10 +434,10 @@ async fn a_zone_change_recomputes_alarms_even_during_a_poll() {
         }
         tokio::time::sleep(POLL_STEP).await;
     }
-    f.connector.dav.put("holiday.ics", "\"2\"", HOLIDAY);
+    f.connector.dav.put("holiday.ics", "\"2\"", &ics);
     f.set_zone("America/New_York").await;
     f.connector.dav.release();
     // Midnight EST is 05:00Z; 15 hours earlier.
-    f.eventually_fires(&[HOLIDAY_UTC + 5 * 3600]).await;
+    f.eventually_fires(&[utc + 5 * 3600]).await;
     f.engine.shutdown().await;
 }

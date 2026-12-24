@@ -140,4 +140,33 @@ describe('AccountsStore', () => {
 		expect(accounts.authFailed).toEqual([1]);
 		stop();
 	});
+
+	it('reorders at once and groups items by the account order', async () => {
+		const sent: unknown[] = [];
+		let order = [1, 2];
+		const transport: ApiTransport = {
+			request: (path, init) => {
+				if (path === '/api/accounts/order') {
+					const { ids } = JSON.parse(init!.body as string) as { ids: number[] };
+					sent.push(ids);
+					order = ids;
+				}
+				const accounts = order.map((id) => ({ id, name: `Account ${id}` }));
+				const body = path === '/api/status' ? { accounts: [] } : { accounts };
+				return Promise.resolve(new Response(JSON.stringify(body)));
+			},
+			events: () => () => {}
+		};
+		const accounts = new AccountsStore(new Api(transport));
+		await accounts.load();
+
+		const saved = accounts.reorder([2, 1]);
+		expect(accounts.accounts.map((a) => a.id)).toEqual([2, 1]);
+		await saved;
+		expect(sent).toEqual([[2, 1]]);
+		expect(accounts.accounts.map((a) => a.id)).toEqual([2, 1]);
+
+		const items = [{ accountId: 1 }, { accountId: 2 }];
+		expect(accounts.inOrder(items)).toEqual([{ accountId: 2 }, { accountId: 1 }]);
+	});
 });

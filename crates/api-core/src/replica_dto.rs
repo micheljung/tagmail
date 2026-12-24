@@ -332,6 +332,7 @@ mod tests {
                 auth_method: Default::default(),
                 personal_namespace: Some("INBOX.".into()),
                 archive_mode: Default::default(),
+                position: 1,
             }),
             ReplicaRecord::Identity(IdentityDto {
                 id: 3,

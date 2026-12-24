@@ -10,9 +10,9 @@ use tagmail_core::{AccountId, ChangeCursor, ChangeFilter, ThreadId};
 
 use crate::compose::{parse_row_id, valid_address};
 use crate::dto::{
-    AccountDto, AccountPatchDto, AccountStateDto, AccountStatusDto, AccountsDto, ApiErrorDto,
-    ApiVersion, AuthMethod, ChangeDto, ChangesDto, NewAccountDto, StatusDto, SyncPhase, ThreadsDto,
-    VersionDto,
+    AccountDto, AccountOrderDto, AccountPatchDto, AccountStateDto, AccountStatusDto, AccountsDto,
+    ApiErrorDto, ApiVersion, AuthMethod, ChangeDto, ChangesDto, NewAccountDto, StatusDto,
+    SyncPhase, ThreadsDto, VersionDto,
 };
 use crate::id_index;
 use crate::routes::{self, Miss, RouteId};
@@ -274,6 +274,7 @@ impl<S: Store> Api<S> {
                 RouteId::Mailboxes => self.mailboxes().await,
                 RouteId::Labels => self.labels().await,
                 RouteId::Accounts => self.accounts().await,
+                RouteId::ReorderAccounts => self.reorder_accounts(req.body).await,
                 RouteId::CreateAccount => self.create_account(req.body).await,
                 RouteId::TestNewAccount => self.test_new_account(req.body).await,
                 RouteId::TestAccount => self.test_account(params[0], req.body).await,
@@ -526,6 +527,22 @@ impl<S: Store> Api<S> {
         Ok(Response::json(200, &AccountsDto { accounts }))
     }
 
+    async fn reorder_accounts(&self, body: &[u8]) -> Result<Response, StoreError> {
+        let order: AccountOrderDto = match serde_json::from_slice(body) {
+            Ok(order) => order,
+            Err(e) => return Ok(bad_request(format!("invalid order JSON: {e}"))),
+        };
+        let ids = order.ids.into_iter().map(AccountId).collect();
+        if !self.store.reorder_accounts(ids).await? {
+            return Ok(Response::error(
+                422,
+                "invalid",
+                "the order must list every account exactly once",
+            ));
+        }
+        self.accounts().await
+    }
+
     async fn create_account(&self, body: &[u8]) -> Result<Response, StoreError> {
         let registry = match self.engine() {
             Ok(r) => r,
@@ -541,6 +558,7 @@ impl<S: Store> Api<S> {
         };
         let out = AccountDto {
             id: 0,
+            position: 0,
             name: account.name.clone(),
             imap_host: account.imap_host.clone(),
             imap_port: account.imap_port,

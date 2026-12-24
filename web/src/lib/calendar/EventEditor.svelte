@@ -2,7 +2,7 @@
 	import type { CalEditDto, CalScopeDto, CalendarDto, EventDetailDto } from '@tagmail/api-types';
 	import SuggestList from '../contacts/SuggestList.svelte';
 	import { Suggester } from '../contacts/suggester.svelte';
-	import { calendars, contacts, ops } from '../stores';
+	import { accounts, calendars, contacts, ops } from '../stores';
 	import { api } from '../transport';
 	import { errorText } from '../ui/errors';
 	import Icon from '../ui/Icon.svelte';
@@ -43,7 +43,9 @@
 
 	const key = (c: Pick<CalendarDto, 'accountId' | 'href'>) => `${c.accountId}:${c.href}`;
 	const writable = $derived(
-		calendars.calendars.filter((c) => c.writable && (!detail || c.accountId === detail.accountId))
+		accounts.inOrder(
+			calendars.calendars.filter((c) => c.writable && (!detail || c.accountId === detail.accountId))
+		)
 	);
 	const chosen = $derived(writable.find((c) => key(c) === calendarKey));
 	const organizer = $derived(detail?.organizer?.email ?? null);
@@ -96,10 +98,11 @@
 	function load(target: EditorTarget, signal: AbortSignal): void {
 		if (target.kind === 'new') {
 			draft = newDraft(target.start, target.allDay);
+			const ordered = accounts.inOrder(calendars.calendars);
 			const preferred =
-				calendars.calendars.find((c) => c.writable && c.isDefault && c.visible) ??
-				calendars.calendars.find((c) => c.writable && c.visible) ??
-				calendars.calendars.find((c) => c.writable);
+				ordered.find((c) => c.writable && c.isDefault && c.visible) ??
+				ordered.find((c) => c.writable && c.visible) ??
+				ordered.find((c) => c.writable);
 			calendarKey = preferred ? key(preferred) : '';
 		} else {
 			api

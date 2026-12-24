@@ -68,6 +68,23 @@ export class AccountsStore {
 		return this.get(id)?.name ?? `Account ${id}`;
 	}
 
+	/** `items` grouped in account order; the order within an account stays. */
+	inOrder<T extends { accountId: number }>(items: readonly T[]): T[] {
+		const rank = new Map(this.accounts.map((a, i) => [a.id, i]));
+		const at = (item: T) => rank.get(item.accountId) ?? this.accounts.length;
+		return [...items].sort((a, b) => at(a) - at(b));
+	}
+
+	/** Shows the new order at once; a rejected one reloads the server's. */
+	async reorder(ids: number[]): Promise<void> {
+		this.accounts = ids.flatMap((id) => this.get(id) ?? []);
+		try {
+			await this.#api.reorderAccounts(ids);
+		} finally {
+			await this.load(true);
+		}
+	}
+
 	statusOf(id: number): AccountStatusDto | undefined {
 		return this.status.find((s) => s.id === id);
 	}

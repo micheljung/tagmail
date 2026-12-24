@@ -19,14 +19,15 @@ pub fn put_account(conn: &Connection, a: &AccountDto) -> Result<()> {
     conn.execute(
         "INSERT INTO account (id, name, imap_host, imap_port, imap_tls, smtp_host, smtp_port, \
          smtp_tls, username, secret_ct, secret_nonce, max_connections, email, status, \
-         personal_namespace) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, x'', x'', ?10, ?11, ?12, ?13) \
+         personal_namespace, position) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, x'', x'', ?10, ?11, ?12, ?13, coalesce(nullif(?14, 0), ?1)) \
          ON CONFLICT (id) DO UPDATE SET name = excluded.name, imap_host = excluded.imap_host, \
          imap_port = excluded.imap_port, imap_tls = excluded.imap_tls, \
          smtp_host = excluded.smtp_host, smtp_port = excluded.smtp_port, \
          smtp_tls = excluded.smtp_tls, username = excluded.username, \
          max_connections = excluded.max_connections, email = excluded.email, \
-         status = excluded.status, personal_namespace = excluded.personal_namespace",
+         status = excluded.status, personal_namespace = excluded.personal_namespace, \
+         position = excluded.position",
         params![
             a.id,
             a.name,
@@ -41,6 +42,7 @@ pub fn put_account(conn: &Connection, a: &AccountDto) -> Result<()> {
             a.email,
             a.status.as_str(),
             a.personal_namespace,
+            a.position,
         ],
     )?;
     Ok(())
@@ -481,4 +483,40 @@ pub fn delete_account_cache(conn: &Connection, blobs: &BlobStore, account: i64) 
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod account_tests {
+    use tagmail_store::ConfigDb;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn put_account_follows_the_server_position() {
+        let dir = TempDir::new().unwrap();
+        drop(ConfigDb::open(&dir.path().join("config.db")).unwrap());
+        let c = Connection::open(dir.path().join("config.db")).unwrap();
+        let mut account: AccountDto = serde_json::from_value(serde_json::json!({
+            "id": 1, "name": "a", "imapHost": "i", "imapPort": 993, "imapTls": "tls",
+            "smtpHost": "s", "smtpPort": 465, "smtpTls": "tls", "username": "a",
+            "maxConnections": 2, "email": null, "status": "active",
+        }))
+        .unwrap();
+        for position in [2, 1] {
+            account.position = position;
+            put_account(&c, &account).unwrap();
+            let stored: i64 = c
+                .query_row("SELECT position FROM account", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(stored, position);
+        }
+        // A server that predates `position` sends none.
+        account.position = 0;
+        put_account(&c, &account).unwrap();
+        let stored: i64 = c
+            .query_row("SELECT position FROM account", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, 1);
+    }
 }

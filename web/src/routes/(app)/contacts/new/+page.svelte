@@ -16,7 +16,7 @@
 	/** The chosen address book's key; empty: the default one. */
 	let chosen = $state('');
 
-	const books = $derived(contacts.writableBooks);
+	const books = $derived(accounts.inOrder(contacts.writableBooks));
 	const destination = $derived(
 		books.find((b) => bookKey(b) === chosen) ?? contacts.defaultBook ?? undefined
 	);

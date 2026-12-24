@@ -1048,7 +1048,7 @@ async fn folder_jobs_go_with_their_account() {
 
 #[test]
 fn schema_constants_count_the_migrations() {
-    assert_eq!((CONFIG_SCHEMA, CACHE_SCHEMA), (19, 9));
+    assert_eq!((CONFIG_SCHEMA, CACHE_SCHEMA), (20, 9));
 }
 
 #[tokio::test]

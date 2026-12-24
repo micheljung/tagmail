@@ -32,7 +32,9 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<IdentityDto> {
 pub(crate) fn identities(c: &Connection) -> ComposeResult<Vec<IdentityDto>> {
     let mut stmt = c
         .prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM identity ORDER BY account_id, is_default DESC, id"
+            "SELECT {COLUMNS} FROM identity \
+             ORDER BY (SELECT position FROM account WHERE account.id = identity.account_id), \
+             account_id, is_default DESC, id"
         ))
         .map_err(sql)?;
     let rows = stmt
@@ -304,6 +306,14 @@ mod tests {
             .filter(|i| i.is_default)
             .map(|i| (i.account_id, i.id))
             .collect()
+    }
+
+    #[test]
+    fn identities_follow_the_account_order() {
+        let (_dir, c) = db();
+        c.execute("UPDATE account SET position = 3 - id", [])
+            .unwrap();
+        assert_eq!(defaults(&c), [(2, 2), (1, 1)]);
     }
 
     #[test]

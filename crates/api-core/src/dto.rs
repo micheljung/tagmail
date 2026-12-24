@@ -348,6 +348,9 @@ pub struct AccountDto {
     /// its mailboxes.
     #[serde(default)]
     pub archive_mode: ArchiveModeDto,
+    /// Sort key of the owner's account order; ties fall back to the id.
+    #[serde(default)]
+    pub position: i64,
 }
 
 /// [`tagmail_core::ops::ArchiveMode`]: MOVE to the archive folder, or
@@ -374,6 +377,13 @@ impl From<tagmail_core::ops::ArchiveMode> for ArchiveModeDto {
 #[serde(rename_all = "camelCase")]
 pub struct AccountsDto {
     pub accounts: Vec<AccountDto>,
+}
+
+/// `PUT /api/accounts/order`: every account id, in display order.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccountOrderDto {
+    pub ids: Vec<i64>,
 }
 
 /// `PATCH /api/accounts/{id}` and `POST /api/accounts/{id}/test` body:

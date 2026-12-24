@@ -497,6 +497,11 @@ export class Api {
 		return (await this.#json<AccountsDto>('/api/accounts')).accounts;
 	}
 
+	/** `ids` names every account once, in the order to show them. */
+	async reorderAccounts(ids: number[]): Promise<AccountDto[]> {
+		return (await this.#post<AccountsDto>('/api/accounts/order', { ids }, 'PUT')).accounts;
+	}
+
 	createAccount(account: NewAccountDto): Promise<AccountDto> {
 		return this.#post<AccountDto>('/api/accounts', account);
 	}

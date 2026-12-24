@@ -400,7 +400,14 @@ pub trait Store: Send + Sync + 'static {
 
     fn accounts(&self) -> impl Future<Output = StoreResult<Vec<AccountSummary>>> + Send;
 
-    /// Every account, by id, without secrets.
+    /// Stores the display order; `false`, changing nothing, unless `ids`
+    /// names every account exactly once.
+    fn reorder_accounts(
+        &self,
+        ids: Vec<AccountId>,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// Every account, in display order, without secrets.
     fn accounts_full(&self) -> impl Future<Output = StoreResult<Vec<AccountDto>>> + Send;
 
     /// The stored account with its decrypted password, e.g. to test a

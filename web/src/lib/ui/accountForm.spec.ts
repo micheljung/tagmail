@@ -32,7 +32,8 @@ const account: AccountDto = {
 	maxConnections: 4,
 	authMethod: 'password',
 	personalNamespace: null,
-	archiveMode: 'move_archive'
+	archiveMode: 'move_archive',
+	position: 1
 };
 
 const google: AccountDto = { ...account, authMethod: 'oauth_google' };
@@ -78,6 +79,7 @@ describe('addModeOf', () => {
 describe('isGmailAddress', () => {
 	it('matches only complete @gmail.com addresses', () => {
 		expect(isGmailAddress(' Me@GMail.com ')).toBe(true);
+		expect(isGmailAddress('me@googlemail.com')).toBe(true);
 		for (const other of ['gmail.com', '@gmail.com', 'me@gmail.co', 'me@notgmail.com']) {
 			expect(isGmailAddress(other)).toBe(false);
 		}

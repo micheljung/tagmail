@@ -208,6 +208,10 @@ impl Store for MemStore {
         Ok(id)
     }
 
+    async fn reorder_accounts(&self, _ids: Vec<AccountId>) -> StoreResult<bool> {
+        unimplemented!()
+    }
+
     async fn accounts_full(&self) -> StoreResult<Vec<AccountDto>> {
         Ok(self
             .accounts
@@ -318,6 +322,7 @@ fn account_dto(s: &AccountSummary, a: &NewAccount) -> AccountDto {
         auth_method: a.auth_method,
         personal_namespace: None,
         archive_mode: Default::default(),
+        position: 1,
     }
 }
 
