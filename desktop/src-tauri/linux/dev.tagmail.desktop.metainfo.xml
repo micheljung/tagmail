@@ -54,6 +54,11 @@
   </recommends>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.8.6" date="2026-12-24">
+      <description>
+        <p>Reorder your accounts, delete conversations with Ctrl+D, and get pointed to app passwords when adding a Gmail account.</p>
+      </description>
+    </release>
     <release version="0.8.5" date="2026-12-12">
       <description>
         <p>New-mail push notifications list each thread with its newest arrival, and ntfy.sh is probed as a UnifiedPush distributor.</p>
