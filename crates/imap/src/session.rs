@@ -685,7 +685,7 @@ impl ImapSession for TokioSession {
     }
 
     fn is_usable(&self) -> bool {
-        !self.conn.broken
+        !self.conn.broken && !self.conn.idling
     }
 
     fn selected(&self) -> Option<&str> {

@@ -72,6 +72,10 @@ pub(crate) struct Conn {
     pub max_response_size: u32,
     pub bye: Option<String>,
     pub broken: bool,
+    /// An IDLE was sent and its DONE has not completed. A session dropped
+    /// in this state must not be reused: the server still idles and the
+    /// client queues every command behind the pending DONE.
+    pub idling: bool,
 }
 
 impl Conn {
@@ -94,6 +98,7 @@ impl Conn {
             max_response_size,
             bye: None,
             broken: false,
+            idling: false,
         }
     }
 

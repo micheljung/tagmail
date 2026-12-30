@@ -43,6 +43,7 @@ impl TokioSession {
         let tag = self.conn.enqueue(CommandBody::Idle);
         let tag = tag.as_ref().to_owned();
         let timeout = self.conn.timeout;
+        self.conn.idling = true;
         let mut out = Collected::default();
 
         let accepted = tokio::time::timeout(timeout, async {
@@ -59,6 +60,7 @@ impl TokioSession {
         .await
         .map_err(|_| Error::Timeout)??;
         if let Some(done) = accepted {
+            self.conn.idling = false;
             self.split_events(out, |_| false);
             return Err(Error::No {
                 code: done.code.as_ref().map(crate::session::code_name),
@@ -100,6 +102,7 @@ impl TokioSession {
         })
         .await
         .map_err(|_| Error::Timeout)??;
+        self.conn.idling = false;
         if done.kind != imap_next::imap_types::response::StatusKind::Ok {
             tracing::warn!(text = done.text, "IDLE completed with an error");
         }

@@ -758,7 +758,39 @@ async fn idle_returns_on_change_wake_and_renewal() {
     });
     let r = s.idle(&notify).await.unwrap();
     assert_eq!(r.stop, IdleStop::Woken);
+    assert!(
+        s.is_usable(),
+        "a completed IDLE leaves the session reusable"
+    );
     server.await.unwrap();
+}
+
+/// The supervisor aborts the INBOX IDLE task when the worker fails. The
+/// session it held is still inside IDLE: the server idles and imap-next
+/// queues every later command behind the DONE that is never sent. Pooling
+/// it made the next worker time out on its first command, fail, abort the
+/// next IDLE the same way, and so on forever.
+#[tokio::test]
+async fn session_dropped_during_idle_is_not_usable() {
+    let steps = with(
+        login(QRESYNC_CAPS),
+        vec![
+            cmd("SELECT INBOX (CONDSTORE)", &select_ok(&[])),
+            cmd("IDLE", &["+ idling"]),
+            Step::Sleep(Duration::from_secs(5)),
+        ],
+    );
+    let (mut s, server) = session(steps, &config()).await;
+    s.select("INBOX", SelectOptions::default()).await.unwrap();
+    assert!(s.is_usable());
+    let never = Notify::new();
+    let aborted = tokio::time::timeout(Duration::from_millis(100), s.idle(&never)).await;
+    assert!(aborted.is_err(), "the IDLE should still be running");
+    assert!(
+        !s.is_usable(),
+        "a session abandoned inside IDLE must be closed, not pooled"
+    );
+    server.abort();
 }
 
 #[tokio::test]
