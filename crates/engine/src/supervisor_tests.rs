@@ -22,7 +22,7 @@ use tokio::time::Instant;
 
 use crate::fake::{FakeAccounts, FakeMsg, FakeTokens, FetchFailure, Gauge, Shared, lock, server};
 use crate::smtp::{BeforeData, SmtpAuth, SmtpError, SmtpSender, SmtpServer};
-use crate::supervisor::{Engine, EngineConfig, Stores};
+use crate::supervisor::{Engine, EngineConfig, SYNC_FAILING_AFTER, Stores};
 use crate::testutil::{TestCache, open};
 
 const CAPS: &[&str] = &["IMAP4rev1", "ENABLE", "IDLE", "CONDSTORE", "QRESYNC"];
@@ -579,16 +579,24 @@ async fn a_persisted_auth_backoff_is_an_auth_problem_after_a_restart() {
     again.shutdown().await;
 }
 
+/// A dropped connection is no sign-in problem, but a connection that
+/// drops on every attempt is reported as `sync_failing` with the error,
+/// and the report goes away once a sync pass completes.
 #[tokio::test]
-async fn a_dropped_connection_is_no_auth_problem() {
+async fn repeated_failures_after_login_are_a_sync_problem_until_a_pass_completes() {
     let a = seeded("a", 1);
     lock(&a).fail_after_full_fetches = Some(0);
     let f = fixture(&[account(1, 2, &a)], config(|_| {})).await;
     f.engine.start_all().await.unwrap();
-    eventually("several reconnects", || async {
-        lock(&a).logins > 3 && last_error(&f, 1).is_some()
-    })
-    .await;
+    let failing = (
+        Some(AccountProblem::SyncFailing),
+        Some("connection closed".to_owned()),
+    );
+    eventually("sync problem shown", || async { f.problem(1) == failing }).await;
+    assert!(lock(&a).logins > SYNC_FAILING_AFTER as usize);
+
+    lock(&a).fail_after_full_fetches = None;
+    eventually("account 1 live", || f.all_live(1)).await;
     assert_eq!(f.problem(1), (None, None));
     f.engine.shutdown().await;
 }

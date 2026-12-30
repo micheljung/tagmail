@@ -30,7 +30,7 @@
 	import { ApiError, api, isDesktop, type MailboxDto } from '../transport';
 	import { accountParam, withAccount } from '../views';
 	import AccountMarker from './AccountMarker.svelte';
-	import { authBadgeLabel } from './accountProblem';
+	import { authBadgeLabel, problemShort, syncBadgeLabel } from './accountProblem';
 	import { errorText } from './errors';
 	import Icon, { type IconName } from './Icon.svelte';
 	import TreeItem, { type LabelAction } from './TreeItem.svelte';
@@ -454,6 +454,7 @@
 			<h2 class="heading">Accounts</h2>
 			{#each accounts.accounts as account (account.id)}
 				{@const open = !collapsed.has(account.id)}
+				{@const problem = accounts.problems.find((p) => p.id === account.id)?.problem}
 				<button
 					class="more group"
 					aria-expanded={open}
@@ -462,8 +463,8 @@
 				>
 					<AccountMarker id={account.id} name={account.name} />
 					<span>{account.name}</span>
-					{#if accounts.authFailed.includes(account.id)}
-						<span class="warn"><Icon name="alert" size={16} label="Sign-in failed" /></span>
+					{#if problem}
+						<span class="warn"><Icon name="alert" size={16} label={problemShort(problem)} /></span>
 					{/if}
 					<Icon name={open ? 'up' : 'down'} size={16} />
 				</button>
@@ -530,19 +531,26 @@
 	<div class="grow"></div>
 	<ul class="footer">
 		<!-- On every page and with a single account too: the one way to notice sync stopped. -->
-		{#each accounts.authFailed as id (id)}
+		{#each accounts.problems as { id, problem } (id)}
 			{@const name = accounts.name(id)}
+			{@const auth = problem === 'auth_failed'}
 			<li>
 				<a
 					class="attention"
 					href="/settings/accounts/{id}"
-					aria-label={authBadgeLabel(name)}
-					title="Sign-in to {name} failed; open its settings to fix it"
+					aria-label={auth ? authBadgeLabel(name) : syncBadgeLabel(name)}
+					title={auth
+						? `Sign-in to ${name} failed; open its settings to fix it`
+						: `Syncing ${name} keeps failing; open its settings for details`}
 					aria-current={page.url.pathname === `/settings/accounts/${id}` ? 'page' : undefined}
 					onclick={onnavigate}
 				>
 					<Icon name="alert" />
-					<span>{accounts.multi ? `${name}: sign-in failed` : 'Sign-in failed'}</span>
+					<span>
+						{accounts.multi
+							? `${name}: ${problemShort(problem).toLowerCase()}`
+							: problemShort(problem)}
+					</span>
 				</a>
 			</li>
 		{/each}

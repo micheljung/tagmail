@@ -60,6 +60,11 @@ export class AccountsStore {
 	/** Accounts whose server rejects the sign-in: they sync again only once the owner fixes it. */
 	authFailed = $derived(this.status.filter((s) => s.problem === 'auth_failed').map((s) => s.id));
 
+	/** Accounts with a problem the owner should look at, in status order. */
+	problems = $derived(
+		this.status.flatMap((s) => (s.problem ? [{ id: s.id, problem: s.problem }] : []))
+	);
+
 	get(id: number): AccountDto | undefined {
 		return this.accounts.find((a) => a.id === id);
 	}

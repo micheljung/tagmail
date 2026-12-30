@@ -46,6 +46,10 @@ pub enum AccountProblem {
     /// OAuth client is configured; the engine backs off until the next
     /// login succeeds.
     AuthFailed,
+    /// Several attempts in a row connected and then failed; `last_error`
+    /// has the latest failure. Attempts that never connect (host or token
+    /// provider down) do not count. Cleared once a sync pass completes.
+    SyncFailing,
 }
 
 /// `GET /api/status`, one entry per account. `degraded` codes:
@@ -65,8 +69,10 @@ pub struct AccountStatusDto {
     /// Messages whose text is not fetched (and searchable) yet.
     pub text_pending: u32,
     pub last_error: Option<String>,
-    /// Set until the next successful login; unset for errors that need no
-    /// action, such as a network failure or a provider outage.
+    /// `auth_failed` until the next successful login; `sync_failing` once
+    /// a few consecutive attempts failed after signing in (the engine's
+    /// `SYNC_FAILING_AFTER`). A single network failure or provider outage
+    /// sets no problem.
     pub problem: Option<AccountProblem>,
     /// The server's or token provider's reason for `problem`, when known.
     pub problem_reason: Option<String>,

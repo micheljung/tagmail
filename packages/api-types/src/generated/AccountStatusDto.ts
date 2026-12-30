@@ -14,8 +14,10 @@ export type AccountStatusDto = { id: number, name: string, email: string | null,
  */
 textPending: number, lastError: string | null, 
 /**
- * Set until the next successful login; unset for errors that need no
- * action, such as a network failure or a provider outage.
+ * `auth_failed` until the next successful login; `sync_failing` once
+ * a few consecutive attempts failed after signing in (the engine's
+ * `SYNC_FAILING_AFTER`). A single network failure or provider outage
+ * sets no problem.
  */
 problem: AccountProblem | null, 
 /**

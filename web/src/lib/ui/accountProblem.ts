@@ -1,4 +1,4 @@
-import type { AccountStatusDto, TestStepDto } from '@tagmail/api-types';
+import type { AccountProblem, AccountStatusDto, TestStepDto } from '@tagmail/api-types';
 
 /** Whom the account signs in to: a mail server with a password, or Google. */
 export interface SignIn {
@@ -15,6 +15,25 @@ export const RECONNECT_GRACE_MS = 10_000;
 export function authBadgeLabel(name: string): string {
 	return `${name}: sign-in failed, fix`;
 }
+
+/** The accessible name of the nav's warning link when syncing keeps failing. */
+export function syncBadgeLabel(name: string): string {
+	return `${name}: sync keeps failing, check`;
+}
+
+/** The nav's and the list's short form of a problem. */
+export function problemShort(problem: AccountProblem): string {
+	return problem === 'auth_failed' ? 'Sign-in failed' : 'Sync keeps failing';
+}
+
+/** Why mail stopped arriving although the sign-in works. */
+export function syncFailingText(host: string): string {
+	return `Signing in to ${host} works, but syncing has failed several times in a row.`;
+}
+
+/** What to do about a sync that keeps failing. */
+export const SYNC_FIX_TEXT =
+	'Mail syncs again by itself once an attempt succeeds. If it keeps failing, restart the server and check its log.';
 
 /** Why the account stopped syncing, in plain words. */
 export function authFailedText(to: SignIn): string {

@@ -22,6 +22,7 @@ export function phaseText(s: AccountStatusDto | undefined, accountStatus: string
 	if (accountStatus === 'deleting') return 'Deleting…';
 	if (!s) return 'Not started';
 	if (s.problem === 'auth_failed') return 'Sign-in failed';
+	if (s.problem === 'sync_failing') return 'Sync keeps failing';
 	if (s.lastError && s.phase !== 'live') return s.lastError;
 	const text = PHASES[s.phase];
 	return s.phase === 'initial' && s.mailboxesTotal > 0

@@ -64,18 +64,23 @@ describe('AccountsStore', () => {
 		expect(accounts.status.map((s) => s.id)).toEqual([1, 2]);
 	});
 
-	it('lists only the accounts whose sign-in failed', async () => {
+	it('lists the accounts whose sign-in failed, and every problem', async () => {
 		const server = {
 			status: [
 				status(1),
 				status(2, { problem: 'auth_failed', problemReason: 'bad password' }),
-				status(3, { lastError: 'connection refused' })
+				status(3, { lastError: 'connection refused' }),
+				status(4, { problem: 'sync_failing', problemReason: 'timed out', lastError: 'timed out' })
 			]
 		};
 		const { accounts } = store(server);
 		expect(accounts.authFailed).toEqual([]);
 		await accounts.load();
 		expect(accounts.authFailed).toEqual([2]);
+		expect(accounts.problems).toEqual([
+			{ id: 2, problem: 'auth_failed' },
+			{ id: 4, problem: 'sync_failing' }
+		]);
 
 		server.status = [status(1), status(2), status(3)];
 		await accounts.load();

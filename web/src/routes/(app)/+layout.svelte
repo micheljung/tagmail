@@ -315,8 +315,12 @@
 		<!-- On phones the nav's sign-in warning hides in the drawer; the dot points there. -->
 		<button
 			class="menu"
-			class:attention={accounts.authFailed.length > 0}
-			aria-label={accounts.authFailed.length > 0 ? 'Menu (sign-in failed)' : 'Menu'}
+			class:attention={accounts.problems.length > 0}
+			aria-label={accounts.authFailed.length > 0
+				? 'Menu (sign-in failed)'
+				: accounts.problems.length > 0
+					? 'Menu (sync keeps failing)'
+					: 'Menu'}
 			aria-expanded={drawerOpen}
 			aria-controls="nav"
 			bind:this={menuButton}

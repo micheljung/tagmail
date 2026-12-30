@@ -43,6 +43,8 @@ let identities: IdentityDto[] = [];
 const degraded = new Map<number, string[]>();
 /** Accounts whose server rejects the login, with its reason; a new password fixes it. */
 const authFailed = new Map<number, string>();
+/** Accounts whose sync keeps failing after signing in, with the last error. */
+const syncFailing = new Map<number, string>();
 const tests: { imapHost: string; username: string }[] = [];
 let nextAccount = 3;
 let nextIdentity = 20;
@@ -126,6 +128,7 @@ export function setScenario(name: Scenario): void {
 	}
 	degraded.clear();
 	authFailed.clear();
+	syncFailing.clear();
 	tests.length = 0;
 	nextAccount = 3;
 	nextIdentity = 20;
@@ -229,6 +232,10 @@ function status(a: AccountDto): AccountStatusDto {
 		capabilities: MOCK_CAPABILITIES,
 		degraded: codes
 	};
+	const failing = syncFailing.get(a.id);
+	if (failing !== undefined) {
+		return { ...live, lastError: failing, problem: 'sync_failing', problemReason: failing };
+	}
 	const rejected = authFailed.get(a.id);
 	if (rejected === undefined) return live;
 	return {
@@ -519,6 +526,14 @@ export async function accountsMock(
 		const text = (await ctx.readBody(req)).toString('utf8');
 		const { accountId, reason } = JSON.parse(text) as { accountId: number; reason: string };
 		authFailed.set(accountId, reason);
+		ctx.send(res, 204, '');
+		return true;
+	}
+	if (url.pathname === '/__mock/sync-failing' && req.method === 'POST') {
+		const text = (await ctx.readBody(req)).toString('utf8');
+		const { accountId, error } = JSON.parse(text) as { accountId: number; error: string | null };
+		if (error === null) syncFailing.delete(accountId);
+		else syncFailing.set(accountId, error);
 		ctx.send(res, 204, '');
 		return true;
 	}

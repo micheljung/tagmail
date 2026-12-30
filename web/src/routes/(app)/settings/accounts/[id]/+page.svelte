@@ -21,10 +21,12 @@
 		type AccountForm
 	} from '#lib/ui/accountForm.ts';
 	import {
+		SYNC_FIX_TEXT,
 		authFailedText,
 		authFixText,
 		reasonText,
 		reconnectOutcome,
+		syncFailingText,
 		type Reconnect
 	} from '#lib/ui/accountProblem.ts';
 	import { degradedText, phaseText } from '#lib/ui/accountStatus.ts';
@@ -57,6 +59,7 @@
 	let confirming = $state(false);
 
 	const authFailed = $derived(status?.problem === 'auth_failed');
+	const syncFailing = $derived(status?.problem === 'sync_failing');
 	/** Whether the server has a Google client; unknown until it answers. */
 	let googleAvailable = $state<boolean | null>(null);
 	/** The provider lookup finished, either way. */
@@ -266,6 +269,16 @@
 							{busy === 'reconnect' ? 'Redirecting…' : 'Reconnect Google'}
 						</button>
 					{/if}
+				</div>
+			</div>
+		{:else if syncFailing && account}
+			{@const reason = reasonText(status?.problemReason)}
+			<div class="problem" role="alert" aria-labelledby="problem-title">
+				<Icon name="alert" size={18} />
+				<div>
+					<h2 id="problem-title">Sync keeps failing</h2>
+					<p id="problem-cause">{syncFailingText(account.imapHost)} {SYNC_FIX_TEXT}</p>
+					{#if reason}<p class="detail">{reason}</p>{/if}
 				</div>
 			</div>
 		{/if}

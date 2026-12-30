@@ -22,7 +22,12 @@
 		type AccountForm,
 		type AddMode
 	} from '#lib/ui/accountForm.ts';
-	import { authBadgeLabel, authFailedText } from '#lib/ui/accountProblem.ts';
+	import {
+		authBadgeLabel,
+		authFailedText,
+		syncBadgeLabel,
+		syncFailingText
+	} from '#lib/ui/accountProblem.ts';
 	import { degradedText, phaseText } from '#lib/ui/accountStatus.ts';
 	import { errorText } from '#lib/ui/errors.ts';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -199,7 +204,8 @@
 			<ul class="items">
 				{#each accounts.accounts as account, i (account.id)}
 					{@const status = accounts.statusOf(account.id)}
-					{@const failed = status?.problem === 'auth_failed'}
+					{@const problem = status?.problem ?? null}
+					{@const failed = problem !== null}
 					<li data-account={account.id}>
 						<AccountMarker id={account.id} name={account.name} size={30} />
 						<div class="what">
@@ -209,9 +215,14 @@
 								{#if failed}<Icon name="alert" size={14} />{/if}
 								{phaseText(status, account.status)}
 							</span>
-							{#if failed}
+							{#if problem === 'auth_failed'}
 								<span class="cause">
 									{authFailedText({ host: account.imapHost, oauth: isOauth(account) })}
+								</span>
+							{:else if problem === 'sync_failing'}
+								<span class="cause">
+									{syncFailingText(account.imapHost)}
+									{#if status?.lastError}Last error: {status.lastError}.{/if}
 								</span>
 							{/if}
 							{#if status && status.degraded.length > 0}
@@ -244,9 +255,11 @@
 							<a
 								class="btn primary"
 								href="/settings/accounts/{account.id}"
-								aria-label={authBadgeLabel(account.name)}
+								aria-label={problem === 'auth_failed'
+									? authBadgeLabel(account.name)
+									: syncBadgeLabel(account.name)}
 							>
-								Fix
+								{problem === 'auth_failed' ? 'Fix' : 'Check'}
 							</a>
 						{:else}
 							<a class="btn" href="/settings/accounts/{account.id}">Edit</a>

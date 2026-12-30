@@ -3,4 +3,4 @@
 /**
  * Why an account cannot sync until the user acts.
  */
-export type AccountProblem = "auth_failed";
+export type AccountProblem = "auth_failed" | "sync_failing";

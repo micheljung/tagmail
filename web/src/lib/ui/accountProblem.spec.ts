@@ -6,7 +6,10 @@ import {
 	authFailedText,
 	authFixText,
 	reasonText,
+	problemShort,
 	reconnectOutcome,
+	syncBadgeLabel,
+	syncFailingText,
 	testAuthFailure,
 	testStepText
 } from './accountProblem';
@@ -69,6 +72,23 @@ describe('sign-in problem texts', () => {
 		);
 		expect(phaseText(status({ problem: 'auth_failed' }), 'disabled')).toBe('Disabled');
 		expect(phaseText(status(), 'active')).toBe('Up to date');
+	});
+});
+
+describe('sync problem texts', () => {
+	it('names the account in the badge and keeps the short forms apart', () => {
+		expect(syncBadgeLabel('Work')).toBe('Work: sync keeps failing, check');
+		expect(problemShort('auth_failed')).toBe('Sign-in failed');
+		expect(problemShort('sync_failing')).toBe('Sync keeps failing');
+	});
+
+	it('says the sign-in works but syncing does not', () => {
+		expect(syncFailingText('imap.example.com')).toBe(
+			'Signing in to imap.example.com works, but syncing has failed several times in a row.'
+		);
+		expect(phaseText(status({ problem: 'sync_failing', lastError: 'timed out' }), 'active')).toBe(
+			'Sync keeps failing'
+		);
 	});
 });
 

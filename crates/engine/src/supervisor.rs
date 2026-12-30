@@ -6,7 +6,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -1615,6 +1615,8 @@ async fn run_account<F: ConnectorFactory>(
         },
     );
     let stores = &inner.stores;
+    let failures = AtomicU32::new(0);
+    let connected = AtomicBool::new(false);
     let ctx = Ctx::new(
         stores.cache.clone(),
         stores.blobs.clone(),
@@ -1636,6 +1638,8 @@ async fn run_account<F: ConnectorFactory>(
         status: &status,
         jobs,
         bulk: &inner.bulk,
+        failures: &failures,
+        connected: &connected,
         #[cfg(test)]
         turns: &inner.loop_turns,
     };
@@ -1664,11 +1668,21 @@ async fn run_account<F: ConnectorFactory>(
             }
             Err(e) => {
                 tracing::warn!(account = id.0, error = %e, "sync failed, reconnecting");
+                let in_a_row = if connected.swap(false, Ordering::SeqCst) {
+                    failures.fetch_add(1, Ordering::SeqCst) + 1
+                } else {
+                    failures.load(Ordering::SeqCst)
+                };
                 update(&status, |s| {
                     s.last_error = Some(e.to_string());
                     if let Error::Imap(tagmail_imap::Error::Auth(text)) = &e {
                         s.problem = Some(AccountProblem::AuthFailed);
                         s.problem_reason = Some(text.clone());
+                    } else if in_a_row >= SYNC_FAILING_AFTER
+                        && s.problem != Some(AccountProblem::AuthFailed)
+                    {
+                        s.problem = Some(AccountProblem::SyncFailing);
+                        s.problem_reason = Some(e.to_string());
                     }
                 });
                 let wait = jitter(retry);
@@ -1798,6 +1812,11 @@ async fn sync_one<C: Connector>(
     sync::sync_mailbox(&mut **worker, ctx, row, &interrupt).await
 }
 
+/// Consecutive failed attempts after which an account reports
+/// `sync_failing`: enough to skip a single dropped connection, few enough
+/// to show up within minutes at the 60 s retry cap.
+pub const SYNC_FAILING_AFTER: u32 = 3;
+
 /// What an account's worker loop works with.
 struct AccountRun<'a, C: Connector> {
     id: AccountId,
@@ -1809,6 +1828,12 @@ struct AccountRun<'a, C: Connector> {
     status: &'a Status,
     jobs: &'a Jobs<C::Session>,
     bulk: &'a Semaphore,
+    /// Attempts that failed after connecting, since the last completed
+    /// sync pass.
+    failures: &'a AtomicU32,
+    /// The current attempt got a connection; failures before that (host
+    /// unreachable, token provider down) are no sync problem.
+    connected: &'a AtomicBool,
     #[cfg(test)]
     turns: &'a std::sync::atomic::AtomicUsize,
 }
@@ -1880,10 +1905,13 @@ async fn account_loop<C: Connector>(
         ..
     } = *run;
     let mut worker = pool.acquire().await?;
+    run.connected.store(true, Ordering::SeqCst);
     backoff.clear().await;
     update(status, |s| {
-        s.problem = None;
-        s.problem_reason = None;
+        if s.problem == Some(AccountProblem::AuthFailed) {
+            s.problem = None;
+            s.problem_reason = None;
+        }
     });
     if !*probed && ProbeState::needed(probe_state(run.facts)) {
         *probed = true;
@@ -1970,8 +1998,13 @@ async fn account_loop<C: Connector>(
             settled = true;
             ctx.cache.shrink_memory().await?;
         }
+        run.failures.store(0, Ordering::SeqCst);
         update(status, |s| {
             s.last_error = None;
+            if s.problem == Some(AccountProblem::SyncFailing) {
+                s.problem = None;
+                s.problem_reason = None;
+            }
             s.degraded = degraded(&caps, &rows);
         });
 
